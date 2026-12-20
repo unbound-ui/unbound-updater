@@ -34,4 +34,4 @@ argument-hint: "What will the next session focus on?"
      - 纯文本仓库与 PR/Issue 编号（如 `owner/repo#123`，避免平台改写 Markdown 链接）
      - 交接评论 URL
      - 一句话续跑目标
-     - 建议触发词（如 `/autopilot`）
+     - 建议触发词（如 `/go`）

@@ -1,11 +1,11 @@
 ---
-name: autopilot
+name: go
 description: >-
   全自动端到端工程托管编排器：只需抛出痛点、目标或 `/qa-accept` 指令，自动完成实证调研、串行分片 QA 巡检（Q 档）、对抗式双代理 Grill（Griller ↔ Commander）、不停步 Wayfinder 寻路接力（C 档）、原型/基准验证、长期最优架构拍板、由 Planner 子代理自读技能并发起单次合批反向请示的 `to-spec`/`to-tickets` 规划、带步数压缩与二态检查点续跑协议的有界上下文子 Agent 并发实现、既有与非目标问题直接根治、独立审查、远程 CI 验收、强制直合默认分支、全账号关联仓库级联同步适配，以及面向人、说人话的交付总结。
 disable-model-invocation: true
 ---
 
-# Autopilot（全自动端到端工程托管编排器）
+# Go（原 Autopilot，全自动端到端工程托管编排器）
 
 一次主动调用，只需抛出痛点、目标或 `/qa-accept` 巡检指令，即可全自动走完「实证调研 / 分档规划与对抗式 Grill → 并发实现与远程验收 → 强制直合默认分支 → 合后终验与全账号关联仓库级联同步适配 → 面向人、说人话的交付总结」完整闭环，无需人工中途操心。
 
@@ -29,15 +29,15 @@ disable-model-invocation: true
 
 ## 全自动覆写契约（子代理自读技能 + 反向请示主代理）
 
-所有底层原子技能保持独立不变。当 `autopilot` 编排调度它们时：
+所有底层原子技能保持独立不变。当 `go` 编排调度它们时：
 - **指针派单 + 首步自读**：主代理派单**只传目标 `SKILL.md` 路径与上下文指针**，严禁复述技能细则或在主上下文亲自建 `wayfinder:map`/Spec/工单；子代理首步完整实读目标 `SKILL.md`。
 - **规划/决策类技能 → 单次合批反向请示**：覆写人类 HITL 停步，将 `wayfinder:map`、`to-spec`、`to-tickets` 确认点重定向为向 Commander 反向请示。`Planner` 合并执行 `to-spec` + `to-tickets` 时发起**单次合批反向请示**（测试接缝 + Spec 7 节骨架含 Grill/Prototype 产出的负向实现决策子节 + 拟拆工单表），获批后单次聚合脚本发布并通过 `verify-spec`。
-- **执行类技能与不停步覆写**：执行类子代理首步自读后自主推进，仅遇未决边界/歧义再反向请示；`autopilot` 覆写“制图后停下”、“每会话仅解一单”、“止步于工单就绪”与“止步于 PR Ready for Review”等手动停步点（硬熔断除外）。
+- **执行类技能与不停步覆写**：执行类子代理首步自读后自主推进，仅遇未决边界/歧义再反向请示；`go` 覆写“制图后停下”、“每会话仅解一单”、“止步于工单就绪”与“止步于 PR Ready for Review”等手动停步点（硬熔断除外）。
 
 ## 二态检查点自动续跑协议（外部看门狗契约）
 
 1. **软预算波次边界主动交棒**：每完成 **1–2 个大阶段**或剩余步数余量约 15–20 步时，停止开启新波次，收口当前波次（`0` 活跃后台子代理），按 `references/subagent-relay.md` 第 4 节字段清单将检查点写入主 Spec Issue 评论或 `~/.cache/autopilot/<run-slug>/checkpoint.md` 后主动结束本回合；收到 `"继续"` 后首步读取检查点恢复。
-2. **严格二态哨兵（唯一权威规则）**：每次 Autopilot 回合结束时，必须且只能将以下二态之一作为**回复的最后一行独占输出**（前后无标点、列表符、加粗、引号或代码块）：
+2. **严格二态哨兵（唯一权威规则）**：每次 `/go` 托管回合结束时，必须且只能将以下二态之一作为**回复的最后一行独占输出**（前后无标点、列表符、加粗、引号或代码块）：
    - `【自动续跑：<步骤指纹>】` — 当前波次已干净收口并外置检查点；只要仍有未合并 PR、待修缺陷或待推进波次即必须输出（如 `【自动续跑：spec=305,wave=2,done=1270+1271,next=wave3】`）。
    - `【自动托管完成】` — **仅当**全部 PR 已验绿并实际 `MERGED` 进默认分支、全部已发现缺陷已根治合并、全部归属主代理的后续建议已评估闭环、全部 Issue 已 `CLOSED` + `Done`、且合后终验与下游级联 100% 完成时输出。
    - **唯一硬红线**：**严禁**再输出旧版大写英文 `AUTOPILOT_CONTINUE` / `AUTOPILOT_DONE`（易触发外部宿主内置规则导致界面异常空白），**严禁**输出 `AUTOPILOT_BLOCKED_HUMAN`（或任何带 `HUMAN` 的停机标记），**严禁**漏发末行哨兵（下方第 3 条豁免除外），**严禁**以“如需继续推进……”等客套询问句结束回合。配套看门狗在检测到 `【自动续跑：...】` 时自动发送 `"继续"`，检测到 `【自动托管完成】` 时立刻停止续跑。
@@ -54,7 +54,7 @@ disable-model-invocation: true
 
 ### 阶段 0：强制实证进场与直通车分流
 1. **已定稿 Spec 直通车**：若入口已指向通过 `verify-spec` 的已定稿 Spec 与 `Todo` 子工单（且关联 ADR/术语已锁定），直接跳过 `Scout` 与阶段 1 进入 **阶段 2**。
-2. 其余场景拉起全新 **Scout** 将仓库规范、ADR、代码路径与 `verify-routing` 分级写入 `~/.cache/autopilot/<run-slug>/`（`/autopilot /qa-accept` 或 `/qa-accept --auto` 直入 **Q 档**；仓库卫生巡检/停滞 PR/`ci:main-red` 首步运行 `node .agents/skills/repo-hygiene/scripts/repo-hygiene-scan.mjs --json`）。
+2. 其余场景拉起全新 **Scout** 将仓库规范、ADR、代码路径与 `verify-routing` 分级写入 `~/.cache/autopilot/<run-slug>/`（`/go /qa-accept` 或 `/qa-accept --auto` 直入 **Q 档**；仓库卫生巡检/停滞 PR/`ci:main-red` 首步运行 `node .agents/skills/repo-hygiene/scripts/repo-hygiene-scan.mjs --json`）。
 3. 按复杂度与不确定性分流至四档之一：
 
 | 档位 | 命中条件 | 执行路径 |
@@ -62,7 +62,7 @@ disable-model-invocation: true
 | **A 档（极小清晰改动）** | 极小单行 typo/笔误，或单一切片可闭环、根因已实证且零方案分歧 | 建/规范化主 Issue（`create-ticket` / `verify-issue --expect-status "In progress"`）与分支 → 实现子 Agent（`tdd`）→ 独立 `code-review`（+ 修复）→ 远程验证（`verify-routing`）→ 强制直合默认分支并验 `verify-issue --expect-status Done` → 下游级联 |
 | **B 档（明确中大型需求）** | 目标清晰但需多切片并发、架构重构或存在 ≥2 个候选方案 | 调研（遇分歧先跑原型/基准）→ 对抗式 Grill（`Griller ↔ Commander`）→ 全新 **Planner**（`to-spec` + `to-tickets` → `verify-spec`）→ 并发实现与合并 → 独立 `code-review`（+ 修复）→ 远程验证 → 强制直合默认分支 → 下游级联 |
 | **C 档（迷雾/大型架构变更）** | 问题边界模糊、涉及多维架构博弈或跨仓演进 | 不停步 `wayfinder` 接力（`references/tier-workflows.md` 第 1 节）→ 对抗式 Grill → 无缝转入 **B 档** → 强制直合默认分支 → 下游级联 |
-| **Q 档（QA 巡检驱动档）** | 通过 `/autopilot /qa-accept` 或 `/qa-accept --auto` 触发 | 串行分片 QA 子代理 → 唯一 `Backlog` `--draft` `spec` 原地归集（`references/tier-workflows.md` 第 2 节）→ 对抗式 Grill → 全新 **Planner**（`verify-spec`）→ `implement-spec` 并发修复与合并 → 合后终验与水位线推进 → 下游级联 |
+| **Q 档（QA 巡检驱动档）** | 通过 `/go /qa-accept` 或 `/qa-accept --auto` 触发 | 串行分片 QA 子代理 → 唯一 `Backlog` `--draft` `spec` 原地归集（`references/tier-workflows.md` 第 2 节）→ 对抗式 Grill → 全新 **Planner**（`verify-spec`）→ `implement-spec` 并发修复与合并 → 合后终验与水位线推进 → 下游级联 |
 
 ### 阶段 1：自主规划、对抗式 Grill 与实证决策
 - **C 档（`wayfinder` 接力）**与 **Q 档（串行分片 QA 巡检与唯一 `--draft` `spec` 归集）**：按 [references/tier-workflows.md](references/tier-workflows.md) 第 1–2 节执行。
@@ -71,9 +71,10 @@ disable-model-invocation: true
 - **Planner 委派建单**：拉起全新 **Planner**（严禁复用 `Griller` 槽位）自读 `to-spec` + `to-tickets`，发起**单次合批反向请示**，获批后单次聚合脚本调用 `gh-issue-ops.mjs` 建单挂链并通过 `verify-spec`（不带 `--draft`）。
 
 ### 阶段 2：有界上下文实现与远程验收
-- 同回合并发派发 **Worker Pool 实现子 Agent**（独立 worktree、`tdd`、动工切 `In progress`、推送前强制 `git fetch && git rebase`），并同回合并发 `conversations:read` 收齐结果；无冲突分支由主代理聚合脚本直接合并（有冲突再派 **Merger**），首次合并后即开 Draft PR（关联关闭父 Spec 与全部子工单，改动命中 `ui_paths` 时在初始 PR 正文即附视觉证据或 `[skip-visual: <理由>]`），并经 `send_message` 复用空闲同角色槽位。
+- **写测分离（全员并发纯写码，合拢后再统一测试）**：同回合并发派发 **Worker Pool 实现子 Agent**（独立 worktree、动工切 `In progress`、推送前强制 `git fetch && git rebase`），并同回合并发 `conversations:read` 收齐结果。多子代理并发写码期，`Implementer` **严禁各自申请热机或跑编译/测试**（仅做本地写码与零编译静态检查，杜绝 N 路并发抢机测试带来的高开销与卡顿）；无冲突分支由主代理聚合脚本直接合拢至集成分支（有冲突再派 **Merger**），首次合并后即开 Draft PR（关联关闭父 Spec 与全部子工单，改动命中 `ui_paths` 时在初始 PR 正文即附视觉证据或 `[skip-visual: <理由>]`），并经 `send_message` 复用空闲同角色槽位。
+- **集中 `Verify ↔ Fix` 循环与热机全程长持**：全部并发工单合拢至集成分支后，由 Commander 统一 `devbox acquire --owner <commander-owner> ...` 拿下 **1 台热机并全程持续持有租约**（把 `run_id` 与 `owner` 透传给 `Verifier`，**严禁 `Verifier` 每测完一轮就 `release`**）。主代理派发专职 **Verifier** 统一编译与测试：测出问题 → 落盘精简失败摘要 → 派发/经 `send_message` 复用 **Fixer** 集中修复 → 再经 `send_message` 复用 **Verifier** 复测，如此循环直至 100% 绿灯（遵循单回合 10 子代理上限及 `Verifier` ≤ 3 轮、`Fixer` 同错 ≤ 2 轮换新接力护栏）；仅在终验全绿收尾、波次边界 `【自动续跑】` 交棒或用户主动 `handoff` 时，才由 Commander 统一 `devbox release` 归还热机。
 - **主干漂移回派、`SPEC_INVALIDATED` 回退与强制接力**：主干漂移冲突一律经 `send_message` 回派原实现/修复槽位变基（严禁主代理手解冲突）；既有问题直接根治、`SPEC_INVALIDATED` 计划级硬回退（2 次防抖动上限）与事中强制接力/老化上限按 `references/decision-and-evidence.md` 与 `references/subagent-relay.md` 执行。
-- 全部工单合入后将 Spec 与工单切为 `In review`，由独立 **Reviewer**（`code-review`）+ **Fixer** 清零问题，再按 `verify-routing` 完成远程验证（已配 Dagu 时走 Windows + WSL2 Linux，仅硬分支保护时补云端 CI；否则走公开仓 Actions CI 或私有仓 `ci-worker`）。
+- 全部工单合入后将 Spec 与工单切为 `In review`，由独立 **Reviewer**（`code-review`）+ **Fixer** 清零问题，并经统一 **Verifier** 按 `verify-routing` 完成远程验收（已配 Dagu 时走 Windows + WSL2 Linux，仅硬分支保护时补云端 CI；否则走热机池 / 公开仓 Actions CI 或私有仓 `ci-worker`）。
 
 ### 阶段 3：强制直合默认分支、合后终验与联邦下游级联
 - **主仓库硬性合入门禁**：
@@ -82,7 +83,7 @@ disable-model-invocation: true
   3. 凡 PR 执行了 `git rebase origin/<default_branch>` 且上游存在新提交，合并前必须在热机上重新验证受影响测试子集。确认通过后转为 Ready for Review 并按仓库线性策略（优先 `rebase`/`squash`）执行合并（多 PR 波次走带 `set -e` 的单次聚合脚本）。
   4. **合后核验与分支清理防呆**：必须先确认 `gh pr view <N> --json state,mergedAt -q '.state == "MERGED"'`（或 REST `.merged == true`），再关闭主 Issue 与切 `Done`，顺手执行 `node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs cleanup-merged-branches --pr <N>` 清理已合并子工单远端分支，并确认 `verify-issue --issue <N> --expect-status Done`（或 `verify-spec --spec <N>`）通过。
 - **Q 档合后终验**：全部修复 PR 合并后执行合后终验，100% 绿灯后再推进 QA 水位线（`references/tier-workflows.md` 第 2 节）。
-- **联邦下游级联**：涉及 `pengj-templates` 或任意上游库/子仓时，先运行 `node .agents/skills/autopilot/scripts/discover-dependents.mjs --upstream <owner/repo> --markdown`，按拓扑序逐仓拉起 1 个全新子代理完成适配、验收与合并（`references/cross-repo-topology.md`），确认全部受影响活跃仓均已 `MERGED`。
+- **联邦下游级联**：涉及 `pengj-templates` 或任意上游库/子仓时，先运行 `node .agents/skills/go/scripts/discover-dependents.mjs --upstream <owner/repo> --markdown`，按拓扑序逐仓拉起 1 个全新子代理完成适配、验收与合并（`references/cross-repo-topology.md`），确认全部受影响活跃仓均已 `MERGED`。
 
 ### 阶段 4：面向人的交付总结（说人话，禁工程流水账）与哨兵收口
 写给稍后回看会话的真人看，而不是写工程审计日志。读者不用翻回最初的提示词、不用点开 GitHub，10 秒内就必须一眼看懂**到底做好了什么功能、修好了什么实际问题**：

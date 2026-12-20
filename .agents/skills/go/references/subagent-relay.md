@@ -1,4 +1,4 @@
-# 子 Agent 编排与有界上下文接力协议（Autopilot 参考文档）
+# 子 Agent 编排与有界上下文接力协议（Go 参考文档）
 
 ## 1. 极薄主指挥官纪律
 
@@ -69,11 +69,11 @@
   - **远程复合命令、日志重定向与 `rustfmt` 一次回传**：把远程 clippy + 定向 nextest + smoke 合并为单条复合 `sync-exec` 命令；冗长日志重定向至远端 `/tmp/*.log`，stdout 仅回传失败摘要（配合 `--tail 80` 与 `cargo clippy --message-format=short`）。严禁 Agent 肉眼手改空格多轮重跑 `rustfmt`——**Verifier `rustfmt` 失败规则**：格式化修正统一执行 `devbox --run-id <ID> fmt-diff --workdir <repo>`（自动拉取并本地应用，勿手写 stdout 正则解析，严禁肉眼手改空格）。
   - **本地单一真值改码与 REST API 省配额**：严禁通过 `devbox exec` 注入 `python3 -c` / `sed` 在热机侧原地改仓库源码（易转义出错、造成本地/热机漂移，在 `github-relay` 降级通道下会成倍消耗 GitHub REST API 限额）；所有持久化改码必须在本地批量完成后走单次复合 `devbox sync-exec` 验证。
   - **严禁 LLM 亲自轮询编译**：严禁后台启动远程编译后再由模型发起多轮 `sleep` + 查日志回合；所有编译等待与心跳保活一律在客户端同步完成（如 `devbox sync-exec`），做到等待零模型回合、零额外 Token。
-  - **轻实现 + 单次全量终检（禁逐单 `--workspace --all-targets`）**：子工单实现阶段只跑最小增量检查（`cargo check -p <受影响crate>` + 本工单新增精确单测名），严禁每个子工单都跑 `--workspace --all-targets`；全量 clippy/终检只在集成分支合拢后跑 **1 次**。
+  - **写测分离（并发多子代理严禁各自跑测试）**：多子代理并发写码期间，`Implementer` **严禁**各自申请热机或跑编译/测试（只写业务与测试代码，并在本地跑 `rg` 符号核验与零编译静态脚本检查）；全部切片合拢到集成分支后，再由主代理统一派专职 `Verifier` 集中编译测试，测出问题即进入 `Verifier → Fixer → Verifier`（经 `send_message` 复用槽位）闭环循环直至全绿。（仅单切片 A 档允许在合前跑最小定向增量检查 + 单次终检。）
   - **单测优先下沉至 L1/L2 子 crate**：增量实现阶段优先将单测下沉至 L1/L2 子 crate（`cargo nextest run -p <子crate>`），保持编译链接轻快，避开巨型根 crate 链接超时。
   - **子模块指针升级必跑宿主全量 lib 回归**：凡 PR 升级 git submodule 指针，`FinalVerify` 必跑宿主全量 `--lib` 回归测试（如 `cargo nextest run --lib`），拦截跨边界破坏。
   - **先 Review 后终检（严禁抢跑 FinalVerify）**：先由 2–7 分钟的只读 `Reviewer` 出结论、`Fixer` 一次性修完并 `rebase` 后，再启动唯一一次 `FinalVerify`，杜绝审查打回导致重型编译作废。
-  - **粘性热机复用（返工默认 `--prefer-run-id`）**：Commander 与 Worker 须记录首轮使用的热机 `run_id`，同一条集成 PR 的后续返工轮次（Wave 2、`Fixer` 与变基复验）默认通过 `devbox acquire --prefer-run-id <ID>` 粘性复用同一热机以保留热 `target/` 缓存（将增量编译压至 1–3 分钟，避免冷机重编）。
+  - **主代理全程长持热机租约（严禁测一次释放一次）**：进入集成 PR 统一测试阶段前，由 Commander 统一执行一次 `devbox acquire --owner <commander-owner> ...` 拿下热机，把 `run_id` 与 `owner` 记入状态面板并透传给 `Verifier`。**`Verifier` 在整个 `Verify ↔ Fix` 多轮循环期间严禁中途调用 `devbox release`**，确保同一台热机与温热 `target/` 缓存一直握在手里不被抢走；仅在终验全绿收尾、波次边界 `【自动续跑】` 交棒或用户主动 `handoff` 时，才由 Commander 统一 `devbox release` 归还（跨回合续跑再通过 `devbox acquire --prefer-run-id <ID>` 优先抢回原机）。
   - **`gh pr ready` 后 Check-Run 创建竞态防护**：在启用 GitHub Actions 的仓库执行 `gh pr ready` 后，先用 `gh run list --branch <branch>`（或预留 15 秒初始探测窗口）再判定 `no checks reported`，避免因 check-run 创建延迟而误判无检查（GitHub Actions 已禁用的私有仓直接跳过）。
   - **含子模块工作树安全清理**：清理临时工作树一律使用 `git worktree remove --force <path> || (rm -rf <path> && git worktree prune)`，避免工作树内存在已初始化子模块时移除失败。
   - **冲突变基后走极速复验通道直合**：因 `main` 漂移触发的纯变基同步，只跑 `cargo check --lib --bins` + 本 Spec 专属回归测试，推完立刻 `gh pr merge`，把二次撞车窗口压到最低。
@@ -89,7 +89,7 @@
 
 ## 4. 外置检查点字段清单（波次边界续跑）
 
-软预算触发线、零活跃子代理边界、末行二态哨兵（`【自动续跑：<步骤指纹>】` / `【自动托管完成】`）及看门狗契约见 `autopilot/SKILL.md`。外置检查点写入主 Spec Issue 评论或 `~/.cache/autopilot/<run-slug>/checkpoint.md`，必须包含以下字段：
+软预算触发线、零活跃子代理边界、末行二态哨兵（`【自动续跑：<步骤指纹>】` / `【自动托管完成】`）及看门狗契约见 `go/SKILL.md`。外置检查点写入主 Spec Issue 评论或 `~/.cache/autopilot/<run-slug>/checkpoint.md`，必须包含以下字段：
 - 主 Spec 编号、已合并 PR 与已关工单列表
 - 下一波待派工单及阻塞关系
 - `spec_invalidated_count: <0|1|2>`（随 `【自动续跑：...】` 跨回合持久化，强制落实 2 次防抖动上限）

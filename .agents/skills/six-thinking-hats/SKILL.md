@@ -87,7 +87,7 @@ description: >-
 2. **直接关闭会议 Issue**：
    - 执行 `gh issue close <N> --reason completed`。
    - 若仓库配备 `gh-issue-ops.mjs`，同步将原生 Status 更新为 `Done`（`node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs set-status --issue <N> --status Done`）。
-3. 将提炼后的会议结论与该会议 Issue 链接交回调用方（或上游 `autopilot` / `to-spec` 流程）。
+3. 将提炼后的会议结论与该会议 Issue 链接交回调用方（或上游 `go` / `to-spec` 流程）。
 
 ## 渐进式参考文档
 

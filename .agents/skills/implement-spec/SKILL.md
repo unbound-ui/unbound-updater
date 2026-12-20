@@ -13,7 +13,7 @@ issue tracker 的配置应当已经提供给你；如果没有，请提示用户
 
 这些工单不是线性的步骤清单，而是一张带有阻塞关系的**任务图（task graph）**。这意味着图上始终存在一批已就绪、可立即认领的**前沿（frontier）**工单。
 
-每个 subagent 都必须从全新的上下文窗口启动（手动独立调用时逐单全新启动；在 `/autopilot` 等上层编排器下允许按其有界同角色槽位池策略覆写，并受老化上限与禁复用角色清单约束）。
+每个 subagent 都必须从全新的上下文窗口启动（手动独立调用时逐单全新启动；在 `/go` 等上层编排器下允许按其有界同角色槽位池策略覆写，并受老化上限与禁复用角色清单约束）。
 
 与 subagent 之间的通信应当精简。主要通过**上下文指针（context pointers）**通信：指向 spec、工单、调研笔记和先前的提交记录。不要重复复制通过指针即可读取的信息。
 
@@ -31,7 +31,7 @@ issue tracker 的配置应当已经提供给你；如果没有，请提示用户
    - **严格 WIP 状态（GitHub）**：仅在某张工单的**实现者 subagent 即将动工时**，调用 `gh-issue-ops.mjs set-status --issue <ticket> --status "In progress"` 将**该张工单**（以及首张开工时的父 spec）转为 `In progress`。严禁提前把尚在排队或被阻塞的工单批量标为 `In progress`。
    - 每个实现者 subagent 需做到：
      - 动工前确认自己的 worktree 基于当前集成分支创建，若不是则 reset 到集成分支；
-     - 调用 Skill 工具执行 `tdd` 来完成该工单；增量实现阶段优先将单测下沉至 L1/L2 子 crate，避开巨型根 crate 链接超时；
+     - 编写实现代码与配套单测（增量实现阶段优先将单测下沉至 L1/L2 子 crate，避开巨型根 crate 链接超时）。在多子代理并发合批模式（如 `/go` 编排或云端免编译沙盒）下，**严禁单个实现者各自申请热机或跑编译/测试**——只做本地写码与零编译静态检查，待全部工单合拢至集成分支后交由专职 `Verifier` 统一测试并进入 `Verify ↔ Fix` 循环；仅在单工单本地可编译模式下按 `tdd` 本地跑测；
      - **上游迁移账本与下游水位线守卫**：当改动涉及公开 API、引入新子系统或命中 `.pengj-templates/gate.toml` 中 `[migration].watch_paths` 时，强制编写分片迁移条目 `docs/migrations/YYYY-MM-DD-<slug>.md`（遵循 `dependency-migrate` Frontmatter 契约并通过 `migration-ledger.mjs lint` 校验），或仅在无下游迁移影响时于提交/PR 正文显式填写 `[skip-migration: <具体理由>]`；若本仓 `.pengj-templates/migrations.toml` 存在 `current_ref != last_migrated_ref`，静默运行 `dependency-migrate` 完成适配并推进水位线后再汇报完成；
      - 在汇报完成前，先把集成分支最新 tip 合并回自己的分支。
 

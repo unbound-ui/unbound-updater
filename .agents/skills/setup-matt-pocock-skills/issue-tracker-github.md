@@ -9,7 +9,7 @@
 - **列出 issue**：`gh issue list --state open --json number,title,body,labels,comments --jq '[.[] | {number, title, body, labels: [.labels[].name], comments: [.comments[].body]}]'`，按需搭配 `--label` 与 `--state` 过滤。
 - **统一标题规范**：
   - Spec：`spec(<scope>): <简明标题>`（关联 ADR 时可选附 `（ADR-XXXX）`），贴 `spec` 标签。
-  - 独立单 Issue（如 `/autopilot` A 档，不拆子单）：`<type>(<scope>): <简明标题>`（无 `[i/N]` 编号，`<type>` 取 `feat|fix|refactor|test|docs|chore`），强制贴受管标签 `ticket:<type>`（纯缺陷可用 `fix(<scope>): <简明标题>` + `bug` 标签）。
+  - 独立单 Issue（如 `/go` A 档，不拆子单）：`<type>(<scope>): <简明标题>`（无 `[i/N]` 编号，`<type>` 取 `feat|fix|refactor|test|docs|chore`），强制贴受管标签 `ticket:<type>`（纯缺陷可用 `fix(<scope>): <简明标题>` + `bug` 标签）。
   - Spec 下的子 Ticket：`<type>(<scope>): [i/N] <端到端行为标题>`，贴 `ticket:<type>` 标签。**严禁**将 `Q1, Q2` 等内部追问编号写进标题。
   - **已有想法 issue 原地规范化**：无论升级为 Spec 还是走 A 档单 Issue，只要任务源自用户已有的随手想法 issue，动工前必须**原地更新**该 issue（`gh issue edit <n> --title ... --body ...`）——重写规范标题、将正文重整为精简结构（目标 / 验收要点 / 范围）并在文末 `## 原始想法` 原样保留用户原话、贴齐受管标签并设置原生 Status，绝不另建重复 issue，也绝不允许保留未规范的原始标题/正文。
 - **受管标签与清理**：仓库初始化或维护时运行 `node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs sync-labels --prune-defaults`，幂等创建 `spec`、`ticket:feat|fix|refactor|test|docs|chore`、`wayfinder:map|research|prototype|grilling|task`、`bug` 与例外分诊标签（`ready-for-human`、`needs-info`、`needs-triage`），同时删除 GitHub 默认噪音标签（`enhancement`、`documentation`、`duplicate`、`invalid`、`question`、`good first issue`、`help wanted`、`accessibility`、`wontfix`、`ready-for-agent`），并严格保护 `autorelease:*`。

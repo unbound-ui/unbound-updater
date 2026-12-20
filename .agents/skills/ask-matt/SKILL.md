@@ -26,7 +26,7 @@ disable-model-invocation: true
    - **是** → 先用 **`/to-spec`**（把讨论线程整理成 spec），再用 **`/to-tickets`** 拆分成带**阻塞边（blocking edges）**的曳光弹（tracer-bullet）工单。然后有两种推进方式：
      - 逐个工单跑 **`/implement`**，**每个工单之间 `/clear` 清空上下文**。若使用本地跟踪器，`.scratch/<feature>/issues/` 下每个工单对应一个文件，按先解决阻塞项的顺序手动推进；若使用真实 issue tracker，阻塞边会变成原生的阻塞关系，任何前置阻塞已完成的工单都可直接认领。每个工单都是自包含的，因此上一个工单的上下文可以直接丢弃。
      - 用 **`/implement-spec`** 一次性跑完整个 spec。
-   - **想丢出痛点、全程零操心直达主分支（含关联仓库级联更新）？** → 直接用 **`/autopilot`**，自动完成实证调研、原型/基准对比、自适应分流（`wayfinder` / `to-spec` / `to-tickets` / `implement-spec`）、有界上下文子 Agent 接力、独立审查与绿灯直合主分支，并自动级联适配所有关联下游仓库。
+   - **想丢出痛点、全程零操心直达主分支（含关联仓库级联更新）？** → 直接用 **`/go`**，自动完成实证调研、原型/基准对比、自适应分流（`wayfinder` / `to-spec` / `to-tickets` / `implement-spec`）、有界上下文子 Agent 接力、独立审查与绿灯直合主分支，并自动级联适配所有关联下游仓库。
    - **否** → 直接在当前上下文窗口运行 **`/implement`**。
 
    无论哪种方式，代码都会通过驱动 **`/tdd`**（一次一个红-绿切片）来构建，并以 **`/code-review`** 收尾——沿双轴（规范 Standards + 需求 Spec）评审 diff。`/implement` 会在每个工单结束时跑这两项；`/implement-spec` 的每个实现者各自跑 `/tdd`，并在集成分支上统一跑一次 `/code-review`。当你只想不写完整 spec、直接测试先行地实现一个具体行为时，可单独调用 **`/tdd`**；想基于某个固定基准点评审分支或 PR 时，可单独调用 **`/code-review`**。

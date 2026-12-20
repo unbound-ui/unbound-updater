@@ -102,7 +102,7 @@ AI 应首先巡检目标项目的工作区，按以下维度完成自动化诊�
   - 核心基线：`commit`（约定式提交）、`template-sync`（模板同步更新）。
   - 架构与协作：`write-docs`（文档编写与更新，规则由项目自己决定）、`git-workflow`（通用 Git 操作、约定式提交与线性分支同步）。
   - 辅助增强：`caveman`（token 压缩）、`grill-me` / `grilling`（方案质询）、`subrepo-sync`（子模块/子仓库同步）、`write-a-skill`（技能创建）。
-  - 工程与效率技能集（源自 `mattpocock/skills`）：`ask-matt`、`code-review`、`codebase-design`、`diagnosing-bugs`、`domain-modeling`、`grill-with-docs`、`implement`、`implement-spec`、`improve-codebase-architecture`、`pr`、`prototype`、`research`、`retro`、`autopilot`、`setup-matt-pocock-skills`、`tdd`、`to-spec`、`to-tickets`、`triage`、`wayfinder`、`wizard`、`handoff`、`teach`、`to-questionnaire`、`wait-what`、`writing-for-agents`。默认全选或按需勾选。
+  - 工程与效率技能集（源自 `mattpocock/skills`）：`ask-matt`、`code-review`、`codebase-design`、`diagnosing-bugs`、`domain-modeling`、`grill-with-docs`、`implement`、`implement-spec`、`improve-codebase-architecture`、`pr`、`prototype`、`research`、`retro`、`go`、`setup-matt-pocock-skills`、`tdd`、`to-spec`、`to-tickets`、`triage`、`wayfinder`、`wizard`、`handoff`、`teach`、`to-questionnaire`、`wait-what`、`writing-for-agents`。默认全选或按需勾选。
 
 #### 2. 向用户呈现诊断报告并咨询选择（必须给推荐方案）
 
