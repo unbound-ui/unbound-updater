@@ -1,12 +1,9 @@
 ---
 name: autopilot
 description: >-
-
   全自动端到端工程托管编排器：只需抛出痛点、目标或 `/qa-accept` 指令，自动完成实证调研、串行分片 QA 巡检（Q 档）、对抗式双代理 Grill（Griller ↔ Commander）、不停步 Wayfinder 寻路接力（C 档）、原型/基准验证、长期最优架构拍板、由 Planner 子代理自读技能并发起单次合批反向请示的 `to-spec`/`to-tickets` 规划、带步数压缩与二态检查点续跑协议的有界上下文子 Agent 并发实现、既有与非目标问题直接根治、独立审查、远程 CI 验收、强制直合默认分支、全账号关联仓库级联同步适配，以及面向人、说人话的交付总结。
-
 disable-model-invocation: true
 ---
-
 
 # Autopilot（全自动端到端工程托管编排器）
 
@@ -81,8 +78,9 @@ disable-model-invocation: true
 ### 阶段 3：强制直合默认分支、合后终验与联邦下游级联
 - **主仓库硬性合入门禁**：
   1. 命中 `.github/visual-manifest.toml` `ui_paths` 的 PR 必须**待 UI 代码彻底冻结**（无在途 UI `Fixer` 改动）后再派发 `Visual Verifier`，确保视觉证据严格对应最终合入的 HEAD SHA；在非 Draft PR 上确认 `gate.yml` 视觉门禁绿灯；视觉收口时一律直接读取磁盘 `visual-evidence.md` 文件或原始 `visual-attach` CLI stdout 中的裸 `user-attachments` URL 作为唯一真源（严禁从子代理自然语言回执复制 URL，防止平台改写链接）；UI 父 `spec` 关单前发布 4 段式《视觉收口简报》并委派 `visual-boards` 更新画廊（压缩参数与简报模板见 [references/tier-workflows.md](references/tier-workflows.md) 第 3 节）。
-  2. 凡 PR 执行了 `git rebase origin/<default_branch>` 且上游存在新提交，合并前必须在热机上重新验证受影响测试子集。确认通过后转为 Ready for Review 并按仓库线性策略（优先 `rebase`/`squash`）执行合并（多 PR 波次走带 `set -e` 的单次聚合脚本）。
-  3. **合后核验与分支清理防呆**：必须先确认 `gh pr view <N> --json state,mergedAt -q '.state == "MERGED"'`（或 REST `.merged == true`），再关闭主 Issue 与切 `Done`，顺手执行 `node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs cleanup-merged-branches --pr <N>` 清理已合并子工单远端分支，并确认 `verify-issue --issue <N> --expect-status Done`（或 `verify-spec --spec <N>`）通过。
+  2. 凡变更涉及 `Cargo.toml`、`*/Cargo.toml` 或 `submodules/*` 的 Rust 仓库 PR，合并前必须在热机通过 `cargo metadata --locked --format-version 1 >/dev/null`（或 `devbox lock-sync --check`）校验，杜绝 `Cargo.lock` 失步合入主干导致发版失败。
+  3. 凡 PR 执行了 `git rebase origin/<default_branch>` 且上游存在新提交，合并前必须在热机上重新验证受影响测试子集。确认通过后转为 Ready for Review 并按仓库线性策略（优先 `rebase`/`squash`）执行合并（多 PR 波次走带 `set -e` 的单次聚合脚本）。
+  4. **合后核验与分支清理防呆**：必须先确认 `gh pr view <N> --json state,mergedAt -q '.state == "MERGED"'`（或 REST `.merged == true`），再关闭主 Issue 与切 `Done`，顺手执行 `node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs cleanup-merged-branches --pr <N>` 清理已合并子工单远端分支，并确认 `verify-issue --issue <N> --expect-status Done`（或 `verify-spec --spec <N>`）通过。
 - **Q 档合后终验**：全部修复 PR 合并后执行合后终验，100% 绿灯后再推进 QA 水位线（`references/tier-workflows.md` 第 2 节）。
 - **联邦下游级联**：涉及 `pengj-templates` 或任意上游库/子仓时，先运行 `node .agents/skills/autopilot/scripts/discover-dependents.mjs --upstream <owner/repo> --markdown`，按拓扑序逐仓拉起 1 个全新子代理完成适配、验收与合并（`references/cross-repo-topology.md`），确认全部受影响活跃仓均已 `MERGED`。
 
@@ -98,4 +96,3 @@ disable-model-invocation: true
    - **禁写**内部流水线例行动作（如“独立只读审查员 VERDICT: APPROVE”“Squash 合并”“verify-spec 返回 ok: true”“拓扑扫描多少条依赖边”“已释放热机、清理 worktree 并停止进程”）。这些全绿、合并与清理都属于默认前提，全部正常时最多一句“测试与视觉验收均已通过”带过；仅在**失败、降级或需人工介入**时才展开说明。
 4. **主 PR 与主 Issue 链接**：末尾简洁列出已合并的主 PR 与已关闭的主 Issue（附 ` ```text ` 纯文本 URL 代码块防链接改写；不列子工单与中间分支）。
 5. **二态哨兵收口**：核对全部完工条件，按上方《二态检查点自动续跑协议》在最后一行独占输出唯一裸哨兵（`【自动托管完成】` 或 `【自动续跑：<步骤指纹>】`）。
-

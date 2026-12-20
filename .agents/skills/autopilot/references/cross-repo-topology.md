@@ -1,4 +1,3 @@
-
 # 联邦跨仓拓扑与级联直合协议（Autopilot 参考文档）
 
 将当前凭证可访问的个人账号及全部组织下的关联仓库视为**同一个完整工程整体**。
@@ -74,4 +73,3 @@ node .agents/skills/autopilot/scripts/discover-dependents.mjs --upstream <owner/
 当某个**私有**业务仓的痛点触发了**公开**上游库或 `pengj-templates` 的改造时：
 - 发往**公开**上游仓库的 Issue、PR、Commit、ADR 与评论中，**严禁**泄漏任何私有业务仓的名称、业务细节、内部路径或凭据；
 - 先将通用抽象落地至公开上游主分支，再切回私有下游仓完成消费与适配。
-

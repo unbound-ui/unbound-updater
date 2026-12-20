@@ -213,6 +213,33 @@ function formatTomlStringArray(values) {
   return `[${unique.map((v) => formatTomlString(v)).join(", ")}]`;
 }
 
+export function findOverlappingIds(appliedIds = [], dismissedIds = []) {
+  const appliedSet = new Set(
+    (appliedIds || []).map((v) => String(v).trim()).filter(Boolean)
+  );
+  const overlap = [];
+  const seen = new Set();
+  for (const raw of dismissedIds || []) {
+    const id = String(raw).trim();
+    if (!id || seen.has(id) || !appliedSet.has(id)) continue;
+    seen.add(id);
+    overlap.push(id);
+  }
+  return overlap.sort();
+}
+
+function uniqueTrimmedIds(values = []) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of values || []) {
+    const s = String(raw).trim();
+    if (!s || seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+  }
+  return out;
+}
+
 /**
  * Update a single [[upstream]] block in-place inside migrations.toml content,
  * preserving managed comment blocks and all other sections/formatting.
@@ -249,23 +276,55 @@ export function updateMigrationsToml(content, upstreamName, updates = {}) {
     throw new Error(`Upstream "${upstreamName}" not found in migrations.toml.`);
   }
 
-  const nextApplied = [
-    ...(targetBlock.parsed.applied_ids || []),
-    ...(updates.applyIds || []),
-  ];
-  const nextDismissed = [
-    ...(targetBlock.parsed.dismissed_ids || []),
-    ...(updates.dismissIds || []),
-  ];
+  const incomingApply = uniqueTrimmedIds(updates.applyIds || []);
+  const incomingDismiss = uniqueTrimmedIds(updates.dismissIds || []);
+  const incomingOverlap = findOverlappingIds(incomingApply, incomingDismiss);
+  if (incomingOverlap.length > 0) {
+    throw new Error(
+      `Conflicting IDs passed to both applied_ids and dismissed_ids: ${incomingOverlap.join(", ")}`
+    );
+  }
+
+  const existingApplied = uniqueTrimmedIds(targetBlock.parsed.applied_ids || []);
+  const existingDismissed = uniqueTrimmedIds(targetBlock.parsed.dismissed_ids || []);
+
+  const incomingApplySet = new Set(incomingApply);
+  const incomingDismissSet = new Set(incomingDismiss);
+
+  let nextApplied = updates.setAppliedIds
+    ? uniqueTrimmedIds(updates.setAppliedIds)
+    : uniqueTrimmedIds([...existingApplied, ...incomingApply]);
+  let nextDismissed = updates.setDismissedIds
+    ? uniqueTrimmedIds(updates.setDismissedIds)
+    : uniqueTrimmedIds([...existingDismissed, ...incomingDismiss]);
+
+  // Enforce mutual exclusivity: explicit apply wins over existing dismissed; explicit dismiss wins over existing applied.
+  if (incomingApplySet.size > 0) {
+    nextDismissed = nextDismissed.filter((id) => !incomingApplySet.has(id));
+  }
+  if (incomingDismissSet.size > 0) {
+    nextApplied = nextApplied.filter((id) => !incomingDismissSet.has(id));
+  }
+  // If using setAppliedIds/setDismissedIds without explicit incomingApply/incomingDismiss, keep applied_ids authoritative.
+  const finalAppliedSet = new Set(nextApplied);
+  nextDismissed = nextDismissed.filter((id) => !finalAppliedSet.has(id));
+
+  const appliedChanged =
+    nextApplied.length !== existingApplied.length ||
+    nextApplied.some((id, idx) => id !== existingApplied[idx]);
+  const dismissedChanged =
+    nextDismissed.length !== existingDismissed.length ||
+    nextDismissed.some((id, idx) => id !== existingDismissed[idx]);
+
   const desiredFields = {};
   if (typeof updates.lastMigratedRef === "string" && updates.lastMigratedRef.trim()) {
     desiredFields.last_migrated_ref = formatTomlString(updates.lastMigratedRef.trim());
   }
-  if ((updates.applyIds && updates.applyIds.length > 0) || updates.setAppliedIds) {
-    desiredFields.applied_ids = formatTomlStringArray(updates.setAppliedIds ?? nextApplied);
+  if (incomingApply.length > 0 || updates.setAppliedIds || appliedChanged) {
+    desiredFields.applied_ids = formatTomlStringArray(nextApplied);
   }
-  if ((updates.dismissIds && updates.dismissIds.length > 0) || updates.setDismissedIds) {
-    desiredFields.dismissed_ids = formatTomlStringArray(updates.setDismissedIds ?? nextDismissed);
+  if (incomingDismiss.length > 0 || updates.setDismissedIds || dismissedChanged) {
+    desiredFields.dismissed_ids = formatTomlStringArray(nextDismissed);
   }
 
   const blockLines = lines.slice(targetBlock.start, targetBlock.end);
@@ -964,6 +1023,7 @@ export function computePendingMigrations({
     const lastRef = upstream.last_migrated_ref || "";
     const appliedSet = new Set(upstream.applied_ids || []);
     const dismissedSet = new Set(upstream.dismissed_ids || []);
+    const overlappingIds = findOverlappingIds(upstream.applied_ids, upstream.dismissed_ids);
     const uninitialized = Boolean(currentRef && !lastRef);
     const drifted = Boolean(currentRef && (!lastRef || !refsMatch(currentRef, lastRef)));
 
@@ -988,7 +1048,9 @@ export function computePendingMigrations({
     const skipped = [];
     for (const item of extracted) {
       const id = item.frontmatter?.id || basename(item.path, ".md");
-      if (appliedSet.has(id)) {
+      if (appliedSet.has(id) && dismissedSet.has(id)) {
+        skipped.push({ id, path: item.path, reason: "conflict-applied-and-dismissed" });
+      } else if (appliedSet.has(id)) {
         skipped.push({ id, path: item.path, reason: "already-applied" });
       } else if (dismissedSet.has(id)) {
         skipped.push({ id, path: item.path, reason: "dismissed" });
@@ -1014,6 +1076,7 @@ export function computePendingMigrations({
       current_ref: currentRef,
       watermark_drifted: drifted,
       uninitialized,
+      overlapping_ids: overlappingIds,
       pending_count: pending.length,
       pending,
       skipped,
@@ -1024,6 +1087,7 @@ export function computePendingMigrations({
   return {
     total_upstreams: results.length,
     drifted_upstreams: results.filter((r) => r.watermark_drifted).length,
+    overlapping_upstreams: results.filter((r) => r.overlapping_ids.length > 0).length,
     total_pending: results.reduce((sum, r) => sum + r.pending_count, 0),
     upstreams: results,
   };
@@ -1033,8 +1097,12 @@ export function formatPendingMarkdown(report) {
   const lines = [];
   lines.push("# Migration Ledger Status");
   lines.push("");
+  const conflictSummary =
+    report.overlapping_upstreams > 0
+      ? ` | Ledger conflicts: ${report.overlapping_upstreams}`
+      : "";
   lines.push(
-    `- Registered upstreams: ${report.total_upstreams} | Drifted watermarks: ${report.drifted_upstreams} | Pending migrations: ${report.total_pending}`
+    `- Registered upstreams: ${report.total_upstreams} | Drifted watermarks: ${report.drifted_upstreams} | Pending migrations: ${report.total_pending}${conflictSummary}`
   );
   lines.push("");
 
@@ -1048,19 +1116,31 @@ export function formatPendingMarkdown(report) {
   for (const u of report.upstreams) {
     const status = u.error
       ? `ERROR: ${u.error}`
-      : !u.current_ref
-        ? "UNRESOLVED"
-        : !u.last_migrated_ref
-          ? "UNINITIALIZED"
-          : u.watermark_drifted
-            ? "DRIFTED"
-            : "SYNCED";
+      : u.overlapping_ids && u.overlapping_ids.length > 0
+        ? `CONFLICT: ${u.overlapping_ids.join(", ")}`
+        : !u.current_ref
+          ? "UNRESOLVED"
+          : !u.last_migrated_ref
+            ? "UNINITIALIZED"
+            : u.watermark_drifted
+              ? "DRIFTED"
+              : "SYNCED";
     lines.push(
       `| ${u.name} | ${u.repo} | ${u.kind} | \`${u.last_migrated_ref || "-"}\` | \`${u.current_ref || "-"}\` | ${status} | ${u.pending_count} |`
     );
   }
 
   for (const u of report.upstreams) {
+    if (u.overlapping_ids && u.overlapping_ids.length > 0) {
+      lines.push("");
+      lines.push(
+        `## Ledger Conflicts for ${u.name} (overlapping \`applied_ids\` & \`dismissed_ids\`)`
+      );
+      lines.push("");
+      for (const id of u.overlapping_ids) {
+        lines.push(`- \`${id}\` must appear in only one of \`applied_ids\` or \`dismissed_ids\`.`);
+      }
+    }
     if (u.pending.length === 0) continue;
     lines.push("");
     lines.push(`## Pending Entries for ${u.name} (\`${u.last_migrated_ref}..${u.current_ref}\`)`);
@@ -1246,7 +1326,16 @@ export async function main(argv = process.argv.slice(2)) {
     } else {
       process.stdout.write(formatPendingMarkdown(report));
     }
-    if (args.failOnPending && (report.total_pending > 0 || report.drifted_upstreams > 0)) {
+    if (report.overlapping_upstreams > 0) {
+      for (const u of report.upstreams) {
+        if (u.overlapping_ids && u.overlapping_ids.length > 0) {
+          console.error(
+            `[migration-ledger] Conflict in "${u.name}": ID(s) present in both applied_ids and dismissed_ids: ${u.overlapping_ids.join(", ")}`
+          );
+        }
+      }
+      process.exitCode = 1;
+    } else if (args.failOnPending && (report.total_pending > 0 || report.drifted_upstreams > 0)) {
       process.exitCode = 2;
     }
     return;
