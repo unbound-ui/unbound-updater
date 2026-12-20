@@ -49,8 +49,8 @@ use crate::network::mirror::{MirrorHealthTracker, build_rewrite_candidates_with_
 use crate::network::profile::{ResolvedDownloadConcurrency, SharedNetworkProfile};
 use crate::network::transport::{
     DEFAULT_DOWNLOAD_CONNECTIONS, DEFAULT_MIN_CHUNKED_BYTES, DownloadChunkCallback,
-    FileDownloadResponse, HttpDownloadResponse, MAX_DOWNLOAD_CONNECTIONS, MirrorHttpClient,
-    MirrorRequestOptions, ResumableDownloadRequest, RetryPolicy, part_file_path,
+    FileDownloadResponse, GlobalConcurrencyBudget, HttpDownloadResponse, MAX_DOWNLOAD_CONNECTIONS,
+    MirrorHttpClient, MirrorRequestOptions, ResumableDownloadRequest, RetryPolicy, part_file_path,
 };
 use crate::progress::{
     DominantSourceTracker, SessionSpeedTracker, ThrottledProgressReporter, UpdateProgressPhase,
@@ -1285,11 +1285,30 @@ impl UpdateCoordinator {
             kind: DownloadedActionKind,
         }
 
-        let max_connections = effective_connections_per_file(req.max_connections_per_file);
+        let resolved_concurrency = req.concurrency.unwrap_or_else(|| {
+            ResolvedDownloadConcurrency::Fixed(
+                effective_connections_per_file(req.max_connections_per_file) as u8,
+            )
+        });
+        let max_connections = resolved_concurrency.max_connections();
+        let configured_workers =
+            effective_concurrent_files(req.max_concurrent_downloads).max(1);
+        let (worker_cap, global_budget_limit) = match req.concurrency {
+            Some(c) => {
+                let cap = c.max_connections();
+                (configured_workers.min(cap).max(1), cap)
+            }
+            None => (
+                configured_workers,
+                configured_workers
+                    .saturating_mul(max_connections)
+                    .clamp(1, MAX_DOWNLOAD_CONNECTIONS),
+            ),
+        };
+        let global_budget = Arc::new(GlobalConcurrencyBudget::new(global_budget_limit));
         if !download_actions.is_empty() {
             let task_count = download_actions.len();
-            let worker_count =
-                effective_concurrent_files(req.max_concurrent_downloads).min(task_count);
+            let worker_count = worker_cap.min(task_count).max(1);
             let per_file_bytes: Vec<AtomicU64> =
                 (0..task_count).map(|_| AtomicU64::new(0)).collect();
             let initial_slot_baselines: Vec<Option<u64>> = download_actions
@@ -1362,6 +1381,7 @@ impl UpdateCoordinator {
                     let per_file_bytes_ref = &per_file_bytes;
                     let report_ref = &report_slot_progress;
                     let downloads_dir_ref = &downloads_dir;
+                    let global_budget_ref = &global_budget;
                     scope.spawn(move || {
                         loop {
                             if abort_flag_ref.load(Ordering::Acquire) {
@@ -1399,6 +1419,8 @@ impl UpdateCoordinator {
                                             &manifest.version,
                                             handle,
                                             max_connections,
+                                            resolved_concurrency,
+                                            Some(Arc::clone(global_budget_ref)),
                                         );
                                         let mut chunk_cb = |chunk_done: u64,
                                                             _item_total: Option<u64>,
@@ -1463,6 +1485,8 @@ impl UpdateCoordinator {
                                                     &manifest.version,
                                                     handle,
                                                     max_connections,
+                                                    resolved_concurrency,
+                                                    Some(Arc::clone(global_budget_ref)),
                                                     &mut |done, mirror| {
                                                         report_ref(
                                                             slot,
@@ -1502,6 +1526,8 @@ impl UpdateCoordinator {
                                             &manifest.version,
                                             handle,
                                             max_connections,
+                                            resolved_concurrency,
+                                            Some(Arc::clone(global_budget_ref)),
                                             &mut |done, mirror| {
                                                 report_ref(
                                                     slot,
@@ -1654,6 +1680,8 @@ impl UpdateCoordinator {
         version: &str,
         handle: &ActiveJobHandle,
         max_connections: usize,
+        concurrency: ResolvedDownloadConcurrency,
+        global_budget: Option<Arc<GlobalConcurrencyBudget>>,
         on_progress: &mut dyn FnMut(u64, Option<&str>),
     ) -> UpdaterResult<(Vec<u8>, u64)> {
         let cache_path = cache_artifact_path(downloads_dir, &file.archive_sha256, &file.path);
@@ -1664,6 +1692,8 @@ impl UpdateCoordinator {
             version,
             handle,
             max_connections,
+            concurrency,
+            global_budget,
         );
 
         let mut chunk_cb = |chunk_done: u64, _item_total: Option<u64>, mirror: Option<&str>| {
@@ -1724,13 +1754,22 @@ impl UpdateCoordinator {
             .filter(|s| !s.is_empty())
             .unwrap_or("full-package.tar.gz");
         let cached_archive_path = downloads_dir.join(archive_name);
+        let fallback_concurrency = req.concurrency.unwrap_or_else(|| {
+            ResolvedDownloadConcurrency::Fixed(
+                effective_connections_per_file(req.max_connections_per_file) as u8,
+            )
+        });
+        let fallback_max = fallback_concurrency.max_connections();
+        let fallback_budget = Arc::new(GlobalConcurrencyBudget::new(fallback_max));
         let dl_req = build_resumable_request(
             cached_archive_path.clone(),
             Some(fallback.expected_sha256.clone()),
             Some(fallback.size),
             &fallback.target_version,
             handle,
-            effective_connections_per_file(req.max_connections_per_file),
+            fallback_max,
+            fallback_concurrency,
+            Some(fallback_budget),
         );
 
         let started_at = Instant::now();
@@ -2128,6 +2167,7 @@ fn effective_connections_per_file(configured: usize) -> usize {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_resumable_request(
     dest_path: PathBuf,
     expected_sha256: Option<String>,
@@ -2135,6 +2175,8 @@ fn build_resumable_request(
     version: &str,
     handle: &ActiveJobHandle,
     max_connections: usize,
+    concurrency: ResolvedDownloadConcurrency,
+    global_budget: Option<Arc<GlobalConcurrencyBudget>>,
 ) -> ResumableDownloadRequest {
     let mut opts = MirrorRequestOptions::public_read_only();
     opts.cancel_flag = Some(Arc::clone(&handle.cancel_flag));
@@ -2149,8 +2191,8 @@ fn build_resumable_request(
         options: opts,
         retry_policy: RetryPolicy::default(),
         max_connections: clamped,
-        concurrency: ResolvedDownloadConcurrency::Fixed(clamped as u8),
-        global_budget: None,
+        concurrency,
+        global_budget,
         min_chunked_bytes: DEFAULT_MIN_CHUNKED_BYTES,
     }
 }
