@@ -40,29 +40,44 @@ fn direct_client_with_sleeper() -> (MirrorHttpClient, Arc<Mutex<Vec<Duration>>>)
 }
 
 #[test]
-fn profile_download_v4_missing_field_defaults_and_clamping() {
-    // 旧版 v4 JSON 缺失 download 字段时必须无损反序列化并回退默认值。
-    let default_json = serde_json::to_value(SharedNetworkProfile::default()).expect("serialize");
-    let mut legacy = default_json.clone();
-    legacy.as_object_mut().expect("object").remove("download");
+fn profile_download_v4_defaults_to_adaptive_and_clamping() {
+    let default_profile = SharedNetworkProfile::default();
+    let auto_max = NetworkDownloadConfig::auto_adaptive_max_threads();
+    assert_eq!(default_profile.schema_version, 4);
     assert_eq!(
-        legacy.get("schema_version").and_then(|v| v.as_u64()),
-        Some(4)
+        default_profile.download.mode,
+        DownloadConcurrencyMode::Adaptive
     );
-
-    let restored: SharedNetworkProfile =
-        serde_json::from_value(legacy).expect("deserialize legacy v4 profile without download");
-    assert_eq!(restored.schema_version, 4);
-    assert_eq!(restored.download.mode, DownloadConcurrencyMode::Manual);
     assert_eq!(
-        restored.download.manual_threads,
+        default_profile.download.manual_threads,
         DEFAULT_MANUAL_DOWNLOAD_THREADS
     );
-    assert_eq!(restored.download.manual_threads, 1);
-    assert_eq!(restored.download.adaptive_max_threads, 0);
+    assert_eq!(default_profile.download.manual_threads, 1);
+    assert_eq!(default_profile.download.adaptive_max_threads, 0);
     assert_eq!(
-        restored.download.resolve_concurrency(),
-        ResolvedDownloadConcurrency::Fixed(1)
+        default_profile.download.resolve_concurrency(),
+        ResolvedDownloadConcurrency::Adaptive {
+            max_connections: auto_max
+        }
+    );
+
+    let default_req = ResumableDownloadRequest::public_read_only(std::path::PathBuf::from("a.bin"));
+    assert_eq!(
+        default_req.concurrency,
+        ResolvedDownloadConcurrency::Adaptive {
+            max_connections: auto_max
+        }
+    );
+    assert_eq!(default_req.max_connections, usize::from(auto_max));
+
+    // 已移除 SharedNetworkProfile.download 上的旧配置 serde(default) 兼容垫片：
+    // 缺失 download 字段的旧版 v4 JSON 应明确拒绝反序列化。
+    let default_json = serde_json::to_value(&default_profile).expect("serialize");
+    let mut legacy = default_json;
+    legacy.as_object_mut().expect("object").remove("download");
+    assert!(
+        serde_json::from_value::<SharedNetworkProfile>(legacy).is_err(),
+        "profile JSON without download field should be rejected after removing legacy shim"
     );
 
     // 验证 manual_threads 非法值钳制边界（0/1/16/99）。

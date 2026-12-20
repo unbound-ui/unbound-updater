@@ -81,10 +81,10 @@ pub const MIN_ADAPTIVE_MAX_DOWNLOAD_THREADS: u8 = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DownloadConcurrencyMode {
-    /// 手动固定并发连接数（默认）。
-    #[default]
+    /// 手动固定并发连接数。
     Manual,
-    /// 智能自适应并发连接数。
+    /// 智能自适应并发连接数（默认）。
+    #[default]
     Adaptive,
 }
 
@@ -102,7 +102,9 @@ pub enum ResolvedDownloadConcurrency {
 
 impl Default for ResolvedDownloadConcurrency {
     fn default() -> Self {
-        Self::Fixed(DEFAULT_MANUAL_DOWNLOAD_THREADS)
+        Self::Adaptive {
+            max_connections: NetworkDownloadConfig::auto_adaptive_max_threads(),
+        }
     }
 }
 
@@ -127,10 +129,10 @@ impl ResolvedDownloadConcurrency {
     }
 }
 
-/// 共享下载并发加速配置（持久化于 `SharedNetworkProfile.download`，schema v4 向后兼容）。
+/// 共享下载并发加速配置（持久化于 `SharedNetworkProfile.download`，schema v4）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkDownloadConfig {
-    /// 并发模式（`manual` 或 `adaptive`，默认 `manual`）。
+    /// 并发模式（`manual` 或 `adaptive`，默认 `adaptive`）。
     #[serde(default)]
     pub mode: DownloadConcurrencyMode,
     /// 手动固定并发线程数（默认 `1`，归一化钳制 `1..=16`）。
@@ -148,7 +150,7 @@ const fn default_manual_threads() -> u8 {
 impl Default for NetworkDownloadConfig {
     fn default() -> Self {
         Self {
-            mode: DownloadConcurrencyMode::Manual,
+            mode: DownloadConcurrencyMode::Adaptive,
             manual_threads: DEFAULT_MANUAL_DOWNLOAD_THREADS,
             adaptive_max_threads: 0,
         }
@@ -227,8 +229,7 @@ pub struct SharedNetworkProfile {
     /// 网络代理与超时配置。
     #[serde(default)]
     pub proxy: NetworkProxyConfig,
-    /// 下载并发加速配置（schema v4 向后兼容新增字段，缺省回退 `Manual` + `1` 线程）。
-    #[serde(default)]
+    /// 下载并发加速配置（必填字段，默认 `Adaptive` + `adaptive_max_threads = 0` 自动定上限）。
     pub download: NetworkDownloadConfig,
     /// 镜像路由策略模式（`auto` / `direct_only` / `mirror_first`，默认 `auto` 区域与代理感知）。
     #[serde(default)]
@@ -853,6 +854,15 @@ mod tests {
         let profile = SharedNetworkProfile::default();
         assert_eq!(profile.schema_version, NETWORK_PROFILE_SCHEMA_VERSION);
         assert_eq!(profile.schema_version, 4);
+        assert_eq!(profile.download.mode, DownloadConcurrencyMode::Adaptive);
+        assert_eq!(profile.download.adaptive_max_threads, 0);
+        assert_eq!(profile.download.manual_threads, 1);
+        assert_eq!(
+            profile.download.resolve_concurrency(),
+            ResolvedDownloadConcurrency::Adaptive {
+                max_connections: NetworkDownloadConfig::auto_adaptive_max_threads()
+            }
+        );
         assert!(profile.builtin_mirrors_seeded);
         assert_eq!(profile.mirror_rules.len(), 7);
         assert_eq!(profile.seeded_builtin_ids.len(), 7);
@@ -868,6 +878,9 @@ mod tests {
     fn v1_profile_migrates_to_v3_and_seeds_once_while_preserving_custom_rules() {
         let v1_toml = r#"
 schema_version = 1
+
+[download]
+mode = "adaptive"
 
 [proxy]
 mode = "direct"
@@ -903,7 +916,7 @@ fallback_to_origin = true
         );
 
         // JSON 格式的 v1 档案同样应迁移并播种一次
-        let v1_json = r#"{"schema_version": 1, "proxy": {"mode": "auto"}, "mirror_rules": []}"#;
+        let v1_json = r#"{"schema_version": 1, "download": {"mode": "adaptive"}, "proxy": {"mode": "auto"}, "mirror_rules": []}"#;
         let migrated_json = SharedNetworkProfile::from_json_str(v1_json).unwrap();
         assert_eq!(migrated_json.schema_version, 4);
         assert!(migrated_json.builtin_mirrors_seeded);
@@ -915,6 +928,9 @@ fallback_to_origin = true
         let v2_toml = r#"
 schema_version = 2
 builtin_mirrors_seeded = true
+
+[download]
+mode = "adaptive"
 
 [proxy]
 mode = "auto"
@@ -986,6 +1002,9 @@ builtin = false
         let v2_edited_toml = r#"
 schema_version = 2
 builtin_mirrors_seeded = true
+
+[download]
+mode = "adaptive"
 
 [[mirror_rules]]
 id = "builtin-github-ghproxy-net"
@@ -1203,6 +1222,9 @@ builtin = true
 schema_version = 3
 builtin_mirrors_seeded = true
 
+[download]
+mode = "adaptive"
+
 [[mirror_rules]]
 id = "builtin-github-gh-proxy"
 name = "GitHub Mirror (gh-proxy.com)"
@@ -1269,6 +1291,9 @@ builtin = true
 schema_version = 3
 builtin_mirrors_seeded = true
 mirror_rules = []
+
+[download]
+mode = "adaptive"
 "#;
         let cleared = SharedNetworkProfile::from_toml_str(v3_cleared_toml).unwrap();
         assert_eq!(cleared.schema_version, 4);
@@ -1282,6 +1307,9 @@ mirror_rules = []
 schema_version = 4
 builtin_mirrors_seeded = true
 mirror_rules = []
+
+[download]
+mode = "adaptive"
 "#;
         let cleared = SharedNetworkProfile::from_toml_str(legacy_v4_cleared_toml).unwrap();
         assert_eq!(cleared.schema_version, 4);
@@ -1291,6 +1319,9 @@ mirror_rules = []
         let legacy_v4_all_disabled_toml = r#"
 schema_version = 4
 builtin_mirrors_seeded = true
+
+[download]
+mode = "adaptive"
 
 [[mirror_rules]]
 id = "builtin-github-gh-proxy"
