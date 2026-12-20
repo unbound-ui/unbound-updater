@@ -137,7 +137,7 @@ description: 能力的简要描述。当 [具体触发条件] 时使用。
 
 ## 双语与框架要求（本仓库）
 
-- agent 层全部内容（本 `SKILL.md` 与 `AGENTS.md`）必须中英双语，通过 `{% if options["skill_lang"] == "en" %}` … `{% else %}` … `{% endif %}` 分支实现（zh 为默认）；frontmatter 的 `description` 也要双语分支（供 UI 勾选列表展示）。
+- agent 层全部内容（本 `SKILL.md` 与 `AGENTS.md`）必须中英双语，通过 `{% if options["repo_lang"] == "en" %}` … `{% else %}` … `{% endif %}` 分支实现（zh 为默认）；frontmatter 的 `description` 也要双语分支（供 UI 勾选列表展示）。
 - **只有文档双语，代码不双语**：`.agents/skills/*/scripts/` 下的脚本一律英文——标识符、结构化字段名（`type` / `source` / `entry` 等）、注释、日志输出都用英文。脚本是被 agent、CI 与其他工具执行的共享基础设施，中文标识符会在编码、diff、shell 传参与工具链交接上出问题；中文含义写进 `SKILL.md`，不要本地化脚本。
 - 四条语言轴互相独立：`chinese_programming`（**目标项目**代码里的标识符）、`skill_lang`（文档语言）、`commit_zh`（提交信息语言）、技能脚本语言（恒为英文、无选项）。
 - 新增技能照抄 `commit` 技能的双语模板结构；新增语言时同步扩展 `skill_lang` 校验（CLI / core）。

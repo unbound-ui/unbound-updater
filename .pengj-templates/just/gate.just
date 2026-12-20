@@ -4,6 +4,7 @@
 # 对整个工作树跑代码语言守卫
 gate-check:
     @pengj-templates-cli gate check
+    @pengj-templates-cli gate check-ci-lang
 
 # 校验生成项目文案是否跟随语言轴：en 项目零汉字，zh 项目面向人的文案必须含中文。只检查 manifest 记录的模板托管文件。
 gate-lang:

@@ -51,7 +51,7 @@ run *ARGS:
 
 ## 4. 改模板里的 `.just` 文件
 
-面向人的注释必须同时写中英两支（`{% if options["skill_lang"] | default("zh") == "en" %} … `{% else %} … `{% endif %}`），且渲染出的中文结果要与改前逐字节一致。配方里的字面变量（如 `{{ARGS}}`）必须用 minijinja raw 块包住——照抄上面示例或任一现有 `.just` 模板的写法。`import` 按 `layers` 条件开关；模块头部注明归属层。
+面向人的注释必须同时写中英两支（`{% if options["repo_lang"] | default("zh") == "en" %} … `{% else %} … `{% endif %}`），且渲染出的中文结果要与改前逐字节一致。配方里的字面变量（如 `{{ARGS}}`）必须用 minijinja raw 块包住——照抄上面示例或任一现有 `.just` 模板的写法。`import` 按 `layers` 条件开关；模块头部注明归属层。
 
 完整命令映射、更多坑与无 bque 时的降级写法：[references/command-map.md](references/command-map.md)。
 

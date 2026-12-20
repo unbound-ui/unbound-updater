@@ -1233,6 +1233,9 @@ async function detectRepoLang(repo, explicitLang = null) {
     if (manifestObj && manifestObj.content) {
       const parsed = JSON.parse(Buffer.from(manifestObj.content, "base64").toString("utf8"));
       const opts = parsed?.options || {};
+      if (opts.repo_lang === "zh" || opts.repo_lang === "en") {
+        return opts.repo_lang;
+      }
       if (opts.skill_lang === "zh" || opts.commit_zh === true) {
         return "zh";
       }

@@ -197,7 +197,11 @@ function Get-DefaultCommitMessage {
     if (Test-Path $manifestPath) {
         try {
             $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
-            if ($null -ne $manifest.options.commit_zh) {
+            if ($null -ne $manifest.options.repo_lang) {
+                $commitZh = ($manifest.options.repo_lang -ne 'en')
+            } elseif ($null -ne $manifest.options.skill_lang) {
+                $commitZh = ($manifest.options.skill_lang -ne 'en')
+            } elseif ($null -ne $manifest.options.commit_zh) {
                 $commitZh = [bool]$manifest.options.commit_zh
             }
         } catch {

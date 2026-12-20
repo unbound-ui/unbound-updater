@@ -41,11 +41,26 @@
 #                            或在提交说明 / PR 正文中显式携带 `[skip-migration: <具体理由>]`；
 #                            留空或省略表示不启用。
 #   migration.doc_dir        上游迁移账本目录（默认："docs/migrations"）。
+#   ui_copy.scan_paths       可选：扫描面向用户 UI 文案内部开发信息泄露的相对路径/前缀列表
+#                            （Rust / JSON 文件或目录）；留空或省略表示不启用。
+#   ui_copy.extra_forbidden  可选：项目专属补充禁用词，与内置规则（doc-id、internal-path、
+#                            storage-engine、dev-jargon、dev-placeholder）合并生效。
+#   ui_copy.allow_patterns   可选：允许模式列表，命中行或字符串包含任一条目时放行。
+#   ui_copy.allow_files      可选：豁免文件路径子串或前缀列表。
+#   ui_copy.disabled_rules   可选：按规则 ID 禁用的内置规则列表。
 #
 # 可选 `[migration]` 配置示例（上游库可在托管块下方按需取消注释启用）：
 #   [migration]
 #   watch_paths = ["crates/core/src/**"]
 #   doc_dir = "docs/migrations"
+#
+# 可选 `[ui_copy]` 配置示例（含 UI 的仓库可在托管块下方按需取消注释启用）：
+#   [ui_copy]
+#   scan_paths = ["crates/ui/src", "crates/ui/i18n"]
+#   extra_forbidden = []
+#   allow_patterns = []
+#   allow_files = []
+#   disabled_rules = []
 #
 # 改这一块没有意义——下次 update 会覆盖。要改就改下面的值。
 # 块以下只有键值、没有注释：这是刻意的——说明放在块外就成了永远不更新的冻结文案，

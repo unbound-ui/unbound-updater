@@ -47,6 +47,10 @@ node .agents/skills/dependency-migrate/scripts/migration-ledger.mjs diff \
 | **`new-system`** | 评估上游新系统是否应在本仓接入或替换旧实现：适用则完成新系统接入与集成；若经评估明确不适用或暂缓，须在 PR 说明中记录理由。 | 接入写入 `--apply`，明确忽略写入 `--dismiss`。 |
 | **`deprecation`** | 低风险场景优先直接迁离废弃接口；若确需延后，先登记跟踪 Issue 再标记忽略。 | 已迁离写入 `--apply`，延后跟踪写入 `--dismiss`。 |
 
+**`applied_ids` vs `dismissed_ids` 判定红线（严格互斥）**：
+- 本仓未使用受影响模块、**零业务代码改动**且经评估无需接入的条目，**一律记入 `dismissed_ids`（`--dismiss`）**，严禁习惯性塞入 `applied_ids`。
+- 同一迁移 ID 在 `applied_ids` 与 `dismissed_ids` 中**严格互斥**：`mark-applied` 写入时会自动从另一侧移除冲突 ID，且 `pending` / `gate check-migration` / `migration check` 检测到重叠一律报错阻断。
+
 ### 第 3 步：完成迁移自检
 
 逐项执行条目 Frontmatter 中 `verification` 声明的编译与行为自检。在免编译云端沙盒环境下，遵循 `verify-routing` 委托远程 CI / `ci-worker` 验证，严禁本地执行 `cargo`/`rustc`/`just`。
