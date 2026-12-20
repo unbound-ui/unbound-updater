@@ -1,6 +1,6 @@
 ---
 id: 2026-12-20-download-concurrency-profile
-kind: compatible
+kind: new-system
 crates:
   - unbound-updater
 adrs: []

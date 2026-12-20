@@ -1286,13 +1286,12 @@ impl UpdateCoordinator {
         }
 
         let resolved_concurrency = req.concurrency.unwrap_or_else(|| {
-            ResolvedDownloadConcurrency::Fixed(
-                effective_connections_per_file(req.max_connections_per_file) as u8,
-            )
+            ResolvedDownloadConcurrency::Fixed(effective_connections_per_file(
+                req.max_connections_per_file,
+            ) as u8)
         });
         let max_connections = resolved_concurrency.max_connections();
-        let configured_workers =
-            effective_concurrent_files(req.max_concurrent_downloads).max(1);
+        let configured_workers = effective_concurrent_files(req.max_concurrent_downloads).max(1);
         let (worker_cap, global_budget_limit) = match req.concurrency {
             Some(c) => {
                 let cap = c.max_connections();
@@ -1755,9 +1754,9 @@ impl UpdateCoordinator {
             .unwrap_or("full-package.tar.gz");
         let cached_archive_path = downloads_dir.join(archive_name);
         let fallback_concurrency = req.concurrency.unwrap_or_else(|| {
-            ResolvedDownloadConcurrency::Fixed(
-                effective_connections_per_file(req.max_connections_per_file) as u8,
-            )
+            ResolvedDownloadConcurrency::Fixed(effective_connections_per_file(
+                req.max_connections_per_file,
+            ) as u8)
         });
         let fallback_max = fallback_concurrency.max_connections();
         let fallback_budget = Arc::new(GlobalConcurrencyBudget::new(fallback_max));

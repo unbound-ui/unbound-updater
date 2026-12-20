@@ -44,17 +44,20 @@ fn profile_download_v4_missing_field_defaults_and_clamping() {
     // 旧版 v4 JSON 缺失 download 字段时必须无损反序列化并回退默认值。
     let default_json = serde_json::to_value(SharedNetworkProfile::default()).expect("serialize");
     let mut legacy = default_json.clone();
-    legacy
-        .as_object_mut()
-        .expect("object")
-        .remove("download");
-    assert_eq!(legacy.get("schema_version").and_then(|v| v.as_u64()), Some(4));
+    legacy.as_object_mut().expect("object").remove("download");
+    assert_eq!(
+        legacy.get("schema_version").and_then(|v| v.as_u64()),
+        Some(4)
+    );
 
     let restored: SharedNetworkProfile =
         serde_json::from_value(legacy).expect("deserialize legacy v4 profile without download");
     assert_eq!(restored.schema_version, 4);
     assert_eq!(restored.download.mode, DownloadConcurrencyMode::Manual);
-    assert_eq!(restored.download.manual_threads, DEFAULT_MANUAL_DOWNLOAD_THREADS);
+    assert_eq!(
+        restored.download.manual_threads,
+        DEFAULT_MANUAL_DOWNLOAD_THREADS
+    );
     assert_eq!(restored.download.manual_threads, 1);
     assert_eq!(restored.download.adaptive_max_threads, 0);
     assert_eq!(
@@ -420,10 +423,14 @@ fn slow_tail_connection_triggers_steal_or_eviction_by_another_connection() {
             {
                 s_start.store(start as usize, Ordering::SeqCst);
                 s_end.store(end as usize, Ordering::SeqCst);
-                return resp.with_rate_limit_bps(64 * 1024).with_write_chunk_size(4096);
+                return resp
+                    .with_rate_limit_bps(64 * 1024)
+                    .with_write_chunk_size(4096);
             }
             if slow_cid.load(Ordering::SeqCst) == ctx.conn_id as usize {
-                return resp.with_rate_limit_bps(64 * 1024).with_write_chunk_size(4096);
+                return resp
+                    .with_rate_limit_bps(64 * 1024)
+                    .with_write_chunk_size(4096);
             }
         }
         resp
@@ -444,7 +451,10 @@ fn slow_tail_connection_triggers_steal_or_eviction_by_another_connection() {
     let victim_cid = slow_conn_id.load(Ordering::SeqCst) as u64;
     let orig_start = slow_range_start.load(Ordering::SeqCst) as u64;
     let orig_end = slow_range_end.load(Ordering::SeqCst) as u64;
-    assert!(victim_cid > 0, "at least one ranged request should have been slowed");
+    assert!(
+        victim_cid > 0,
+        "at least one ranged request should have been slowed"
+    );
 
     let taken_over = server.metrics().requests().into_iter().any(|r| {
         if r.conn_id == victim_cid {
@@ -469,14 +479,15 @@ fn rate_limit_429_and_503_retry_after_and_backoff_sleeper() {
 
     let payload_s = Arc::clone(&payload);
     let step_s = Arc::clone(&step);
-    let server = FaultInjectionServer::start(move |_ctx| match step_s.fetch_add(1, Ordering::SeqCst) {
-        0 => FaultResponse::status_empty(429, "Too Many Requests").with_header("Retry-After", "7"),
-        1 => {
-            FaultResponse::status_empty(429, "Too Many Requests").with_header("Retry-After", "999")
-        }
-        2 => FaultResponse::status_empty(503, "Service Unavailable"),
-        _ => FaultResponse::ok_bytes((*payload_s).clone()),
-    });
+    let server =
+        FaultInjectionServer::start(move |_ctx| match step_s.fetch_add(1, Ordering::SeqCst) {
+            0 => FaultResponse::status_empty(429, "Too Many Requests")
+                .with_header("Retry-After", "7"),
+            1 => FaultResponse::status_empty(429, "Too Many Requests")
+                .with_header("Retry-After", "999"),
+            2 => FaultResponse::status_empty(503, "Service Unavailable"),
+            _ => FaultResponse::ok_bytes((*payload_s).clone()),
+        });
 
     let (client, sleeps) = direct_client_with_sleeper();
     let dir = TempDirGuard::new("retry-after");
@@ -637,10 +648,16 @@ fn sha256_mismatch_triggers_error_and_does_not_keep_corrupt_dest() {
         .expect_err("wrong expected_sha256 must fail verification");
     let msg = err.to_string().to_ascii_lowercase();
     assert!(
-        msg.contains("sha") || msg.contains("checksum") || msg.contains("digest") || msg.contains("hash"),
+        msg.contains("sha")
+            || msg.contains("checksum")
+            || msg.contains("digest")
+            || msg.contains("hash"),
         "expected checksum error message, got: {err}"
     );
-    assert!(!dest.exists(), "corrupt destination file must not remain on disk");
+    assert!(
+        !dest.exists(),
+        "corrupt destination file must not remain on disk"
+    );
 }
 
 #[test]

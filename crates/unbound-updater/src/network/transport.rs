@@ -970,8 +970,8 @@ impl MirrorHttpClient {
             let effective_connections = req.max_connections.clamp(1, MAX_DOWNLOAD_CONNECTIONS);
             let known_total = meta.total_bytes.or(req.expected_total_bytes);
             let has_single_stream_partial = meta.chunks.is_empty() && initial_part_len > 0;
-            let below_min_threshold = known_total
-                .is_some_and(|total| total < req.min_chunked_bytes.max(2));
+            let below_min_threshold =
+                known_total.is_some_and(|total| total < req.min_chunked_bytes.max(2));
             let try_chunked = clean_round == 0
                 && effective_connections > 1
                 && !has_single_stream_partial
@@ -1135,14 +1135,11 @@ impl MirrorHttpClient {
 
         let total_bytes = probe.total_bytes;
         let is_adaptive = req.concurrency.is_adaptive();
-        let budget_cap = req
-            .global_budget
-            .as_deref()
-            .map_or(MAX_DOWNLOAD_CONNECTIONS, GlobalConcurrencyBudget::max_connections);
-        let max_limit = connections
-            .min(budget_cap)
-            .min(total_bytes as usize)
-            .max(1);
+        let budget_cap = req.global_budget.as_deref().map_or(
+            MAX_DOWNLOAD_CONNECTIONS,
+            GlobalConcurrencyBudget::max_connections,
+        );
+        let max_limit = connections.min(budget_cap).min(total_bytes as usize).max(1);
         if max_limit <= 1 {
             return Ok(None);
         }
@@ -1532,10 +1529,7 @@ impl MirrorHttpClient {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .unwrap_or(CompletedPartTransfer {
                 status_code: 206,
-                final_url: meta
-                    .final_url
-                    .clone()
-                    .unwrap_or(probe.final_url),
+                final_url: meta.final_url.clone().unwrap_or(probe.final_url),
                 rule_id: probe.rule_id,
                 active_mirror_name: probe.active_mirror_name,
             });
@@ -4018,7 +4012,9 @@ fn assign_or_steal_chunk(
                     {
                         return false;
                     }
-                    let elapsed = c.started_at.map_or(Duration::ZERO, |t| now.duration_since(t));
+                    let elapsed = c
+                        .started_at
+                        .map_or(Duration::ZERO, |t| now.duration_since(t));
                     if elapsed < grace {
                         return false;
                     }

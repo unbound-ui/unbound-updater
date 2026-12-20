@@ -14,7 +14,10 @@ use std::time::{Duration, Instant};
 
 /// 服务端记录的单条 HTTP 请求快照。
 #[derive(Debug, Clone)]
-#[expect(dead_code, reason = "diagnostic snapshot fields retained for future assertions")]
+#[expect(
+    dead_code,
+    reason = "diagnostic snapshot fields retained for future assertions"
+)]
 pub struct RecordedRequest {
     /// 全局请求序号（从 0 递增）。
     pub seq: usize,
@@ -147,7 +150,10 @@ impl FaultResponse {
         self
     }
 
-    #[expect(dead_code, reason = "helper builder retained for fault injection tests")]
+    #[expect(
+        dead_code,
+        reason = "helper builder retained for fault injection tests"
+    )]
     pub fn with_close_after(mut self, close_after: bool) -> Self {
         self.close_after = close_after;
         self
@@ -245,7 +251,10 @@ impl FaultInjectionServer {
         handler: impl Fn(&HandlerContext) -> FaultResponse + Send + Sync + 'static,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback fault server");
-        let port = listener.local_addr().expect("fault server local addr").port();
+        let port = listener
+            .local_addr()
+            .expect("fault server local addr")
+            .port();
         let shutdown = Arc::new(AtomicBool::new(false));
         let metrics = Arc::new(ServerMetrics::default());
         let handler: HandlerFn = Arc::new(handler);
@@ -410,7 +419,8 @@ fn handle_connection(
 
         let close_conn = resp.close_after || client_wants_close;
         let is_head = method.eq_ignore_ascii_case("HEAD");
-        let write_ok = write_fault_response(&mut write_stream, &resp, is_head, close_conn, &shutdown);
+        let write_ok =
+            write_fault_response(&mut write_stream, &resp, is_head, close_conn, &shutdown);
         if !write_ok || close_conn {
             break;
         }
@@ -476,9 +486,13 @@ fn write_fault_response(
     }
 
     let ok = match &resp.body {
-        ResponseBody::Fixed(data) => {
-            write_paced(stream, data, resp.write_chunk_size, resp.rate_limit_bps, shutdown)
-        }
+        ResponseBody::Fixed(data) => write_paced(
+            stream,
+            data,
+            resp.write_chunk_size,
+            resp.rate_limit_bps,
+            shutdown,
+        ),
         ResponseBody::Chunked { data, chunk_size } => {
             let step = (*chunk_size).max(1);
             let mut ok = true;
@@ -516,11 +530,7 @@ fn write_fault_response(
             false
         }
     };
-    if ok {
-        stream.flush().is_ok()
-    } else {
-        false
-    }
+    if ok { stream.flush().is_ok() } else { false }
 }
 
 /// 按单连接速率上限分块写出响应字节。
@@ -629,22 +639,81 @@ pub fn make_payload(len: usize, seed: u8) -> Vec<u8> {
 /// 纯标准库实现的 SHA-256（FIPS 180-4），返回小写十六进制摘要。
 pub fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
-        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1,
-        0x923f_82a4, 0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3,
-        0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786,
-        0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
-        0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7, 0xc6e0_0bf3, 0xd5a7_9147,
-        0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13,
-        0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
-        0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
-        0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a,
-        0x5b9c_ca4f, 0x682e_6ff3, 0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208,
-        0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
     ];
 
     let mut h: [u32; 8] = [
-        0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
-        0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
     ];
 
     let bit_len = (data.len() as u64) * 8;
