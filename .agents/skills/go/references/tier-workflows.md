@@ -1,8 +1,8 @@
-# 分档工作流与视觉交付细则（Autopilot 参考文档）
+# 分档工作流与视觉交付细则（Go 参考文档）
 
 ## 1. C 档：Wayfinder 全自动不停步接力协议
 
-进入 **C 档**（迷雾/大型架构变更）时，`autopilot` 显式覆写 `wayfinder` 的全部 **4 处停步点**（“只做规划不直接施工”、“制图后停下”、“每次会话绝不解决超过一张工单”、“`grilling`/`prototype` HITL 停步”）：
+进入 **C 档**（迷雾/大型架构变更）时，`go` 显式覆写 `wayfinder` 的全部 **4 处停步点**（“只做规划不直接施工”、“制图后停下”、“每次会话绝不解决超过一张工单”、“`grilling`/`prototype` HITL 停步”）：
 
 1. 派发全新上下文 **Planner 子代理**（只传 `wayfinder/SKILL.md` 路径与上下文指针；Planner 首步自读技能并向 Commander 发起反向请示确认后再发布）绘制 `wayfinder:map` 与首批子工单，发布后**不停步**，立即进入持续前沿循环直至 `Not yet specified` 全部毕业且所有子工单关闭：
    - **`wayfinder:research`** → 并发 **调研子 Agent（Researcher）**（按模块打包为 2–3 个研究包），将带引用结论沉淀至一次性 `research/<name>` 笔记/分支；
@@ -14,7 +14,7 @@
 
 ## 2. Q 档：串行分片 QA 巡检、唯一草稿 Spec 归集与合后终验
 
-进入 **Q 档**（`/autopilot /qa-accept` 或 `/qa-accept --auto`）时：
+进入 **Q 档**（`/go /qa-accept` 或 `/qa-accept --auto`）时：
 
 1. 严格执行 `qa-accept` 的 5 段式编排骨架与物理显卡实机零破坏安全红线（隔离 worktree、共享 `CARGO_TARGET_DIR` + `bque` 排队、Windows 共享 target 禁 `sccache`、物理显卡实机 GPU 与云端桌面热机 Lavapipe 自动切换）。
 2. 将验收范围切分为 **3–5 个串行批次**，逐批派发有界 **QA 分片子 Agent** 执行，主上下文保持极薄。

@@ -1,4 +1,4 @@
-# 联邦跨仓拓扑与级联直合协议（Autopilot 参考文档）
+# 联邦跨仓拓扑与级联直合协议（Go 参考文档）
 
 将当前凭证可访问的个人账号及全部组织下的关联仓库视为**同一个完整工程整体**。
 
@@ -22,10 +22,10 @@
 
 ```bash
 # 生成 Markdown 格式 DAG 级联清账表（上游存在迁移账本时附加 --check-migration <id>）
-node .agents/skills/autopilot/scripts/discover-dependents.mjs --upstream <owner/repo> --check-migration <id> --markdown
+node .agents/skills/go/scripts/discover-dependents.mjs --upstream <owner/repo> --check-migration <id> --markdown
 
 # 输出结构化 JSON（供波次调度与子代理派单消费）
-node .agents/skills/autopilot/scripts/discover-dependents.mjs --upstream <owner/repo> --json
+node .agents/skills/go/scripts/discover-dependents.mjs --upstream <owner/repo> --json
 ```
 
 2. **自动排除与默认分支自适应**：

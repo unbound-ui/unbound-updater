@@ -130,11 +130,11 @@ Wayfinder 默认是**规划**：每张工单解决一个决策；当道路彻底
 
 ## Autopilot 全自动接力覆写契约
 
-手动调用 `/wayfinder` 时，上文全部 HITL、制图后停下与单会话限解一单规则保持原样生效。当由 **`autopilot`（C 档）**调用时，以下 **4 处停步点自动解除**：
+手动调用 `/wayfinder` 时，上文全部 HITL、制图后停下与单会话限解一单规则保持原样生效。当由 **`go`（C 档）**调用时，以下 **4 处停步点自动解除**：
 1. **“只做规划，不直接施工”**——迷雾清零后立即转入实现，不停在地图边缘；
 2. **“制图后停下”**——创建 `wayfinder:map` 与首批子工单后不停步，立即进入前沿循环；
 3. **“每次会话绝不解决超过一张工单”**——由主代理（Commander）通过有界子代理接力持续推进每一波前沿并毕业迷雾，直至 `Not yet specified` 清空且所有子工单关闭；
-4. **`grilling` / `prototype` HITL 停步**——全部映射为对应子代理接力自主收敛（仅命中 `autopilot` 硬熔断红线时暂停问人）：
+4. **`grilling` / `prototype` HITL 停步**——全部映射为对应子代理接力自主收敛（仅命中 `go` 硬熔断红线时暂停问人）：
    - `wayfinder:research` → 并发 **Researcher 子代理**（按模块打包为 2–3 个研究包）；
    - `wayfinder:prototype` → **Prototyper 子代理**（按 `verify-routing` 路由执行一次性 Spike/Benchmark 并沉淀量化数据）；
    - `wayfinder:grilling` → **对抗式双代理 Grill（`Griller Subagent ↔ Commander`）**（严禁在单上下文内自问自答）；

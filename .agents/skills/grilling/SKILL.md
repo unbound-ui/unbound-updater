@@ -32,7 +32,7 @@ description: >-
 
 ## Autopilot 对抗式双代理模式（Griller Subagent ↔ Commander）
 
-手动调用 `/grill-me` 时，上文面向人类逐轮追问的全部规则保持不变。当在 **`autopilot`** 下以全新上下文 **Griller 子代理**身份被拉起时：
+手动调用 `/grill-me` 时，上文面向人类逐轮追问的全部规则保持不变。当在 **`go`** 下以全新上下文 **Griller 子代理**身份被拉起时：
 1. **防步数膨胀批量轮次制（严禁逐题单问，最多 2–3 轮强制收敛）**：Griller **严禁逐题单问**。必须以严苛 Staff Engineer 视角自行查实代码与文档事实，每轮沿用 `❓ Q1 / ➡️` 格式打包抛出 **3–5 个核心未决分支问题**（每题自带代码实证与明确推荐选项）；主代理（Commander）**严禁为了回答 Grill 下场读大段源码**，必须直接基于全局上下文、已关闭的 Research/Prototype 实证与 ADR/GLOSSARY 约束逐条果断作答，通过 `send_message` 回传给同一 Griller，并在最多 **2–3 轮**内强制收敛至 `GRILL_CONVERGED`。
 2. **收口哨兵（`GRILL_CONVERGED`）与《拷打裁决纪要》**：在 **2–3 轮内**确认无阻断性歧义后，输出精确哨兵标记 `GRILL_CONVERGED` 及结构化**《拷打裁决纪要》**，直接喂给 `to-spec`：
    ```markdown
@@ -44,4 +44,4 @@ description: >-
    - **ADR / GLOSSARY 更新项**：<需同步的架构决策/术语，或无>
    - **残余约束**：<传递给 `to-spec` / `to-tickets` 的护栏与无交集边界>
    ```
-3. **升级人类边界**：常规工程权衡一律由 Griller ↔ Commander 闭环消化，**仅**当问题命中 `autopilot` 硬熔断红线（不可逆持久化/数据库风险、外部付费/凭据、纯主观 `S3` 审美拍板）时才升级交由人类拍板。
+3. **升级人类边界**：常规工程权衡一律由 Griller ↔ Commander 闭环消化，**仅**当问题命中 `go` 硬熔断红线（不可逆持久化/数据库风险、外部付费/凭据、纯主观 `S3` 审美拍板）时才升级交由人类拍板。

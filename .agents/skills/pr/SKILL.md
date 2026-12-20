@@ -164,7 +164,7 @@ function expandSkill(command: string): string {
   - 通过 `gh >= v2.107.0 --attach` 交付 **1–3 个精选省流量 GitHub 原生 `user-attachments` 视觉证据**以通过 `gate.yml`——静态 Before/After 对比图统一使用 **WebP（`q=82–85`，目标 `< 300 KB`、硬上限 `1 MiB`）**，动态交互统一使用**高压缩 H.264 MP4（`libx264`、`yuv420p`、`CRF 28`、`15–20fps`、`-movflags +faststart`，无声加 `-an`，`<= 20s`，目标 `< 1.5 MiB`、硬上限 `4 MiB`，裸链接独占一行，严禁 `#alt`、严禁进 Markdown 表格，禁 WebM/GIF）**；严禁使用草稿 Release `untagged-*` 链接。
   - 热区、焦点、拖拽或避让改动额外附 **1 张“干净成品图 + 半透明轨迹/热区叠加”双帧诊断图**（默认 WebP；仅在明确要求无损像素级比对时可特例附 PNG）。
   - 在**云端桌面热机（软光栅实机 / Live DevBox）**采集并严格执行采集前脱敏（清屏且仅留目标窗口，禁令牌入镜）及 6 项采图即 QA 门禁；仅涉及物理 GPU 驱动/解码/高刷等硬件项时才标注**物理显卡实机（L4 硬件实机）**待验项。
-  - **四技能职责边界**：`pr` 仅负责在 PR 正文或评论交付 1–3 个精选省流量视觉证据以通过门禁，**不维护**主干常驻视觉画廊（常驻画廊更新委派 `visual-boards`，热机巡检/采图/缺陷分流归 `qa-accept`，端到端编排与父 Spec 视觉收口归 `autopilot`）。
+  - **四技能职责边界**：`pr` 仅负责在 PR 正文或评论交付 1–3 个精选省流量视觉证据以通过门禁，**不维护**主干常驻视觉画廊（常驻画廊更新委派 `visual-boards`，热机巡检/采图/缺陷分流归 `qa-accept`，端到端编排与父 Spec 视觉收口归 `go`）。
   - 命中 `ui_paths` 的纯重构无视觉变化改动须显式声明 `[skip-visual: <理由>]`；同 PR 多轮迭代原地编辑更新唯一视觉评论（`--edit-last`），禁止盖楼。
 - **迁移账本与水位线门禁（命中 `[migration]` 或 `.pengj-templates/migrations.toml` 时强制）**：
   - **上游仓库**：凡改动公开 API、引入新子系统或命中 `.pengj-templates/gate.toml` 中 `[migration].watch_paths`，必须同步提交分片迁移条目 `docs/migrations/YYYY-MM-DD-<slug>.md` 并在 PR 正文注明；若确无下游迁移影响（纯内部重构、测试补充或纯打包变更），须在 PR 正文显式填写 `[skip-migration: <具体理由>]`（严禁留空理由）。
