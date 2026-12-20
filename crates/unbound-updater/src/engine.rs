@@ -46,11 +46,11 @@ use crate::local_package::{
     LocalPackageStageReport, LocalPackageStageRequest, inspect_and_verify_local_package,
 };
 use crate::network::mirror::{MirrorHealthTracker, build_rewrite_candidates_with_health};
-use crate::network::profile::SharedNetworkProfile;
+use crate::network::profile::{ResolvedDownloadConcurrency, SharedNetworkProfile};
 use crate::network::transport::{
     DEFAULT_DOWNLOAD_CONNECTIONS, DEFAULT_MIN_CHUNKED_BYTES, DownloadChunkCallback,
-    FileDownloadResponse, HttpDownloadResponse, MAX_DOWNLOAD_CONNECTIONS, MirrorHttpClient,
-    MirrorRequestOptions, ResumableDownloadRequest, RetryPolicy, part_file_path,
+    FileDownloadResponse, GlobalConcurrencyBudget, HttpDownloadResponse, MAX_DOWNLOAD_CONNECTIONS,
+    MirrorHttpClient, MirrorRequestOptions, ResumableDownloadRequest, RetryPolicy, part_file_path,
 };
 use crate::progress::{
     DominantSourceTracker, SessionSpeedTracker, ThrottledProgressReporter, UpdateProgressPhase,
@@ -369,6 +369,8 @@ pub struct IncrementalUpdateRequest {
     pub max_concurrent_downloads: usize,
     /// 单文件多线程 HTTP `Range` 分片并发连接数（`0` 时按默认 [`DEFAULT_DOWNLOAD_CONNECTIONS`]）。
     pub max_connections_per_file: usize,
+    /// 可选运行时下载并发策略（缺省读取 `SharedNetworkProfile.download.resolve_concurrency()`）。
+    pub concurrency: Option<ResolvedDownloadConcurrency>,
     /// 可选 GitHub 仓库标识（`owner/repo`）；提供且未设 `manifest_url_override` 时，
     /// 先走资产真实存在发现，避免发版编译窗口期 404 误报。
     pub github_repo: Option<String>,
@@ -1283,11 +1285,39 @@ impl UpdateCoordinator {
             kind: DownloadedActionKind,
         }
 
-        let max_connections = effective_connections_per_file(req.max_connections_per_file);
+        let resolved_concurrency = req.concurrency.unwrap_or_else(|| {
+            ResolvedDownloadConcurrency::Fixed(effective_connections_per_file(
+                req.max_connections_per_file,
+            ) as u8)
+        });
+        let max_connections = resolved_concurrency.max_connections();
+        let (worker_cap, global_budget_limit) = match req.concurrency {
+            Some(c) => {
+                let configured_workers =
+                    effective_concurrent_files(req.max_concurrent_downloads).max(1);
+                let cap = c.max_connections();
+                (configured_workers.min(cap).max(1), cap)
+            }
+            None if req.max_concurrent_downloads > 1 => {
+                // 显式传入多文件并发数的旧版调用方按其参数执行
+                let configured_workers =
+                    req.max_concurrent_downloads.clamp(1, MAX_CONCURRENT_FILES);
+                (
+                    configured_workers,
+                    configured_workers
+                        .saturating_mul(max_connections)
+                        .clamp(1, MAX_DOWNLOAD_CONNECTIONS),
+                )
+            }
+            None => {
+                // 未显式指定并发策略且未放大多文件并发时，默认遵循档案 Fixed(1) 全局预算
+                (1, max_connections.max(1))
+            }
+        };
+        let global_budget = Arc::new(GlobalConcurrencyBudget::new(global_budget_limit));
         if !download_actions.is_empty() {
             let task_count = download_actions.len();
-            let worker_count =
-                effective_concurrent_files(req.max_concurrent_downloads).min(task_count);
+            let worker_count = worker_cap.min(task_count).max(1);
             let per_file_bytes: Vec<AtomicU64> =
                 (0..task_count).map(|_| AtomicU64::new(0)).collect();
             let initial_slot_baselines: Vec<Option<u64>> = download_actions
@@ -1347,7 +1377,8 @@ impl UpdateCoordinator {
                             detail,
                             dominant_mirror,
                         )
-                        .with_active_source_count(Some(active_sources)),
+                        .with_active_source_count(Some(active_sources))
+                        .with_active_threads(Some(global_budget.in_flight().max(1))),
                     );
                 };
 
@@ -1360,6 +1391,7 @@ impl UpdateCoordinator {
                     let per_file_bytes_ref = &per_file_bytes;
                     let report_ref = &report_slot_progress;
                     let downloads_dir_ref = &downloads_dir;
+                    let global_budget_ref = &global_budget;
                     scope.spawn(move || {
                         loop {
                             if abort_flag_ref.load(Ordering::Acquire) {
@@ -1397,6 +1429,8 @@ impl UpdateCoordinator {
                                             &manifest.version,
                                             handle,
                                             max_connections,
+                                            resolved_concurrency,
+                                            Some(Arc::clone(global_budget_ref)),
                                         );
                                         let mut chunk_cb = |chunk_done: u64,
                                                             _item_total: Option<u64>,
@@ -1461,6 +1495,8 @@ impl UpdateCoordinator {
                                                     &manifest.version,
                                                     handle,
                                                     max_connections,
+                                                    resolved_concurrency,
+                                                    Some(Arc::clone(global_budget_ref)),
                                                     &mut |done, mirror| {
                                                         report_ref(
                                                             slot,
@@ -1500,6 +1536,8 @@ impl UpdateCoordinator {
                                             &manifest.version,
                                             handle,
                                             max_connections,
+                                            resolved_concurrency,
+                                            Some(Arc::clone(global_budget_ref)),
                                             &mut |done, mirror| {
                                                 report_ref(
                                                     slot,
@@ -1652,6 +1690,8 @@ impl UpdateCoordinator {
         version: &str,
         handle: &ActiveJobHandle,
         max_connections: usize,
+        concurrency: ResolvedDownloadConcurrency,
+        global_budget: Option<Arc<GlobalConcurrencyBudget>>,
         on_progress: &mut dyn FnMut(u64, Option<&str>),
     ) -> UpdaterResult<(Vec<u8>, u64)> {
         let cache_path = cache_artifact_path(downloads_dir, &file.archive_sha256, &file.path);
@@ -1662,6 +1702,8 @@ impl UpdateCoordinator {
             version,
             handle,
             max_connections,
+            concurrency,
+            global_budget,
         );
 
         let mut chunk_cb = |chunk_done: u64, _item_total: Option<u64>, mirror: Option<&str>| {
@@ -1722,13 +1764,23 @@ impl UpdateCoordinator {
             .filter(|s| !s.is_empty())
             .unwrap_or("full-package.tar.gz");
         let cached_archive_path = downloads_dir.join(archive_name);
+        let fallback_concurrency = req.concurrency.unwrap_or_else(|| {
+            ResolvedDownloadConcurrency::Fixed(effective_connections_per_file(
+                req.max_connections_per_file,
+            ) as u8)
+        });
+        let fallback_max = fallback_concurrency.max_connections();
+        let fallback_budget = Arc::new(GlobalConcurrencyBudget::new(fallback_max));
+        let fallback_budget_cb = Arc::clone(&fallback_budget);
         let dl_req = build_resumable_request(
             cached_archive_path.clone(),
             Some(fallback.expected_sha256.clone()),
             Some(fallback.size),
             &fallback.target_version,
             handle,
-            effective_connections_per_file(req.max_connections_per_file),
+            fallback_max,
+            fallback_concurrency,
+            Some(fallback_budget),
         );
 
         let started_at = Instant::now();
@@ -1759,7 +1811,8 @@ impl UpdateCoordinator {
                     "downloading full fallback package",
                     dominant_mirror,
                 )
-                .with_active_source_count(Some(active_sources)),
+                .with_active_source_count(Some(active_sources))
+                .with_active_threads(Some(fallback_budget_cb.in_flight().max(1))),
             );
         };
 
@@ -2126,6 +2179,10 @@ fn effective_connections_per_file(configured: usize) -> usize {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper forwards per-request resumable download options without introducing a one-off wrapper struct"
+)]
 fn build_resumable_request(
     dest_path: PathBuf,
     expected_sha256: Option<String>,
@@ -2133,11 +2190,14 @@ fn build_resumable_request(
     version: &str,
     handle: &ActiveJobHandle,
     max_connections: usize,
+    concurrency: ResolvedDownloadConcurrency,
+    global_budget: Option<Arc<GlobalConcurrencyBudget>>,
 ) -> ResumableDownloadRequest {
     let mut opts = MirrorRequestOptions::public_read_only();
     opts.cancel_flag = Some(Arc::clone(&handle.cancel_flag));
     opts.pause_flag = Some(Arc::clone(&handle.pause_flag));
     opts.retry_counter = Some(Arc::clone(&handle.retry_counter));
+    let clamped = max_connections.clamp(1, MAX_DOWNLOAD_CONNECTIONS);
     ResumableDownloadRequest {
         dest_path,
         expected_sha256,
@@ -2145,7 +2205,9 @@ fn build_resumable_request(
         version: Some(version.to_string()),
         options: opts,
         retry_policy: RetryPolicy::default(),
-        max_connections: max_connections.clamp(1, MAX_DOWNLOAD_CONNECTIONS),
+        max_connections: clamped,
+        concurrency,
+        global_budget,
         min_chunked_bytes: DEFAULT_MIN_CHUNKED_BYTES,
     }
 }
@@ -2687,6 +2749,7 @@ mod tests {
             }),
             max_concurrent_downloads: DEFAULT_MAX_CONCURRENT_FILES,
             max_connections_per_file: DEFAULT_DOWNLOAD_CONNECTIONS,
+            concurrency: None,
             github_repo: None,
             channel: ReleaseChannel::Stable,
         };
@@ -2775,6 +2838,7 @@ mod tests {
             }),
             max_concurrent_downloads: DEFAULT_MAX_CONCURRENT_FILES,
             max_connections_per_file: DEFAULT_DOWNLOAD_CONNECTIONS,
+            concurrency: None,
             github_repo: None,
             channel: ReleaseChannel::Stable,
         };
@@ -2955,6 +3019,7 @@ mod tests {
             full_package_fallback: None,
             max_concurrent_downloads: DEFAULT_MAX_CONCURRENT_FILES,
             max_connections_per_file: DEFAULT_DOWNLOAD_CONNECTIONS,
+            concurrency: None,
             github_repo: None,
             channel: ReleaseChannel::Stable,
         };
@@ -3040,6 +3105,7 @@ mod tests {
             }),
             max_concurrent_downloads: DEFAULT_MAX_CONCURRENT_FILES,
             max_connections_per_file: DEFAULT_DOWNLOAD_CONNECTIONS,
+            concurrency: None,
             github_repo: None,
             channel: ReleaseChannel::Stable,
         };
@@ -3753,6 +3819,7 @@ mod tests {
             full_package_fallback: None,
             max_concurrent_downloads: 4,
             max_connections_per_file: DEFAULT_DOWNLOAD_CONNECTIONS,
+            concurrency: None,
             github_repo: None,
             channel: ReleaseChannel::Stable,
         };
@@ -3831,6 +3898,7 @@ mod tests {
             }),
             max_concurrent_downloads: DEFAULT_MAX_CONCURRENT_FILES,
             max_connections_per_file: DEFAULT_DOWNLOAD_CONNECTIONS,
+            concurrency: None,
             github_repo: None,
             channel: ReleaseChannel::Stable,
         };
@@ -4056,6 +4124,7 @@ mod tests {
             full_package_fallback: None,
             max_concurrent_downloads: DEFAULT_MAX_CONCURRENT_FILES,
             max_connections_per_file: DEFAULT_DOWNLOAD_CONNECTIONS,
+            concurrency: None,
             github_repo: Some(String::from("unbound-ui/demo")),
             channel: ReleaseChannel::Preview,
         };
@@ -4128,6 +4197,7 @@ mod tests {
             full_package_fallback: None,
             max_concurrent_downloads: DEFAULT_MAX_CONCURRENT_FILES,
             max_connections_per_file: DEFAULT_DOWNLOAD_CONNECTIONS,
+            concurrency: None,
             github_repo: None,
             channel: ReleaseChannel::Stable,
         };

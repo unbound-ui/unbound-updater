@@ -13,17 +13,18 @@
 
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::Method;
 use reqwest::blocking::Client;
 use reqwest::header::{
-    AUTHORIZATION, CONTENT_RANGE, COOKIE, ETAG, HeaderMap, HeaderName, HeaderValue, IF_RANGE,
-    LAST_MODIFIED, LOCATION, PROXY_AUTHORIZATION, RANGE, RETRY_AFTER, USER_AGENT,
+    ACCEPT_RANGES, AUTHORIZATION, CONTENT_RANGE, COOKIE, ETAG, HeaderMap, HeaderName, HeaderValue,
+    IF_RANGE, LAST_MODIFIED, LOCATION, PROXY_AUTHORIZATION, RANGE, RETRY_AFTER, TRANSFER_ENCODING,
+    USER_AGENT,
 };
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
@@ -36,7 +37,9 @@ use crate::network::mirror::{
     MirrorProbeResult, MirrorRaceCache, MirrorRaceMeasurement, MirrorRoutingMode, UrlMirrorRule,
     build_rewrite_candidates_with_health, detect_local_region_hint, is_same_origin,
 };
-use crate::network::profile::{SharedNetworkProfile, write_file_atomic_private};
+use crate::network::profile::{
+    ResolvedDownloadConcurrency, SharedNetworkProfile, write_file_atomic_private,
+};
 use unbound_updater_core::ManifestSignatureVerifier;
 
 use crate::network::proxy::{NetworkProxyConfig, ProxyMode, detect_system_proxy, is_loopback_host};
@@ -46,13 +49,13 @@ use crate::network::remote_mirrors::SignedMirrorCatalog;
 pub const DEFAULT_MAX_REDIRECTS: usize = 10;
 
 /// 单文件多线程 HTTP `Range` 分片下载默认并发连接数。
-pub const DEFAULT_DOWNLOAD_CONNECTIONS: usize = 4;
+pub const DEFAULT_DOWNLOAD_CONNECTIONS: usize = 1;
 
 /// 单文件多线程 HTTP `Range` 分片下载允许的最大并发连接数上限。
-pub const MAX_DOWNLOAD_CONNECTIONS: usize = 8;
+pub const MAX_DOWNLOAD_CONNECTIONS: usize = 16;
 
-/// 触发单文件多线程分片下载的最小体积阈值（默认 2 MiB；更小文件直接单流下载避免探测开销）。
-pub const DEFAULT_MIN_CHUNKED_BYTES: u64 = 2 * 1024 * 1024;
+/// 触发单文件多线程分片下载的最小体积阈值（默认 4 MiB；更小文件直接单流下载避免探测开销）。
+pub const DEFAULT_MIN_CHUNKED_BYTES: u64 = 4 * 1024 * 1024;
 
 /// 按需并发竞速测速单候选拉取字节数（64 KiB：同时验证 206 Range 支持、TTFB 与真实回源吞吐）。
 pub const DEFAULT_RACE_PROBE_BYTES: u64 = 64 * 1024;
@@ -79,8 +82,8 @@ pub fn shared_mirror_race_cache() -> Arc<Mutex<MirrorRaceCache>> {
 /// 分片下载元信息落盘步长（每写入 256 KiB 持久化一次进度，兼顾断点精度与 I/O 开销）。
 const CHUNK_META_PERSIST_STEP_BYTES: u64 = 256 * 1024;
 
-/// 单候选失败后默认最大重试次数（默认 `2`，即单候选最多尝试 3 次）。
-pub const DEFAULT_CANDIDATE_MAX_RETRIES: u32 = 2;
+/// 单候选失败后默认最大重试次数（默认 `3`，即单候选最多尝试 4 次）。
+pub const DEFAULT_CANDIDATE_MAX_RETRIES: u32 = 3;
 
 /// 指数退避默认基础间隔（毫秒）。
 pub const DEFAULT_RETRY_BASE_DELAY_MS: u64 = 500;
@@ -99,6 +102,33 @@ const MAX_PROBE_REDIRECTS: usize = 3;
 
 /// 多候选失败诊断轨迹最多保留的条目数（有界防膨胀）。
 const MAX_FAILURE_TRACE_ENTRIES: usize = 6;
+
+/// 自适应模式默认最小可切分分片大小（1 MiB）。
+const DEFAULT_MIN_SPLIT_SIZE: u64 = 1024 * 1024;
+
+/// 自适应模式初始探测并发连接数。
+const ADAPTIVE_INITIAL_CONNECTIONS: usize = 2;
+
+/// 自适应控制环评估窗口（毫秒）。
+const ADAPTIVE_WINDOW_MS: u64 = 750;
+
+/// 吞吐梯度平台期阈值（低于 6% 视为未带来显著增益）。
+const ADAPTIVE_PLATEAU_EPSILON: f64 = 0.06;
+
+/// 连续多少个窗口未突破梯度阈值后锁定平台期。
+const ADAPTIVE_PLATEAU_STREAK: u8 = 2;
+
+/// 慢连接驱逐宽限期（秒）。
+const STRAGGLER_GRACE_SECS: u64 = 4;
+
+/// 慢连接驱逐相对于中位数速率的阈值比例。
+const STRAGGLER_MEDIAN_RATIO: f64 = 0.2;
+
+/// 单分片最大驱逐次数上限。
+const MAX_CHUNK_EVICTIONS: u8 = 2;
+
+/// ETA 计算时的最低速率下限（字节/秒），避免除零。
+const MIN_ETA_FLOOR_BPS: f64 = 1024.0;
 
 /// 单次流式下载块进度回调：`(已下载字节, 可选总字节, 当前命中镜像名称)`。
 pub type DownloadChunkCallback<'a> = &'a mut dyn FnMut(u64, Option<u64>, Option<&str>);
@@ -134,8 +164,8 @@ impl Default for RetryPolicy {
 impl RetryPolicy {
     /// 计算第 `retry_index`（从 0 开始）次重试的退避等待时长。
     ///
-    /// 若服务端返回有效 `Retry-After` 则优先遵守（受上限保护）；
-    /// 否则执行 `base_delay_ms * 2^retry_index` 并叠加确定性有界抖动。
+    /// 若服务端返回有效 `Retry-After` 则优先遵守（安全上限 `60 s`）；
+    /// 否则执行 Full Jitter 指数退避：`random(0, min(max_delay_ms, base_delay_ms * 2^retry_index))`。
     #[must_use]
     pub fn compute_delay(
         &self,
@@ -144,19 +174,34 @@ impl RetryPolicy {
         jitter_seed: u64,
     ) -> Duration {
         if let Some(ra) = retry_after {
-            let cap = Duration::from_secs(MAX_RETRY_AFTER_SECS)
-                .max(Duration::from_millis(self.max_delay_ms));
+            let cap = Duration::from_secs(MAX_RETRY_AFTER_SECS);
             return ra.min(cap);
         }
         let shift = retry_index.min(10);
         let exp = self
             .base_delay_ms
             .saturating_mul(1u64.checked_shl(shift).unwrap_or(u64::MAX));
-        let capped = exp.min(self.max_delay_ms.max(self.base_delay_ms));
-        let jitter_span = (self.base_delay_ms / 4).max(1);
-        let jitter = jitter_seed % jitter_span;
-        Duration::from_millis(capped.saturating_add(jitter))
+        let max_ms = exp.min(self.max_delay_ms.max(self.base_delay_ms));
+        if max_ms == 0 {
+            return Duration::ZERO;
+        }
+        let mixed = splitmix64(jitter_seed);
+        let jitter_ms = mixed % (max_ms.saturating_add(1));
+        Duration::from_millis(jitter_ms.min(MAX_RETRY_AFTER_SECS * 1000))
     }
+}
+
+/// 轻量无依赖 splitmix64 伪随机混洗，用于 Full Jitter 退避防雷鸣效应。
+fn splitmix64(mut x: u64) -> u64 {
+    static NONCE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    let seq = NONCE.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos() as u64);
+    x = x.wrapping_add(seq ^ nanos);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
 }
 
 /// 单次出站请求控制选项。
@@ -223,9 +268,15 @@ pub struct ResumablePartMeta {
     /// 最近一次响应的 `ETag`（若有）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
+    /// 最近一次响应的强 `ETag`（拒绝弱 `W/"..."`，用于 `If-Range` 与跨分片校验）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strong_etag: Option<String>,
     /// 最近一次响应的 `Last-Modified`（若有）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_modified: Option<String>,
+    /// 首探解析后的最终直连 URL（用于分片直连与签名过期回源重解析）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_url: Option<String>,
     /// 远端制品总字节数（若已知）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_bytes: Option<u64>,
@@ -277,6 +328,104 @@ impl ResumableChunkMeta {
     }
 }
 
+#[derive(Debug)]
+struct BudgetInner {
+    max_connections: usize,
+    in_flight: usize,
+}
+
+/// 跨文件共享的全局 HTTP 并发连接预算控制器。
+///
+/// 用于约束多文件并发下载时全局总在途连接数不超过配置上限；
+/// `Fixed(1)` 时应使用 `max_connections = 1` 确保全局峰值不超过 1 条连接。
+#[derive(Debug)]
+pub struct GlobalConcurrencyBudget {
+    state: Mutex<BudgetInner>,
+    available: Condvar,
+}
+
+/// 全局并发预算 RAII 许可（离开作用域时自动归还一个连接槽位）。
+#[derive(Debug)]
+pub struct GlobalConcurrencyPermit<'a> {
+    budget: &'a GlobalConcurrencyBudget,
+}
+
+impl Drop for GlobalConcurrencyPermit<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .budget
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.in_flight = guard.in_flight.saturating_sub(1);
+        self.budget.available.notify_one();
+    }
+}
+
+impl GlobalConcurrencyBudget {
+    /// 构造全局并发预算控制器（上限自动钳制至 `1..=MAX_DOWNLOAD_CONNECTIONS`）。
+    #[must_use]
+    pub fn new(max_connections: usize) -> Self {
+        Self {
+            state: Mutex::new(BudgetInner {
+                max_connections: max_connections.clamp(1, MAX_DOWNLOAD_CONNECTIONS),
+                in_flight: 0,
+            }),
+            available: Condvar::new(),
+        }
+    }
+
+    /// 返回当前预算上限。
+    #[must_use]
+    pub fn max_connections(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .max_connections
+    }
+
+    /// 返回当前在途连接数。
+    #[must_use]
+    pub fn in_flight(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .in_flight
+    }
+
+    /// 尝试非阻塞获取一个连接许可；预算已满时返回 `None`。
+    #[must_use]
+    pub fn try_acquire(&self) -> Option<GlobalConcurrencyPermit<'_>> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.in_flight < guard.max_connections {
+            guard.in_flight += 1;
+            Some(GlobalConcurrencyPermit { budget: self })
+        } else {
+            None
+        }
+    }
+
+    /// 阻塞等待并获取一个连接许可。
+    #[must_use]
+    pub fn acquire_blocking(&self) -> GlobalConcurrencyPermit<'_> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while guard.in_flight >= guard.max_connections {
+            guard = self
+                .available
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        guard.in_flight += 1;
+        GlobalConcurrencyPermit { budget: self }
+    }
+}
+
 /// 磁盘流式断点续传下载请求参数。
 #[derive(Debug, Clone)]
 pub struct ResumableDownloadRequest {
@@ -294,12 +443,16 @@ pub struct ResumableDownloadRequest {
     pub retry_policy: RetryPolicy,
     /// 单文件并发 HTTP `Range` 分片连接数（`1` 表示纯单流；默认 [`DEFAULT_DOWNLOAD_CONNECTIONS`]）。
     pub max_connections: usize,
+    /// 运行时下载并发策略（默认 `Fixed(1)`；兼容旧字段 `max_connections`）。
+    pub concurrency: ResolvedDownloadConcurrency,
+    /// 可选跨文件共享的全局并发连接预算控制器。
+    pub global_budget: Option<Arc<GlobalConcurrencyBudget>>,
     /// 触发单文件分片并发下载的最小文件体积阈值（默认 [`DEFAULT_MIN_CHUNKED_BYTES`]）。
     pub min_chunked_bytes: u64,
 }
 
 impl ResumableDownloadRequest {
-    /// 构造公开只读制品的默认断点续传请求（默认开启 4 连接分片并发与 2 MiB 阈值）。
+    /// 构造公开只读制品的默认断点续传请求（默认单连接与 4 MiB 分片阈值）。
     #[must_use]
     pub fn public_read_only(dest_path: PathBuf) -> Self {
         Self {
@@ -310,14 +463,41 @@ impl ResumableDownloadRequest {
             options: MirrorRequestOptions::public_read_only(),
             retry_policy: RetryPolicy::default(),
             max_connections: DEFAULT_DOWNLOAD_CONNECTIONS,
+            concurrency: ResolvedDownloadConcurrency::default(),
+            global_budget: None,
             min_chunked_bytes: DEFAULT_MIN_CHUNKED_BYTES,
         }
     }
 
-    /// 设置单文件并发连接数（自动钳制至 `1..=MAX_DOWNLOAD_CONNECTIONS`）。
+    /// 设置单文件并发连接数（自动钳制至 `1..=MAX_DOWNLOAD_CONNECTIONS` 并同步更新 `concurrency`）。
     #[must_use]
     pub fn with_max_connections(mut self, max_connections: usize) -> Self {
-        self.max_connections = max_connections.clamp(1, MAX_DOWNLOAD_CONNECTIONS);
+        let clamped = max_connections.clamp(1, MAX_DOWNLOAD_CONNECTIONS);
+        self.max_connections = clamped;
+        self.concurrency = ResolvedDownloadConcurrency::Fixed(clamped as u8);
+        self
+    }
+
+    /// 设置运行时下载并发策略（同时同步更新 `max_connections`）。
+    #[must_use]
+    pub fn with_concurrency(mut self, concurrency: ResolvedDownloadConcurrency) -> Self {
+        let normalized_max = concurrency.max_connections();
+        self.concurrency = match concurrency {
+            ResolvedDownloadConcurrency::Fixed(_) => {
+                ResolvedDownloadConcurrency::Fixed(normalized_max as u8)
+            }
+            ResolvedDownloadConcurrency::Adaptive { .. } => ResolvedDownloadConcurrency::Adaptive {
+                max_connections: normalized_max as u8,
+            },
+        };
+        self.max_connections = normalized_max;
+        self
+    }
+
+    /// 绑定跨文件共享的全局并发连接预算控制器。
+    #[must_use]
+    pub fn with_global_budget(mut self, budget: Arc<GlobalConcurrencyBudget>) -> Self {
+        self.global_budget = Some(budget);
         self
     }
 
@@ -415,11 +595,72 @@ pub fn parse_content_range(raw: &str) -> Option<ParsedContentRange> {
     Some(ParsedContentRange::Range { start, end, total })
 }
 
-/// 解析 `Retry-After` 响应头中的整数秒数（不合法时返回 `None`）。
+/// 解析 `Retry-After` 响应头（支持整数秒数与 RFC 9110 IMF-fixdate HTTP-date，不合法时返回 `None`）。
 #[must_use]
 pub fn parse_retry_after_header(val: &HeaderValue) -> Option<Duration> {
-    let secs = val.to_str().ok()?.trim().parse::<u64>().ok()?;
-    Some(Duration::from_secs(secs))
+    let raw = val.to_str().ok()?.trim();
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let target = parse_http_date(raw)?;
+    let now = SystemTime::now();
+    Some(target.duration_since(now).unwrap_or(Duration::ZERO))
+}
+
+/// 纯 Rust 解析 RFC 9110 IMF-fixdate（例如 `Sun, 06 Nov 1994 08:49:37 GMT`）。
+fn parse_http_date(raw: &str) -> Option<SystemTime> {
+    // 跳过可选星期前缀 "Sun, "
+    let after_day = raw.split_once(',').map_or(raw, |(_, rest)| rest.trim());
+    let mut parts = after_day.split_whitespace();
+    let day: u64 = parts.next()?.parse().ok()?;
+    let month_str = parts.next()?;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let time_str = parts.next()?;
+    let tz = parts.next()?;
+    if !tz.eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+    let month: u32 = match month_str.to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let mut tparts = time_str.split(':');
+    let hour: u64 = tparts.next()?.parse().ok()?;
+    let min: u64 = tparts.next()?.parse().ok()?;
+    let sec: u64 = tparts.next()?.parse().ok()?;
+    if !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day as u32);
+    if days < 0 {
+        return None;
+    }
+    let total_secs = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + min * 60 + sec)?;
+    UNIX_EPOCH.checked_add(Duration::from_secs(total_secs))
+}
+
+/// Howard Hinnant civil-to-days 算法：返回相对 1970-01-01 的天数。
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = u64::from(if m > 2 { m - 3 } else { m + 9 });
+    let doy = (153 * mp + 2) / 5 + u64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
 }
 
 /// 基于 [`SharedNetworkProfile`] 构造统一出站 `reqwest::blocking::Client` 的工厂与镜像传输执行器。
@@ -429,6 +670,10 @@ pub struct MirrorHttpClient {
     user_agent: String,
     proxied_client: Client,
     direct_client: Client,
+    /// 分片下载专用 HTTP/1.1 独立连接池（防止 HTTP/2 单 TCP 多路复用退化）。
+    chunked_proxied_client: Client,
+    /// 分片下载专用直连 HTTP/1.1 独立连接池。
+    chunked_direct_client: Client,
     health_tracker: Arc<Mutex<MirrorHealthTracker>>,
     race_cache: Arc<Mutex<MirrorRaceCache>>,
     region_hint_override: Option<LocalRegionHint>,
@@ -459,12 +704,28 @@ impl MirrorHttpClient {
         let raw_ua = user_agent.into();
         let proxied_client = build_reqwest_client(&profile.proxy, false, &raw_ua)?;
         let direct_client = build_reqwest_client(&profile.proxy, true, &raw_ua)?;
+        let chunked_proxied_client = build_reqwest_client_with_pool(
+            &profile.proxy,
+            false,
+            &raw_ua,
+            true,
+            Some(MAX_DOWNLOAD_CONNECTIONS),
+        )?;
+        let chunked_direct_client = build_reqwest_client_with_pool(
+            &profile.proxy,
+            true,
+            &raw_ua,
+            true,
+            Some(MAX_DOWNLOAD_CONNECTIONS),
+        )?;
         let ua = sanitize_http_user_agent(&raw_ua);
         Ok(Self {
             profile,
             user_agent: ua,
             proxied_client,
             direct_client,
+            chunked_proxied_client,
+            chunked_direct_client,
             health_tracker: Arc::new(Mutex::new(MirrorHealthTracker::default())),
             race_cache: Arc::new(Mutex::new(MirrorRaceCache::default())),
             region_hint_override: None,
@@ -709,11 +970,12 @@ impl MirrorHttpClient {
             let effective_connections = req.max_connections.clamp(1, MAX_DOWNLOAD_CONNECTIONS);
             let known_total = meta.total_bytes.or(req.expected_total_bytes);
             let has_single_stream_partial = meta.chunks.is_empty() && initial_part_len > 0;
+            let below_min_threshold =
+                known_total.is_some_and(|total| total < req.min_chunked_bytes.max(2));
             let try_chunked = clean_round == 0
                 && effective_connections > 1
                 && !has_single_stream_partial
-                && (has_chunked_resume
-                    || known_total.is_some_and(|total| total >= req.min_chunked_bytes.max(2)));
+                && (has_chunked_resume || !below_min_threshold);
 
             let transfer = if try_chunked {
                 match self.try_execute_chunked_round(
@@ -729,13 +991,17 @@ impl MirrorHttpClient {
                 )? {
                     Some(completed) => completed,
                     None => {
-                        // 服务端不支持 Range 或体积不满足分片条件，清理空分片状态后无缝回退单流断点续传
-                        if !meta.chunks.is_empty() {
-                            meta.chunks.clear();
+                        // 服务端不支持 Range、体积不足或发生 206->200 / ETag 变更，清理脏状态后无缝回退单流
+                        if !meta.chunks.is_empty() || part_path.exists() {
+                            meta = fresh_part_meta(origin_url, req);
                             let _ = fs::remove_file(&part_path);
                             let _ = fs::remove_file(&meta_path);
                             resumed_from_part = false;
                         }
+                        let _permit = req
+                            .global_budget
+                            .as_deref()
+                            .map(GlobalConcurrencyBudget::acquire_blocking);
                         self.execute_resumable_round(
                             &parsed_origin,
                             req,
@@ -749,6 +1015,10 @@ impl MirrorHttpClient {
                     }
                 }
             } else {
+                let _permit = req
+                    .global_budget
+                    .as_deref()
+                    .map(GlobalConcurrencyBudget::acquire_blocking);
                 self.execute_resumable_round(
                     &parsed_origin,
                     req,
@@ -779,6 +1049,9 @@ impl MirrorHttpClient {
                 }
             }
 
+            if let Ok(f) = OpenOptions::new().read(true).open(&part_path) {
+                let _ = f.sync_all();
+            }
             atomic_replace_file(&part_path, &req.dest_path)?;
             let _ = fs::remove_file(&meta_path);
             self.record_mirror_success(transfer.rule_id.as_deref());
@@ -826,14 +1099,29 @@ impl MirrorHttpClient {
             RangeProbeInfo {
                 total_bytes: total,
                 final_url: meta
-                    .last_source_url
+                    .final_url
                     .clone()
+                    .or_else(|| meta.last_source_url.clone())
                     .unwrap_or_else(|| origin_url.to_string()),
                 rule_id: meta.last_mirror_id.clone(),
                 active_mirror_name: None,
+                strong_etag: meta
+                    .strong_etag
+                    .clone()
+                    .filter(|v| is_strong_etag(v))
+                    .or_else(|| meta.etag.clone().filter(|v| is_strong_etag(v))),
+                last_modified: meta.last_modified.clone(),
+                bypass_proxy: false,
+                mirror_origin: None,
             }
         } else {
-            let Some(probed) = self.probe_range_support(origin_url, req)? else {
+            let probe_permit = req
+                .global_budget
+                .as_deref()
+                .map(GlobalConcurrencyBudget::acquire_blocking);
+            let probed_res = self.probe_range_support(origin_url, req);
+            drop(probe_permit);
+            let Some(probed) = probed_res? else {
                 return Ok(None);
             };
             if probed.total_bytes < req.min_chunked_bytes.max(2) {
@@ -848,16 +1136,33 @@ impl MirrorHttpClient {
         };
 
         let total_bytes = probe.total_bytes;
+        let is_adaptive = req.concurrency.is_adaptive();
+        let budget_cap = req.global_budget.as_deref().map_or(
+            MAX_DOWNLOAD_CONNECTIONS,
+            GlobalConcurrencyBudget::max_connections,
+        );
+        let max_limit = connections.min(budget_cap).min(total_bytes as usize).max(1);
+        if max_limit <= 1 {
+            return Ok(None);
+        }
 
-        // 2. 初始化或复用分片表与预分配 `.part` 文件
+        let initial_target = if is_adaptive {
+            ADAPTIVE_INITIAL_CONNECTIONS.min(max_limit)
+        } else {
+            max_limit
+        };
+
+        // 2. 初始化或复用分片表与预分配 `.part` 文件（使用 set_len，禁用 glibc posix_fallocate）
         if !chunks_cover_total(&meta.chunks, total_bytes) || part_file_len(part_path) != total_bytes
         {
-            let chunk_count = connections.min(total_bytes as usize).max(1);
-            if chunk_count <= 1 {
-                return Ok(None);
-            }
-            meta.chunks = build_equal_chunks(total_bytes, chunk_count);
+            meta.chunks = build_equal_chunks(total_bytes, initial_target);
             meta.total_bytes = Some(total_bytes);
+            meta.strong_etag = probe.strong_etag.clone();
+            meta.etag = probe.strong_etag.clone();
+            meta.last_modified = probe.last_modified.clone();
+            meta.final_url = Some(probe.final_url.clone());
+            meta.last_source_url = Some(probe.final_url.clone());
+            meta.last_mirror_id = probe.rule_id.clone();
             *resumed_from_part = false;
             let file = OpenOptions::new()
                 .create(true)
@@ -887,67 +1192,295 @@ impl MirrorHttpClient {
             }));
         }
 
+        // 自适应最小可切分阈值：默认 1 MiB；小体积自定义阈值场景自适应下调
+        let min_split_size = DEFAULT_MIN_SPLIT_SIZE.min((total_bytes / 4).max(16 * 1024));
         let initial_done: u64 = meta.chunks.iter().map(|c| c.downloaded).sum();
+        let initial_runtime_chunks: Vec<ChunkRuntime> = meta
+            .chunks
+            .iter()
+            .map(|c| ChunkRuntime {
+                start: c.start,
+                end: c.end,
+                downloaded: c.downloaded,
+                assigned_worker: None,
+                started_at: None,
+                last_progress_at: None,
+                last_bytes_snapshot: c.downloaded,
+                ema_bps: 0.0,
+                evictions: 0,
+                evicted_generation: 0,
+            })
+            .collect();
+
+        let shared_state = Arc::new((
+            Mutex::new(SchedulerState {
+                meta: meta.clone(),
+                chunks: initial_runtime_chunks,
+                cached_final_url: probe.final_url.clone(),
+                strong_etag: probe.strong_etag.clone(),
+                bypass_proxy: probe.bypass_proxy,
+                mirror_origin: probe.mirror_origin.clone(),
+                url_refresh_generation: 0,
+                url_refreshed_once: false,
+                active_workers: 0,
+                next_worker_id: 1,
+                congestion_cooldown_until: None,
+                congestion_signal: false,
+                restart_reason: None,
+                all_done: false,
+                total_bytes_written: initial_done,
+            }),
+            Condvar::new(),
+        ));
+
         let total_downloaded = AtomicU64::new(initial_done);
         let retry_acc = AtomicU32::new(0);
         let abort_flag = AtomicBool::new(false);
-        let meta_lock = Mutex::new(meta.clone());
+        let active_threads = AtomicUsize::new(0);
+        let target_limit = AtomicUsize::new(initial_target);
         let first_err: Mutex<Option<UpdaterError>> = Mutex::new(None);
         let last_transfer: Mutex<Option<CompletedPartTransfer>> = Mutex::new(None);
         let (progress_tx, progress_rx) = std::sync::mpsc::channel::<(u64, Option<String>)>();
 
-        let pending_indices: Vec<usize> = meta
-            .chunks
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, c)| (!c.is_complete()).then_some(idx))
-            .collect();
+        let mut max_reported = initial_done;
 
         std::thread::scope(|scope| {
-            for chunk_idx in pending_indices {
-                let total_downloaded_ref = &total_downloaded;
-                let retry_acc_ref = &retry_acc;
-                let abort_flag_ref = &abort_flag;
-                let meta_lock_ref = &meta_lock;
-                let first_err_ref = &first_err;
-                let last_transfer_ref = &last_transfer;
-                let worker_tx = progress_tx.clone();
-                scope.spawn(move || {
-                    let res = self.download_single_chunk(
-                        origin_url,
-                        req,
-                        part_path,
-                        meta_path,
-                        chunk_idx,
-                        total_bytes,
-                        total_downloaded_ref,
-                        retry_acc_ref,
-                        abort_flag_ref,
-                        meta_lock_ref,
-                        &worker_tx,
-                    );
-                    match res {
-                        Ok(completed) => {
-                            let mut guard = last_transfer_ref
+            macro_rules! spawn_worker {
+                ($scope:expr, $worker_id:expr, $progress_tx:expr) => {{
+                    let shared_ref = &shared_state;
+                    let total_downloaded_ref = &total_downloaded;
+                    let retry_acc_ref = &retry_acc;
+                    let abort_flag_ref = &abort_flag;
+                    let active_threads_ref = &active_threads;
+                    let target_limit_ref = &target_limit;
+                    let first_err_ref = &first_err;
+                    let last_transfer_ref = &last_transfer;
+                    let worker_id = $worker_id;
+                    let worker_tx = $progress_tx.clone();
+                    $scope.spawn(move || {
+                        let _permit = req
+                            .global_budget
+                            .as_deref()
+                            .map(GlobalConcurrencyBudget::acquire_blocking);
+                        active_threads_ref.fetch_add(1, Ordering::AcqRel);
+                        let worker_res = self.run_chunk_worker(
+                            worker_id,
+                            origin_url,
+                            req,
+                            part_path,
+                            meta_path,
+                            total_bytes,
+                            min_split_size,
+                            shared_ref,
+                            total_downloaded_ref,
+                            retry_acc_ref,
+                            abort_flag_ref,
+                            target_limit_ref,
+                            &worker_tx,
+                        );
+                        active_threads_ref.fetch_sub(1, Ordering::AcqRel);
+                        {
+                            let (lock, cvar) = &**shared_ref;
+                            let mut guard = lock
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            *guard = Some(completed);
+                            guard.active_workers = guard.active_workers.saturating_sub(1);
+                            if guard.chunks.iter().all(ChunkRuntime::is_complete) {
+                                guard.all_done = true;
+                            }
+                            cvar.notify_all();
                         }
-                        Err(err) => {
-                            abort_flag_ref.store(true, Ordering::Release);
-                            let mut guard = first_err_ref
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if guard.is_none() {
-                                *guard = Some(err);
+                        match worker_res {
+                            Ok(Some(completed)) => {
+                                let mut guard = last_transfer_ref
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                *guard = Some(completed);
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                abort_flag_ref.store(true, Ordering::Release);
+                                let mut guard = first_err_ref
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if guard.is_none() {
+                                    *guard = Some(err);
+                                }
+                                shared_ref.1.notify_all();
+                            }
+                        }
+                    });
+                }};
+            }
+
+            // 初始启动探测并发（Adaptive 默认 2，Fixed 为 max_limit）
+            for _ in 0..initial_target {
+                let worker_id = {
+                    let (lock, _) = &*shared_state;
+                    let mut guard = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !has_pending_or_stealable(&guard, min_split_size) {
+                        break;
+                    }
+                    let id = guard.next_worker_id;
+                    guard.next_worker_id += 1;
+                    guard.active_workers += 1;
+                    id
+                };
+                spawn_worker!(scope, worker_id, &progress_tx);
+            }
+
+            // 750ms 自适应控制环 + 进度排空
+            let window_dur = Duration::from_millis(ADAPTIVE_WINDOW_MS);
+            let mut window_start = Instant::now();
+            let mut prev_window_bytes = initial_done;
+            let mut prev_bps: f64 = 0.0;
+            let mut plateau_streak: u8 = 0;
+            let mut plateau_locked = false;
+
+            loop {
+                while let Ok((agg, mirror)) = progress_rx.try_recv() {
+                    if agg >= max_reported {
+                        max_reported = agg;
+                        if let Some(cb) = on_chunk.as_mut() {
+                            cb(agg, Some(total_bytes), mirror.as_deref());
+                        }
+                    }
+                }
+
+                let (done, active, has_work, congested) = {
+                    let (lock, _) = &*shared_state;
+                    let mut guard = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let all_done = guard.chunks.iter().all(ChunkRuntime::is_complete);
+                    if all_done {
+                        guard.all_done = true;
+                    }
+                    let cong = guard.congestion_signal;
+                    guard.congestion_signal = false;
+                    (
+                        guard.all_done || abort_flag.load(Ordering::Acquire),
+                        guard.active_workers,
+                        has_pending_or_stealable(&guard, min_split_size),
+                        cong,
+                    )
+                };
+
+                if done && active == 0 {
+                    break;
+                }
+                if done {
+                    let (lock, cvar) = &*shared_state;
+                    let guard = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let _ = cvar.wait_timeout(guard, Duration::from_millis(30));
+                    continue;
+                }
+
+                // 拥塞信号（429/503/RST）触发 AIMD 乘性减
+                if congested {
+                    let cur = target_limit.load(Ordering::Acquire);
+                    let reduced = (cur / 2).max(1);
+                    target_limit.store(reduced, Ordering::Release);
+                    plateau_locked = false;
+                    plateau_streak = 0;
+                }
+
+                // 750ms 窗口评估吞吐梯度与平台期探测
+                let elapsed = window_start.elapsed();
+                if is_adaptive && elapsed >= window_dur {
+                    let cur_bytes = total_downloaded.load(Ordering::Acquire);
+                    let delta = cur_bytes.saturating_sub(prev_window_bytes);
+                    let cur_bps = delta as f64 / elapsed.as_secs_f64().max(0.001);
+                    prev_window_bytes = cur_bytes;
+                    window_start = Instant::now();
+
+                    let cur_target = target_limit.load(Ordering::Acquire);
+                    if !congested && !plateau_locked && cur_target < max_limit && has_work {
+                        if prev_bps <= 0.0 {
+                            let next = (cur_target + 1).min(max_limit);
+                            target_limit.store(next, Ordering::Release);
+                        } else {
+                            let gain = (cur_bps - prev_bps) / prev_bps;
+                            if gain >= ADAPTIVE_PLATEAU_EPSILON {
+                                let next = (cur_target + 1).min(max_limit);
+                                target_limit.store(next, Ordering::Release);
+                                plateau_streak = 0;
+                            } else {
+                                plateau_streak = plateau_streak.saturating_add(1);
+                                if plateau_streak >= ADAPTIVE_PLATEAU_STREAK {
+                                    plateau_locked = true;
+                                }
                             }
                         }
                     }
-                });
+                    prev_bps = cur_bps;
+                }
+
+                // 按需扩容或补位（若仍有待处理/可窃取分片且活跃数低于目标）
+                let cur_target = target_limit.load(Ordering::Acquire);
+                if active < cur_target && has_work && !abort_flag.load(Ordering::Acquire) {
+                    let spawn_count = cur_target - active;
+                    for _ in 0..spawn_count {
+                        let maybe_id = {
+                            let (lock, _) = &*shared_state;
+                            let mut guard = lock
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if guard.all_done
+                                || abort_flag.load(Ordering::Acquire)
+                                || !has_pending_or_stealable(&guard, min_split_size)
+                            {
+                                None
+                            } else {
+                                let id = guard.next_worker_id;
+                                guard.next_worker_id += 1;
+                                guard.active_workers += 1;
+                                Some(id)
+                            }
+                        };
+                        if let Some(worker_id) = maybe_id {
+                            spawn_worker!(scope, worker_id, &progress_tx);
+                        } else {
+                            break;
+                        }
+                    }
+                } else if active == 0 && has_work && !abort_flag.load(Ordering::Acquire) {
+                    // 安全兜底：只要仍有未完成分片且无活跃 worker，至少拉起 1 个 worker
+                    let maybe_id = {
+                        let (lock, _) = &*shared_state;
+                        let mut guard = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if !guard.all_done {
+                            let id = guard.next_worker_id;
+                            guard.next_worker_id += 1;
+                            guard.active_workers += 1;
+                            Some(id)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(worker_id) = maybe_id {
+                        spawn_worker!(scope, worker_id, &progress_tx);
+                    }
+                }
+
+                let wait_slice = Duration::from_millis(50);
+                let (lock, cvar) = &*shared_state;
+                let guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !guard.all_done && !abort_flag.load(Ordering::Acquire) {
+                    let _ = cvar.wait_timeout(guard, wait_slice);
+                }
             }
+
             drop(progress_tx);
-            let mut max_reported = initial_done;
-            for (agg, mirror) in progress_rx {
+            while let Ok((agg, mirror)) = progress_rx.recv() {
                 if agg >= max_reported {
                     max_reported = agg;
                     if let Some(cb) = on_chunk.as_mut() {
@@ -958,13 +1491,35 @@ impl MirrorHttpClient {
         });
 
         *total_retries = total_retries.saturating_add(retry_acc.load(Ordering::Relaxed));
-        *meta = meta_lock
-            .into_inner()
+        let final_state = shared_state
+            .0
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut updated_meta = final_state.meta.clone();
+        updated_meta.chunks = final_state
+            .chunks
+            .iter()
+            .map(|c| ResumableChunkMeta {
+                start: c.start,
+                end: c.end,
+                downloaded: c.downloaded,
+            })
+            .collect();
+        updated_meta.strong_etag = final_state.strong_etag.clone();
+        updated_meta.final_url = Some(final_state.cached_final_url.clone());
+        *meta = updated_meta;
+        let restart_reason = final_state.restart_reason;
+        drop(final_state);
+
         let _ = persist_part_meta(meta_path, meta);
 
         // 优先响应取消与暂停控制令牌
         check_control_flags(cancel_flag, pause_flag)?;
+
+        // 若触发 206->200 或 ETag/总长变化，返回 None 交由上层清理脏文件并回退单流重下
+        if restart_reason.is_some() {
+            return Ok(None);
+        }
 
         if let Some(err) = first_err
             .into_inner()
@@ -978,7 +1533,7 @@ impl MirrorHttpClient {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .unwrap_or(CompletedPartTransfer {
                 status_code: 206,
-                final_url: probe.final_url,
+                final_url: meta.final_url.clone().unwrap_or(probe.final_url),
                 rule_id: probe.rule_id,
                 active_mirror_name: probe.active_mirror_name,
             });
@@ -1018,7 +1573,7 @@ impl MirrorHttpClient {
                 let effective_bypass =
                     effective_bypass_proxy(&candidate, mirror_origin.as_ref(), &current_url);
                 let client = self.select_client(&current_url, effective_bypass);
-                let Ok(resp) = client
+                let Ok(mut resp) = client
                     .request(Method::GET, current_url.clone())
                     .headers(req_headers)
                     .send()
@@ -1044,12 +1599,30 @@ impl MirrorHttpClient {
                     continue;
                 }
 
+                // 若明确声明 Accept-Ranges: none 或 Transfer-Encoding: chunked，直接回退单流
+                let accept_ranges_none = resp
+                    .headers()
+                    .get(ACCEPT_RANGES)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("none"));
+                if accept_ranges_none || has_chunked_transfer_encoding(resp.headers()) {
+                    return Ok(None);
+                }
+
                 if status_u16 == 206 {
                     let parsed = resp
                         .headers()
                         .get(CONTENT_RANGE)
                         .and_then(|v| v.to_str().ok())
                         .and_then(parse_content_range);
+                    let strong_etag = extract_strong_etag(resp.headers());
+                    let last_modified = resp
+                        .headers()
+                        .get(LAST_MODIFIED)
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    // 排空 1 字节响应体以归还 keep-alive 连接，确保小文件回退单流复用同一 TCP 连接
+                    let _ = std::io::copy(&mut resp, &mut std::io::sink());
                     if let Some(ParsedContentRange::Range {
                         start: 0,
                         end: _,
@@ -1061,6 +1634,10 @@ impl MirrorHttpClient {
                             final_url: current_url.to_string(),
                             rule_id: candidate.rule_id.clone(),
                             active_mirror_name: candidate.mirror_name.clone(),
+                            strong_etag,
+                            last_modified,
+                            bypass_proxy: effective_bypass,
+                            mirror_origin: mirror_origin.clone(),
                         }));
                     }
                     return Ok(None);
@@ -1079,278 +1656,348 @@ impl MirrorHttpClient {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn download_single_chunk(
+    fn run_chunk_worker(
         &self,
+        worker_id: usize,
         origin_url: &Url,
         req: &ResumableDownloadRequest,
         part_path: &Path,
         meta_path: &Path,
-        chunk_idx: usize,
         total_bytes: u64,
+        min_split_size: u64,
+        shared_state: &Arc<(Mutex<SchedulerState>, Condvar)>,
         total_downloaded: &AtomicU64,
         retry_acc: &AtomicU32,
         abort_flag: &AtomicBool,
-        meta_lock: &Mutex<ResumablePartMeta>,
+        target_limit: &AtomicUsize,
         progress_tx: &std::sync::mpsc::Sender<(u64, Option<String>)>,
-    ) -> UpdaterResult<CompletedPartTransfer> {
+    ) -> UpdaterResult<Option<CompletedPartTransfer>> {
         let cancel_flag = req.options.cancel_flag.as_deref();
         let pause_flag = req.options.pause_flag.as_deref();
-        let candidates = self.build_ordered_candidates(origin_url, req.options.allow_mirror);
-        let mut last_err: Option<UpdaterError> = None;
-        let mut failure_traces: Vec<String> = Vec::new();
+        let mut last_completed: Option<CompletedPartTransfer> = None;
 
-        for candidate in candidates {
+        loop {
             check_control_flags(cancel_flag, pause_flag)?;
             if abort_flag.load(Ordering::Acquire) {
-                return Err(UpdaterError::network("sibling chunk aborted", None));
+                return Ok(last_completed);
             }
 
-            let mut attempt: u32 = 0;
-            loop {
-                check_control_flags(cancel_flag, pause_flag)?;
-                if abort_flag.load(Ordering::Acquire) {
-                    return Err(UpdaterError::network("sibling chunk aborted", None));
+            // 缩容自检：若当前活跃线程数超出目标上限，完成当前分片后优雅退出（零强杀）
+            let assigned = {
+                let (lock, cvar) = &**shared_state;
+                let mut guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.active_workers > target_limit.load(Ordering::Acquire)
+                    && last_completed.is_some()
+                {
+                    return Ok(last_completed);
                 }
-
-                let outcome = self.try_chunk_candidate_once(
-                    origin_url,
-                    &candidate,
-                    req,
-                    part_path,
-                    meta_path,
-                    chunk_idx,
-                    total_bytes,
-                    total_downloaded,
-                    abort_flag,
-                    meta_lock,
-                    progress_tx,
-                );
-
-                match outcome {
-                    Ok(completed) => return Ok(completed),
-                    Err(CandidateAttemptError::Control(ctrl_err)) => return Err(*ctrl_err),
-                    Err(CandidateAttemptError::Retryable {
-                        err,
-                        retry_after,
-                        hop,
-                        endpoint,
-                    }) => {
-                        if abort_flag.load(Ordering::Acquire) {
-                            return Err(*err);
-                        }
-                        if attempt < req.retry_policy.max_retries {
-                            let prev_retries = retry_acc.fetch_add(1, Ordering::Relaxed);
-                            let delay = req.retry_policy.compute_delay(
-                                attempt,
-                                retry_after,
-                                u64::from(prev_retries).wrapping_add(u64::from(attempt)),
-                            );
-                            attempt = attempt.saturating_add(1);
-                            if let Some(ref counter) = req.options.retry_counter {
-                                counter.fetch_add(1, Ordering::Relaxed);
-                            }
-                            self.sleep_backoff(delay, cancel_flag, pause_flag)?;
-                            continue;
-                        }
-                        let err = *err;
-                        self.record_mirror_failure(candidate.rule_id.as_deref());
-                        failure_traces.push(format_candidate_failure_trace(
-                            &candidate, hop, &endpoint, &err,
-                        ));
-                        if candidate.allow_fallback {
-                            last_err = Some(err);
-                            break;
-                        }
-                        return Err(attach_failure_traces(err, &failure_traces));
-                    }
-                    Err(CandidateAttemptError::Fatal { err, hop, endpoint }) => {
-                        let err = *err;
-                        if !err.is_not_found() {
-                            self.record_mirror_failure(candidate.rule_id.as_deref());
-                        }
-                        failure_traces.push(format_candidate_failure_trace(
-                            &candidate, hop, &endpoint, &err,
-                        ));
-                        if candidate.allow_fallback {
-                            last_err = Some(err);
-                            break;
-                        }
-                        return Err(attach_failure_traces(err, &failure_traces));
-                    }
-                    Err(CandidateAttemptError::Reset416AndRetry) => {
-                        let endpoint = sanitize_url_for_diag(&candidate.target_url);
-                        let err = err_or_416(&endpoint);
-                        self.record_mirror_failure(candidate.rule_id.as_deref());
-                        failure_traces.push(format_candidate_failure_trace(
-                            &candidate, 0, &endpoint, &err,
-                        ));
-                        if candidate.allow_fallback {
-                            last_err = Some(err);
-                            break;
-                        }
-                        return Err(attach_failure_traces(err, &failure_traces));
-                    }
+                let picked = assign_or_steal_chunk(&mut guard, worker_id, min_split_size);
+                if picked.is_none() && guard.chunks.iter().all(ChunkRuntime::is_complete) {
+                    guard.all_done = true;
+                    cvar.notify_all();
                 }
+                picked
+            };
+
+            let Some((chunk_idx, my_gen)) = assigned else {
+                return Ok(last_completed);
+            };
+
+            let completed = self.download_assigned_chunk(
+                worker_id,
+                chunk_idx,
+                my_gen,
+                origin_url,
+                req,
+                part_path,
+                meta_path,
+                total_bytes,
+                shared_state,
+                total_downloaded,
+                retry_acc,
+                abort_flag,
+                progress_tx,
+            )?;
+            if let Some(c) = completed {
+                last_completed = Some(c);
             }
         }
-
-        let fallback_err = last_err.unwrap_or_else(|| {
-            UpdaterError::network("all mirror candidates failed for range chunk", None)
-        });
-        Err(attach_failure_traces(fallback_err, &failure_traces))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn try_chunk_candidate_once(
+    fn download_assigned_chunk(
         &self,
+        worker_id: usize,
+        chunk_idx: usize,
+        my_gen: u64,
         origin_url: &Url,
-        candidate: &TransportCandidate,
         req: &ResumableDownloadRequest,
         part_path: &Path,
         meta_path: &Path,
-        chunk_idx: usize,
         total_bytes: u64,
+        shared_state: &Arc<(Mutex<SchedulerState>, Condvar)>,
         total_downloaded: &AtomicU64,
+        retry_acc: &AtomicU32,
         abort_flag: &AtomicBool,
-        meta_lock: &Mutex<ResumablePartMeta>,
         progress_tx: &std::sync::mpsc::Sender<(u64, Option<String>)>,
-    ) -> Result<CompletedPartTransfer, CandidateAttemptError> {
+    ) -> UpdaterResult<Option<CompletedPartTransfer>> {
         let cancel_flag = req.options.cancel_flag.as_deref();
         let pause_flag = req.options.pause_flag.as_deref();
+        let max_retries = req.retry_policy.max_retries.max(2);
+        let mut attempt: u32 = 0;
 
-        let (chunk_start, chunk_end, mut chunk_done) = {
-            let guard = meta_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let c = &guard.chunks[chunk_idx];
-            (c.start, c.end, c.downloaded)
-        };
-        let chunk_len = chunk_end.saturating_sub(chunk_start).saturating_add(1);
-        if chunk_done >= chunk_len {
-            return Ok(CompletedPartTransfer {
-                status_code: 206,
-                final_url: candidate.target_url.to_string(),
-                rule_id: candidate.rule_id.clone(),
-                active_mirror_name: candidate.mirror_name.clone(),
-            });
-        }
-
-        let mirror_origin = candidate
-            .rule_id
-            .as_ref()
-            .map(|_| candidate.target_url.clone());
-        let mut current_url = candidate.target_url.clone();
-        let mut current_headers = req.options.headers.clone();
-        if candidate.rule_id.is_some() || !is_same_origin(origin_url, &current_url) {
-            strip_sensitive_auth_headers(&mut current_headers);
-        }
-
-        let mut visited_urls: HashSet<String> = HashSet::new();
-        visited_urls.insert(current_url.as_str().to_string());
-
-        let max_hops = req.options.max_redirects.max(1);
-        for hop in 0..=max_hops {
-            check_control_flags(cancel_flag, pause_flag)
-                .map_err(|e| CandidateAttemptError::Control(Box::new(e)))?;
+        loop {
+            check_control_flags(cancel_flag, pause_flag)?;
             if abort_flag.load(Ordering::Acquire) {
-                return Err(CandidateAttemptError::Control(Box::new(
-                    UpdaterError::network("sibling chunk aborted", None),
-                )));
+                return Ok(None);
             }
 
+            let (
+                chunk_start,
+                chunk_end,
+                chunk_done,
+                start_url,
+                url_gen,
+                expected_strong_etag,
+                probe_bypass_proxy,
+                mirror_origin,
+            ) = {
+                let (lock, _) = &**shared_state;
+                let guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let c = &guard.chunks[chunk_idx];
+                if c.assigned_worker != Some(worker_id) || c.evicted_generation != my_gen {
+                    return Ok(None);
+                }
+                if c.is_complete() {
+                    return Ok(None);
+                }
+                (
+                    c.start,
+                    c.end,
+                    c.downloaded,
+                    guard.cached_final_url.clone(),
+                    guard.url_refresh_generation,
+                    guard.strong_etag.clone(),
+                    guard.bypass_proxy,
+                    guard.mirror_origin.clone(),
+                )
+            };
+
+            let Ok(parsed_start_url) = Url::parse(&start_url) else {
+                let mut guard = shared_state
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.restart_reason = Some(ChunkedRestartReason::FallbackSingleStream);
+                abort_flag.store(true, Ordering::Release);
+                shared_state.1.notify_all();
+                return Ok(None);
+            };
+
             let range_start = chunk_start.saturating_add(chunk_done);
-            let mut req_headers = current_headers.clone();
+            let mut current_url = parsed_start_url;
+            let mut current_headers = req.options.headers.clone();
+            if !is_same_origin(origin_url, &current_url) {
+                strip_sensitive_auth_headers(&mut current_headers);
+            }
             if let Ok(range_val) =
                 HeaderValue::from_str(&format!("bytes={range_start}-{chunk_end}"))
             {
-                req_headers.insert(RANGE, range_val);
+                current_headers.insert(RANGE, range_val);
+            }
+            if let Some(ref strong) = expected_strong_etag
+                && is_strong_etag(strong)
+                && let Ok(if_range_val) = HeaderValue::from_str(strong)
+            {
+                current_headers.insert(IF_RANGE, if_range_val);
             }
 
-            let effective_bypass =
-                effective_bypass_proxy(candidate, mirror_origin.as_ref(), &current_url);
-            let client = self.select_client(&current_url, effective_bypass);
-            let send_result = client
-                .request(Method::GET, current_url.clone())
-                .headers(req_headers)
-                .send();
+            let max_hops = req.options.max_redirects.max(1);
+            let mut visited_urls: HashSet<String> = HashSet::new();
+            visited_urls.insert(current_url.as_str().to_string());
+            let mut send_res = None;
+            let mut redirect_failed = false;
 
-            let mut resp = match send_result {
-                Ok(resp) => resp,
+            for _hop in 0..=max_hops {
+                check_control_flags(cancel_flag, pause_flag)?;
+                let effective_bypass = probe_bypass_proxy
+                    && mirror_origin
+                        .as_ref()
+                        .is_some_and(|mo| is_same_origin(mo, &current_url));
+                let client = self.select_chunked_client(&current_url, effective_bypass);
+                match client
+                    .request(Method::GET, current_url.clone())
+                    .headers(current_headers.clone())
+                    .send()
+                {
+                    Ok(r) if r.status().is_redirection() => {
+                        let status_u16 = r.status().as_u16();
+                        let Ok(resolved) = resolve_redirect_url(
+                            &current_url,
+                            status_u16,
+                            r.headers(),
+                            &mut visited_urls,
+                        ) else {
+                            redirect_failed = true;
+                            break;
+                        };
+                        if !is_same_origin(&current_url, &resolved) {
+                            strip_sensitive_auth_headers(&mut current_headers);
+                        }
+                        current_url = resolved;
+                    }
+                    other => {
+                        send_res = Some(other);
+                        break;
+                    }
+                }
+            }
+
+            if redirect_failed {
+                let (lock, cvar) = &**shared_state;
+                let mut guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.restart_reason = Some(ChunkedRestartReason::FallbackSingleStream);
+                abort_flag.store(true, Ordering::Release);
+                cvar.notify_all();
+                return Ok(None);
+            }
+
+            let Some(send_res) = send_res else {
+                let (lock, cvar) = &**shared_state;
+                let mut guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.restart_reason = Some(ChunkedRestartReason::FallbackSingleStream);
+                abort_flag.store(true, Ordering::Release);
+                cvar.notify_all();
+                return Ok(None);
+            };
+
+            let mut resp = match send_res {
+                Ok(r) => r,
                 Err(req_err) => {
-                    let status_code = req_err.status().map(|s| s.as_u16());
-                    let err = UpdaterError::network(
+                    // 连接重置/瞬断：仅局部重试本分片剩余区间，并通知控制器拥塞信号
+                    {
+                        let (lock, cvar) = &**shared_state;
+                        let mut guard = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.congestion_signal = true;
+                        guard.congestion_cooldown_until =
+                            Some(Instant::now() + Duration::from_secs(2));
+                        cvar.notify_all();
+                    }
+                    if attempt < max_retries {
+                        let prev = retry_acc.fetch_add(1, Ordering::Relaxed);
+                        let delay = req.retry_policy.compute_delay(
+                            attempt,
+                            None,
+                            u64::from(prev).wrapping_add(u64::from(worker_id as u32)),
+                        );
+                        attempt = attempt.saturating_add(1);
+                        if let Some(ref counter) = req.options.retry_counter {
+                            counter.fetch_add(1, Ordering::Relaxed);
+                        }
+                        self.sleep_backoff(delay, cancel_flag, pause_flag)?;
+                        continue;
+                    }
+                    return Err(UpdaterError::network(
                         format!(
                             "HTTP chunk request failed: {}",
                             sanitize_reqwest_error(&req_err)
                         ),
-                        status_code,
-                    );
-                    return Err(CandidateAttemptError::Retryable {
-                        err: Box::new(err),
-                        retry_after: None,
-                        hop,
-                        endpoint: sanitize_url_for_diag(&current_url),
-                    });
+                        req_err.status().map(|s| s.as_u16()),
+                    ));
                 }
             };
 
             let status = resp.status();
             let status_u16 = status.as_u16();
 
-            if status.is_redirection() {
-                let resolved = match resolve_redirect_url(
-                    &current_url,
-                    status_u16,
-                    resp.headers(),
-                    &mut visited_urls,
-                ) {
-                    Ok(url) => url,
-                    Err(err) => {
-                        return Err(CandidateAttemptError::Fatal {
-                            err: Box::new(err),
-                            hop,
-                            endpoint: sanitize_url_for_diag(&current_url),
-                        });
-                    }
-                };
-                if !is_same_origin(&current_url, &resolved) {
-                    strip_sensitive_auth_headers(&mut current_headers);
+            // 过期签名 URL（403/401）自动回源 origin_url 重解析一次
+            if matches!(status_u16, 401 | 403) {
+                let refreshed = self.try_refresh_expired_url(
+                    origin_url,
+                    req,
+                    total_bytes,
+                    url_gen,
+                    shared_state,
+                    abort_flag,
+                )?;
+                if refreshed {
+                    continue;
                 }
-                current_url = resolved;
-                continue;
+                return Err(UpdaterError::network(
+                    format!("HTTP {status_u16} after signed URL refresh attempt"),
+                    Some(status_u16),
+                ));
             }
 
+            // 429/503/5xx/408 可重试状态：遵守 Retry-After 或 Full Jitter 退避，并通知 AIMD 乘性减
             if is_retryable_status(status_u16) {
                 let retry_after = resp
                     .headers()
                     .get(RETRY_AFTER)
                     .and_then(parse_retry_after_header);
-                return Err(CandidateAttemptError::Retryable {
-                    err: Box::new(UpdaterError::network(
-                        format!(
-                            "http status {status_u16} from `{}`",
-                            sanitize_url_for_diag(&current_url)
-                        ),
-                        Some(status_u16),
-                    )),
-                    retry_after,
-                    hop,
-                    endpoint: sanitize_url_for_diag(&current_url),
-                });
+                let cooldown = retry_after
+                    .unwrap_or_else(|| Duration::from_secs(2))
+                    .min(Duration::from_secs(MAX_RETRY_AFTER_SECS));
+                {
+                    let (lock, cvar) = &**shared_state;
+                    let mut guard = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.congestion_signal = true;
+                    guard.congestion_cooldown_until = Some(Instant::now() + cooldown);
+                    cvar.notify_all();
+                }
+                if attempt < max_retries {
+                    let prev = retry_acc.fetch_add(1, Ordering::Relaxed);
+                    let delay = req.retry_policy.compute_delay(
+                        attempt,
+                        retry_after,
+                        u64::from(prev).wrapping_add(u64::from(worker_id as u32)),
+                    );
+                    attempt = attempt.saturating_add(1);
+                    if let Some(ref counter) = req.options.retry_counter {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                    }
+                    self.sleep_backoff(delay, cancel_flag, pause_flag)?;
+                    continue;
+                }
+                return Err(UpdaterError::network(
+                    format!("http status {status_u16} for chunk {chunk_idx}"),
+                    Some(status_u16),
+                ));
+            }
+
+            // 服务端中途从 206 切换为 200 OK：丢弃脏分片回退单流重下
+            if status_u16 == 200 {
+                let (lock, cvar) = &**shared_state;
+                let mut guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.restart_reason = Some(ChunkedRestartReason::FallbackSingleStream);
+                abort_flag.store(true, Ordering::Release);
+                cvar.notify_all();
+                return Ok(None);
             }
 
             if status_u16 != 206 {
-                return Err(CandidateAttemptError::Fatal {
-                    err: Box::new(UpdaterError::network(
-                        format!(
-                            "expected HTTP 206 for range chunk, got {status_u16} from `{}`",
-                            sanitize_url_for_diag(&current_url)
-                        ),
-                        Some(status_u16),
-                    )),
-                    hop,
-                    endpoint: sanitize_url_for_diag(&current_url),
-                });
+                let (lock, cvar) = &**shared_state;
+                let mut guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.restart_reason = Some(ChunkedRestartReason::FallbackSingleStream);
+                abort_flag.store(true, Ordering::Release);
+                cvar.notify_all();
+                return Ok(None);
             }
 
             let content_range = resp
@@ -1365,208 +2012,292 @@ impl MirrorHttpClient {
                 total,
             }) = content_range
             else {
-                return Err(CandidateAttemptError::Fatal {
-                    err: Box::new(UpdaterError::network(
-                        format!(
-                            "HTTP 206 missing valid Content-Range from `{}`",
-                            sanitize_url_for_diag(&current_url)
-                        ),
-                        Some(206),
-                    )),
-                    hop,
-                    endpoint: sanitize_url_for_diag(&current_url),
-                });
-            };
-
-            if start != range_start {
-                return Err(CandidateAttemptError::Fatal {
-                    err: Box::new(UpdaterError::network(
-                        format!(
-                            "HTTP 206 Content-Range start {start} != expected chunk offset {range_start}"
-                        ),
-                        Some(206),
-                    )),
-                    hop,
-                    endpoint: sanitize_url_for_diag(&current_url),
-                });
-            }
-
-            if let Some(remote_total) = total
-                && remote_total != total_bytes
-            {
-                return Err(CandidateAttemptError::Fatal {
-                    err: Box::new(UpdaterError::network(
-                        format!(
-                            "Content-Range total length mismatch: expected {total_bytes}, got {remote_total}"
-                        ),
-                        Some(206),
-                    )),
-                    hop,
-                    endpoint: sanitize_url_for_diag(&current_url),
-                });
-            }
-
-            {
-                let mut guard = meta_lock
+                let (lock, cvar) = &**shared_state;
+                let mut guard = lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                update_part_meta_from_response(
-                    &mut guard,
-                    resp.headers(),
-                    Some(total_bytes),
-                    candidate.rule_id.as_deref(),
-                    current_url.as_str(),
-                );
+                guard.restart_reason = Some(ChunkedRestartReason::FallbackSingleStream);
+                abort_flag.store(true, Ordering::Release);
+                cvar.notify_all();
+                return Ok(None);
+            };
+
+            let remote_strong_etag = extract_strong_etag(resp.headers());
+            let length_mismatch = total.is_some_and(|t| t != total_bytes);
+            let etag_mismatch = match (&expected_strong_etag, &remote_strong_etag) {
+                (Some(exp), Some(got)) => exp != got,
+                _ => false,
+            };
+
+            if start != range_start || length_mismatch || etag_mismatch {
+                let (lock, cvar) = &**shared_state;
+                let mut guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.restart_reason = Some(ChunkedRestartReason::ValidatorOrLengthChanged);
+                abort_flag.store(true, Ordering::Release);
+                cvar.notify_all();
+                return Ok(None);
             }
 
-            let mut file = OpenOptions::new()
-                .write(true)
-                .open(part_path)
-                .map_err(|e| CandidateAttemptError::Control(Box::new(UpdaterError::Io(e))))?;
-            file.seek(SeekFrom::Start(range_start))
-                .map_err(|e| CandidateAttemptError::Control(Box::new(UpdaterError::Io(e))))?;
-
+            let file = OpenOptions::new().write(true).open(part_path)?;
             let mut buf = [0u8; 32 * 1024];
+            let mut local_done = chunk_done;
             let mut since_persist: u64 = 0;
-            let low_speed_active = candidate.rule_id.is_some()
-                && candidate.allow_fallback
-                && self.low_speed_limit_bps > 0
-                && !self.low_speed_window.is_zero();
-            let mut speed_window_start = Instant::now();
-            let mut speed_window_bytes: u64 = 0;
+            let mut last_sample_time = Instant::now();
+            let mut last_sample_bytes = local_done;
 
             loop {
-                check_control_flags(cancel_flag, pause_flag)
-                    .map_err(|e| CandidateAttemptError::Control(Box::new(e)))?;
+                check_control_flags(cancel_flag, pause_flag)?;
                 if abort_flag.load(Ordering::Acquire) {
-                    let _ = file.flush();
-                    return Err(CandidateAttemptError::Control(Box::new(
-                        UpdaterError::network("sibling chunk aborted", None),
-                    )));
+                    return Ok(None);
                 }
 
-                let remaining = chunk_len.saturating_sub(chunk_done);
-                if remaining == 0 {
-                    break;
+                // 每次读取前检查最新分片边界与归属权（支持动态窃取截断与慢连接驱逐）
+                let (cur_end, still_owner) = {
+                    let (lock, _) = &**shared_state;
+                    let guard = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let c = &guard.chunks[chunk_idx];
+                    (
+                        c.end,
+                        c.assigned_worker == Some(worker_id) && c.evicted_generation == my_gen,
+                    )
+                };
+                if !still_owner {
+                    return Ok(None);
                 }
+                let cur_offset = chunk_start.saturating_add(local_done);
+                if cur_offset > cur_end {
+                    return Ok(Some(CompletedPartTransfer {
+                        status_code: 206,
+                        final_url: start_url,
+                        rule_id: None,
+                        active_mirror_name: None,
+                    }));
+                }
+
+                let remaining = cur_end.saturating_sub(cur_offset).saturating_add(1);
                 let to_read = (buf.len() as u64).min(remaining) as usize;
                 match resp.read(&mut buf[..to_read]) {
                     Ok(0) => {
-                        let _ = file.flush();
-                        if chunk_done < chunk_len {
-                            return Err(CandidateAttemptError::Retryable {
-                                err: Box::new(UpdaterError::network(
-                                    format!(
-                                        "chunk {chunk_idx} ended prematurely ({chunk_done}/{chunk_len} bytes)"
-                                    ),
-                                    None,
-                                )),
-                                retry_after: None,
-                                hop,
-                                endpoint: sanitize_url_for_diag(&current_url),
-                            });
+                        // 截断 EOF：重新检查最新边界，若未完成则仅局部重试本分片
+                        let need_more = {
+                            let (lock, _) = &**shared_state;
+                            let guard = lock
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let c = &guard.chunks[chunk_idx];
+                            c.assigned_worker == Some(worker_id)
+                                && c.evicted_generation == my_gen
+                                && chunk_start.saturating_add(local_done) <= c.end
+                        };
+                        if !need_more {
+                            return Ok(Some(CompletedPartTransfer {
+                                status_code: 206,
+                                final_url: start_url,
+                                rule_id: None,
+                                active_mirror_name: None,
+                            }));
                         }
-                        break;
+                        if attempt < max_retries {
+                            let prev = retry_acc.fetch_add(1, Ordering::Relaxed);
+                            let delay = req.retry_policy.compute_delay(
+                                attempt,
+                                None,
+                                u64::from(prev).wrapping_add(u64::from(worker_id as u32)),
+                            );
+                            attempt = attempt.saturating_add(1);
+                            if let Some(ref counter) = req.options.retry_counter {
+                                counter.fetch_add(1, Ordering::Relaxed);
+                            }
+                            self.sleep_backoff(delay, cancel_flag, pause_flag)?;
+                            break;
+                        }
+                        return Err(UpdaterError::network(
+                            format!("chunk {chunk_idx} ended prematurely"),
+                            None,
+                        ));
                     }
                     Ok(n) => {
-                        file.write_all(&buf[..n]).map_err(|e| {
-                            CandidateAttemptError::Control(Box::new(UpdaterError::Io(e)))
-                        })?;
-                        let n_u64 = n as u64;
-                        chunk_done = chunk_done.saturating_add(n_u64);
-                        since_persist = since_persist.saturating_add(n_u64);
-                        let agg = total_downloaded.fetch_add(n_u64, Ordering::Relaxed) + n_u64;
+                        // 写盘前二次校验最新边界与归属权，防止覆盖已被窃取/驱逐的区间
+                        let write_len = {
+                            let (lock, _) = &**shared_state;
+                            let guard = lock
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let c = &guard.chunks[chunk_idx];
+                            if c.assigned_worker != Some(worker_id)
+                                || c.evicted_generation != my_gen
+                            {
+                                0
+                            } else {
+                                let write_off = chunk_start.saturating_add(local_done);
+                                if write_off > c.end {
+                                    0
+                                } else {
+                                    let allowed = c.end.saturating_sub(write_off).saturating_add(1);
+                                    (n as u64).min(allowed) as usize
+                                }
+                            }
+                        };
+                        if write_len == 0 {
+                            return Ok(Some(CompletedPartTransfer {
+                                status_code: 206,
+                                final_url: start_url,
+                                rule_id: None,
+                                active_mirror_name: None,
+                            }));
+                        }
+
+                        let write_offset = chunk_start.saturating_add(local_done);
+                        write_all_at(&file, &buf[..write_len], write_offset)?;
+
+                        let w_u64 = write_len as u64;
+                        local_done = local_done.saturating_add(w_u64);
+                        since_persist = since_persist.saturating_add(w_u64);
+                        let agg = total_downloaded.fetch_add(w_u64, Ordering::Relaxed) + w_u64;
+
+                        let now = Instant::now();
+                        let sample_elapsed = now.duration_since(last_sample_time);
+                        let update_ema = sample_elapsed >= Duration::from_millis(120);
+                        let inst_bps = if update_ema {
+                            let db = local_done.saturating_sub(last_sample_bytes);
+                            last_sample_time = now;
+                            last_sample_bytes = local_done;
+                            Some(db as f64 / sample_elapsed.as_secs_f64().max(0.001))
+                        } else {
+                            None
+                        };
 
                         {
-                            let mut guard = meta_lock
+                            let (lock, cvar) = &**shared_state;
+                            let mut guard = lock
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            guard.chunks[chunk_idx].downloaded = chunk_done;
+                            let c = &mut guard.chunks[chunk_idx];
+                            if c.assigned_worker == Some(worker_id)
+                                && c.evicted_generation == my_gen
+                            {
+                                c.downloaded = c.downloaded.max(local_done);
+                                c.last_progress_at = Some(now);
+                                if let Some(bps) = inst_bps {
+                                    c.ema_bps = if c.ema_bps <= 0.0 {
+                                        bps
+                                    } else {
+                                        0.3 * bps + 0.7 * c.ema_bps
+                                    };
+                                }
+                            }
+                            guard.total_bytes_written = guard.total_bytes_written.max(agg);
                             if since_persist >= CHUNK_META_PERSIST_STEP_BYTES {
-                                let _ = persist_part_meta(meta_path, &guard);
+                                let mut snapshot = guard.meta.clone();
+                                snapshot.chunks = guard
+                                    .chunks
+                                    .iter()
+                                    .map(|cm| ResumableChunkMeta {
+                                        start: cm.start,
+                                        end: cm.end,
+                                        downloaded: cm.downloaded,
+                                    })
+                                    .collect();
+                                let _ = persist_part_meta(meta_path, &snapshot);
                                 since_persist = 0;
                             }
+                            cvar.notify_one();
                         }
-                        let _ = progress_tx.send((agg, candidate.mirror_name.clone()));
-                        if low_speed_active {
-                            speed_window_bytes = speed_window_bytes.saturating_add(n_u64);
-                            let elapsed = speed_window_start.elapsed();
-                            if elapsed >= self.low_speed_window {
-                                let elapsed_ms = elapsed.as_millis().max(1) as u64;
-                                let bps = speed_window_bytes.saturating_mul(1000) / elapsed_ms;
-                                if bps < self.low_speed_limit_bps {
-                                    let _ = file.flush();
-                                    {
-                                        let mut guard = meta_lock
-                                            .lock()
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                        guard.chunks[chunk_idx].downloaded = chunk_done;
-                                        let _ = persist_part_meta(meta_path, &guard);
-                                    }
-                                    return Err(CandidateAttemptError::Fatal {
-                                        err: Box::new(UpdaterError::network(
-                                            format!(
-                                                "mirror throughput too low ({bps} B/s < {} B/s), switching candidate",
-                                                self.low_speed_limit_bps
-                                            ),
-                                            None,
-                                        )),
-                                        hop,
-                                        endpoint: sanitize_url_for_diag(&current_url),
-                                    });
-                                }
-                                speed_window_start = Instant::now();
-                                speed_window_bytes = 0;
-                            }
-                        }
+                        let _ = progress_tx.send((agg, None));
                     }
                     Err(io_err) => {
-                        let _ = file.flush();
                         {
-                            let mut guard = meta_lock
+                            let (lock, cvar) = &**shared_state;
+                            let mut guard = lock
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            guard.chunks[chunk_idx].downloaded = chunk_done;
-                            let _ = persist_part_meta(meta_path, &guard);
+                            guard.congestion_signal = true;
+                            guard.congestion_cooldown_until =
+                                Some(Instant::now() + Duration::from_secs(2));
+                            cvar.notify_all();
                         }
-                        return Err(CandidateAttemptError::Retryable {
-                            err: Box::new(UpdaterError::network(
-                                format!("chunk stream read interrupted: {io_err}"),
+                        if attempt < max_retries {
+                            let prev = retry_acc.fetch_add(1, Ordering::Relaxed);
+                            let delay = req.retry_policy.compute_delay(
+                                attempt,
                                 None,
-                            )),
-                            retry_after: None,
-                            hop,
-                            endpoint: sanitize_url_for_diag(&current_url),
-                        });
+                                u64::from(prev).wrapping_add(u64::from(worker_id as u32)),
+                            );
+                            attempt = attempt.saturating_add(1);
+                            if let Some(ref counter) = req.options.retry_counter {
+                                counter.fetch_add(1, Ordering::Relaxed);
+                            }
+                            self.sleep_backoff(delay, cancel_flag, pause_flag)?;
+                            break;
+                        }
+                        return Err(UpdaterError::network(
+                            format!("chunk stream read interrupted: {io_err}"),
+                            None,
+                        ));
                     }
                 }
             }
+        }
+    }
 
-            file.flush()
-                .map_err(|e| CandidateAttemptError::Control(Box::new(UpdaterError::Io(e))))?;
-            {
-                let mut guard = meta_lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.chunks[chunk_idx].downloaded = chunk_done;
-                let _ = persist_part_meta(meta_path, &guard);
+    /// 签名 URL 过期（403/401）时回源 `origin_url` 并发去重重解析一次并校验强 ETag / 总长未变。
+    fn try_refresh_expired_url(
+        &self,
+        origin_url: &Url,
+        req: &ResumableDownloadRequest,
+        expected_total: u64,
+        observed_gen: u64,
+        shared_state: &Arc<(Mutex<SchedulerState>, Condvar)>,
+        abort_flag: &AtomicBool,
+    ) -> UpdaterResult<bool> {
+        let should_probe = {
+            let (lock, _) = &**shared_state;
+            let guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.url_refresh_generation > observed_gen {
+                return Ok(true);
             }
-
-            return Ok(CompletedPartTransfer {
-                status_code: 206,
-                final_url: current_url.to_string(),
-                rule_id: candidate.rule_id.clone(),
-                active_mirror_name: candidate.mirror_name.clone(),
-            });
+            !guard.url_refreshed_once
+        };
+        if !should_probe {
+            return Ok(false);
         }
 
-        Err(CandidateAttemptError::Fatal {
-            err: Box::new(UpdaterError::RedirectLoop(format!(
-                "exceeded maximum redirect limit ({max_hops})"
-            ))),
-            hop: max_hops,
-            endpoint: sanitize_url_for_diag(&current_url),
-        })
+        let Some(probed) = self.probe_range_support(origin_url, req)? else {
+            return Ok(false);
+        };
+
+        let (lock, cvar) = &**shared_state;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if probed.total_bytes != expected_total {
+            guard.restart_reason = Some(ChunkedRestartReason::ValidatorOrLengthChanged);
+            abort_flag.store(true, Ordering::Release);
+            cvar.notify_all();
+            return Ok(false);
+        }
+        if let (Some(prev), Some(next)) = (&guard.strong_etag, &probed.strong_etag)
+            && prev != next
+        {
+            guard.restart_reason = Some(ChunkedRestartReason::ValidatorOrLengthChanged);
+            abort_flag.store(true, Ordering::Release);
+            cvar.notify_all();
+            return Ok(false);
+        }
+        guard.cached_final_url = probed.final_url.clone();
+        guard.bypass_proxy = probed.bypass_proxy;
+        guard.mirror_origin = probed.mirror_origin.clone();
+        guard.meta.final_url = Some(probed.final_url);
+        guard.url_refreshed_once = true;
+        guard.url_refresh_generation = guard.url_refresh_generation.saturating_add(1);
+        cvar.notify_all();
+        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1731,8 +2462,13 @@ impl MirrorHttpClient {
                         .as_deref()
                         .and_then(|u| Url::parse(u).ok())
                         .is_some_and(|prev| is_same_origin(&prev, &current_url));
+                let strong_etag = meta
+                    .strong_etag
+                    .as_deref()
+                    .filter(|v| is_strong_etag(v))
+                    .or_else(|| meta.etag.as_deref().filter(|v| is_strong_etag(v)));
                 if same_source
-                    && let Some(validator) = meta.etag.as_deref().or(meta.last_modified.as_deref())
+                    && let Some(validator) = strong_etag.or(meta.last_modified.as_deref())
                     && let Ok(if_range_val) = HeaderValue::from_str(validator)
                 {
                     req_headers.insert(IF_RANGE, if_range_val);
@@ -2356,6 +3092,14 @@ impl MirrorHttpClient {
             &self.direct_client
         } else {
             &self.proxied_client
+        }
+    }
+
+    fn select_chunked_client(&self, target_url: &Url, bypass_proxy: bool) -> &Client {
+        if bypass_proxy || self.profile.proxy.should_bypass_proxy(target_url) {
+            &self.chunked_direct_client
+        } else {
+            &self.chunked_proxied_client
         }
     }
 
@@ -3224,6 +3968,198 @@ struct RangeProbeInfo {
     final_url: String,
     rule_id: Option<String>,
     active_mirror_name: Option<String>,
+    strong_etag: Option<String>,
+    last_modified: Option<String>,
+    bypass_proxy: bool,
+    mirror_origin: Option<Url>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkedRestartReason {
+    /// 服务端中途从 206 切换至 200 OK 或不支持分片，回退单流重下。
+    FallbackSingleStream,
+    /// 强 `ETag` 或远端总长发生变更，丢弃脏 `.part` 并干净重下。
+    ValidatorOrLengthChanged,
+}
+
+#[derive(Debug, Clone)]
+struct ChunkRuntime {
+    start: u64,
+    end: u64,
+    downloaded: u64,
+    assigned_worker: Option<usize>,
+    started_at: Option<Instant>,
+    last_progress_at: Option<Instant>,
+    last_bytes_snapshot: u64,
+    ema_bps: f64,
+    evictions: u8,
+    evicted_generation: u64,
+}
+
+impl ChunkRuntime {
+    const fn is_complete(&self) -> bool {
+        self.start.saturating_add(self.downloaded) > self.end
+    }
+
+    const fn remaining(&self) -> u64 {
+        let cur = self.start.saturating_add(self.downloaded);
+        if cur > self.end {
+            0
+        } else {
+            self.end.saturating_sub(cur).saturating_add(1)
+        }
+    }
+}
+
+struct SchedulerState {
+    meta: ResumablePartMeta,
+    chunks: Vec<ChunkRuntime>,
+    cached_final_url: String,
+    strong_etag: Option<String>,
+    bypass_proxy: bool,
+    mirror_origin: Option<Url>,
+    url_refresh_generation: u64,
+    url_refreshed_once: bool,
+    active_workers: usize,
+    next_worker_id: usize,
+    congestion_cooldown_until: Option<Instant>,
+    congestion_signal: bool,
+    restart_reason: Option<ChunkedRestartReason>,
+    all_done: bool,
+    total_bytes_written: u64,
+}
+
+/// 判断是否存在未分配分片或满足切分/驱逐条件的在途分片。
+fn has_pending_or_stealable(state: &SchedulerState, min_split_size: u64) -> bool {
+    let min_victim_rem = min_split_size.saturating_mul(2);
+    state.chunks.iter().any(|c| {
+        if c.is_complete() {
+            return false;
+        }
+        c.assigned_worker.is_none() || c.remaining() >= min_victim_rem
+    })
+}
+
+/// 为 worker 分配未领取分片，否则尝试慢连接驱逐或基于 ETA 的动态二分任务窃取。
+fn assign_or_steal_chunk(
+    state: &mut SchedulerState,
+    worker_id: usize,
+    min_split_size: u64,
+) -> Option<(usize, u64)> {
+    let now = Instant::now();
+
+    // 1. 优先领取剩余字节数最大的未分配未完成分片
+    let unassigned = state
+        .chunks
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.is_complete() && c.assigned_worker.is_none())
+        .max_by_key(|(_, c)| c.remaining())
+        .map(|(idx, _)| idx);
+
+    if let Some(idx) = unassigned {
+        let c = &mut state.chunks[idx];
+        c.assigned_worker = Some(worker_id);
+        c.started_at = Some(now);
+        c.last_progress_at = Some(now);
+        c.last_bytes_snapshot = c.downloaded;
+        return Some((idx, c.evicted_generation));
+    }
+
+    // 2. 慢连接驱逐（宽限期 4s、低于中位数速率 20% 或停滞、全局无拥塞冷却、单分片上限 2 次）
+    let in_cooldown = state
+        .congestion_cooldown_until
+        .is_some_and(|until| now < until);
+    if !in_cooldown {
+        let mut positive_rates: Vec<f64> = state
+            .chunks
+            .iter()
+            .filter(|c| !c.is_complete() && c.assigned_worker.is_some() && c.ema_bps > 0.0)
+            .map(|c| c.ema_bps)
+            .collect();
+        if !positive_rates.is_empty() {
+            positive_rates.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let median_bps = positive_rates[positive_rates.len() / 2];
+            let grace = Duration::from_secs(STRAGGLER_GRACE_SECS);
+            let slow_victim = state
+                .chunks
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    if c.is_complete()
+                        || c.assigned_worker.is_none()
+                        || c.assigned_worker == Some(worker_id)
+                        || c.evictions >= MAX_CHUNK_EVICTIONS
+                    {
+                        return false;
+                    }
+                    let elapsed = c
+                        .started_at
+                        .map_or(Duration::ZERO, |t| now.duration_since(t));
+                    if elapsed < grace {
+                        return false;
+                    }
+                    let stalled = c
+                        .last_progress_at
+                        .is_some_and(|t| now.duration_since(t) >= grace);
+                    stalled || (c.ema_bps > 0.0 && c.ema_bps < median_bps * STRAGGLER_MEDIAN_RATIO)
+                })
+                .max_by_key(|(_, c)| c.remaining())
+                .map(|(idx, _)| idx);
+
+            if let Some(idx) = slow_victim {
+                let c = &mut state.chunks[idx];
+                c.evictions = c.evictions.saturating_add(1);
+                c.evicted_generation = c.evicted_generation.saturating_add(1);
+                c.assigned_worker = Some(worker_id);
+                c.started_at = Some(now);
+                c.last_progress_at = Some(now);
+                c.last_bytes_snapshot = c.downloaded;
+                return Some((idx, c.evicted_generation));
+            }
+        }
+    }
+
+    // 3. ETA 优先动态二分任务窃取（remaining >= 2 * min_split_size）
+    let min_victim_rem = min_split_size.saturating_mul(2);
+    let victim_idx = state
+        .chunks
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.is_complete() && c.remaining() >= min_victim_rem)
+        .max_by(|(_, a), (_, b)| {
+            let eta_a = a.remaining() as f64 / a.ema_bps.max(MIN_ETA_FLOOR_BPS);
+            let eta_b = b.remaining() as f64 / b.ema_bps.max(MIN_ETA_FLOOR_BPS);
+            eta_a
+                .partial_cmp(&eta_b)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(idx, _)| idx)?;
+
+    let victim = &mut state.chunks[victim_idx];
+    let cur = victim.start.saturating_add(victim.downloaded);
+    let rem = victim.remaining();
+    let mid = cur.saturating_add(rem / 2);
+    if mid <= cur || mid > victim.end {
+        return None;
+    }
+    let old_end = victim.end;
+    victim.end = mid - 1;
+
+    let new_idx = state.chunks.len();
+    state.chunks.push(ChunkRuntime {
+        start: mid,
+        end: old_end,
+        downloaded: 0,
+        assigned_worker: Some(worker_id),
+        started_at: Some(now),
+        last_progress_at: Some(now),
+        last_bytes_snapshot: 0,
+        ema_bps: 0.0,
+        evictions: 0,
+        evicted_generation: 0,
+    });
+    Some((new_idx, 0))
 }
 
 fn build_equal_chunks(total_bytes: u64, count: usize) -> Vec<ResumableChunkMeta> {
@@ -3267,7 +4203,9 @@ fn fresh_part_meta(origin_url: &str, req: &ResumableDownloadRequest) -> Resumabl
     ResumablePartMeta {
         origin_url: origin_url.to_string(),
         etag: None,
+        strong_etag: None,
         last_modified: None,
+        final_url: None,
         total_bytes: req.expected_total_bytes,
         expected_sha256: req.expected_sha256.clone(),
         version: req.version.clone(),
@@ -3275,6 +4213,51 @@ fn fresh_part_meta(origin_url: &str, req: &ResumableDownloadRequest) -> Resumabl
         last_source_url: None,
         chunks: Vec::new(),
     }
+}
+
+/// 判定给定 ETag 字符串是否为强校验器（严格拒绝 `W/"..."` 弱 ETag）。
+fn is_strong_etag(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty() && !trimmed.starts_with("W/") && !trimmed.starts_with("w/")
+}
+
+/// 从 HTTP 响应头提取强 `ETag`；若缺失或为弱 `ETag` 则返回 `None`。
+fn extract_strong_etag(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(ETAG)?.to_str().ok()?.trim();
+    is_strong_etag(raw).then(|| raw.to_string())
+}
+
+/// 判断响应头是否明确声明 `Transfer-Encoding: chunked`（未知长度场景）。
+fn has_chunked_transfer_encoding(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(TRANSFER_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|s| s.to_ascii_lowercase().contains("chunked"))
+}
+
+/// 位置无关写入整段缓冲区（Unix 使用 `write_at`，Windows 使用 `seek_write`），免共享指针锁。
+fn write_all_at(file: &fs::File, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::FileExt;
+
+    while !buf.is_empty() {
+        #[cfg(unix)]
+        let written = file.write_at(buf, offset)?;
+        #[cfg(windows)]
+        let written = file.seek_write(buf, offset)?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write chunk bytes at offset",
+            ));
+        }
+        buf = &buf[written..];
+        offset = offset.saturating_add(written as u64);
+    }
+    Ok(())
 }
 
 fn load_compatible_part_meta(
@@ -3312,7 +4295,15 @@ fn update_part_meta_from_response(
     source_url: &str,
 ) {
     if let Some(etag) = headers.get(ETAG).and_then(|v| v.to_str().ok()) {
-        meta.etag = Some(etag.to_string());
+        let trimmed = etag.trim();
+        if is_strong_etag(trimmed) {
+            meta.etag = Some(trimmed.to_string());
+            meta.strong_etag = Some(trimmed.to_string());
+        } else {
+            // 弱 ETag 严禁写入 strong_etag 或用于 If-Range 续传。
+            meta.etag = None;
+            meta.strong_etag = None;
+        }
     }
     if let Some(lm) = headers.get(LAST_MODIFIED).and_then(|v| v.to_str().ok()) {
         meta.last_modified = Some(lm.to_string());
@@ -3322,6 +4313,7 @@ fn update_part_meta_from_response(
     }
     meta.last_mirror_id = rule_id.map(ToOwned::to_owned);
     meta.last_source_url = Some(source_url.to_string());
+    meta.final_url = Some(source_url.to_string());
 }
 
 fn persist_part_meta(meta_path: &Path, meta: &ResumablePartMeta) -> UpdaterResult<()> {
@@ -3447,6 +4439,17 @@ pub fn build_reqwest_client(
     force_direct: bool,
     user_agent: &str,
 ) -> UpdaterResult<Client> {
+    build_reqwest_client_with_pool(proxy_cfg, force_direct, user_agent, false, None)
+}
+
+/// 根据 [`NetworkProxyConfig`] 构建支持可选 HTTP/1.1 独立连接池的 `reqwest::blocking::Client`。
+fn build_reqwest_client_with_pool(
+    proxy_cfg: &NetworkProxyConfig,
+    force_direct: bool,
+    user_agent: &str,
+    http1_only: bool,
+    max_idle_per_host: Option<usize>,
+) -> UpdaterResult<Client> {
     if user_agent.bytes().any(|b| b < 0x20 || b == 0x7F) {
         return Err(UpdaterError::InvalidConfig(String::from(
             "invalid User-Agent header value: contains ASCII control characters",
@@ -3463,6 +4466,13 @@ pub fn build_reqwest_client(
         .timeout(proxy_cfg.clamped_timeout())
         .redirect(Policy::none())
         .default_headers(default_headers);
+
+    if http1_only {
+        builder = builder.http1_only();
+    }
+    if let Some(cap) = max_idle_per_host {
+        builder = builder.pool_max_idle_per_host(cap);
+    }
 
     if force_direct || proxy_cfg.mode == ProxyMode::Direct {
         builder = builder.no_proxy();
@@ -3676,12 +4686,14 @@ mod tests {
         let init_meta = ResumablePartMeta {
             origin_url: origin_206.clone(),
             etag: Some(String::from("\"v1\"")),
+            strong_etag: None,
             last_modified: None,
             total_bytes: Some(20),
             expected_sha256: Some(full_sha.clone()),
             version: Some(String::from("2.0.0")),
             last_mirror_id: None,
             last_source_url: Some(origin_206.clone()),
+            final_url: None,
             chunks: Vec::new(),
         };
         persist_part_meta(&part_meta_path(&dest_206), &init_meta).unwrap();
@@ -3821,12 +4833,14 @@ mod tests {
             &ResumablePartMeta {
                 origin_url: String::from(origin_url),
                 etag: Some(String::from("\"old-mirror-etag\"")),
+                strong_etag: None,
                 last_modified: None,
                 total_bytes: Some(20),
                 expected_sha256: Some(full_sha.clone()),
                 version: None,
                 last_mirror_id: Some(String::from("previous-mirror")),
                 last_source_url: Some(String::from("http://prev-mirror.invalid/pkg/cross.bin")),
+                final_url: None,
                 chunks: Vec::new(),
             },
         )
@@ -3991,8 +5005,8 @@ mod tests {
         assert_eq!(recorded_sleeps.len(), 2);
         // 首次 429 应严格遵守 Retry-After: 3s
         assert_eq!(recorded_sleeps[0], Duration::from_secs(3));
-        // 第二次 503 应走指数退避（>= 1000ms）
-        assert!(recorded_sleeps[1] >= Duration::from_millis(1000));
+        // 第二次 503 应走 Full Jitter 指数退避（0..=1000ms）
+        assert!(recorded_sleeps[1] <= Duration::from_millis(1000));
 
         // 退避期间触发暂停令牌应立即中断，绝不继续发起后续重试
         let (pause_base, pause_handle) = spawn_loopback_server(1, |_, _| {
@@ -5182,12 +6196,14 @@ Connection: close
         let seed_meta = ResumablePartMeta {
             origin_url: url.clone(),
             etag: None,
+            strong_etag: None,
             last_modified: None,
             total_bytes: Some(total),
             expected_sha256: Some(expected_sha.clone()),
             version: Some(String::from("2.0.0")),
             last_mirror_id: None,
             last_source_url: Some(url.clone()),
+            final_url: None,
             chunks,
         };
         persist_part_meta(&meta_path, &seed_meta).unwrap();

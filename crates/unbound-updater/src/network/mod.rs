@@ -23,11 +23,13 @@ pub use mirror::{
     validate_mirror_target, validate_path_template,
 };
 pub use profile::{
-    DEFAULT_NETWORK_NAMESPACE, ENV_NETWORK_NAMESPACE, ENV_NETWORK_PROFILE_PATH,
-    NETWORK_PROFILE_FILE_NAME, NETWORK_PROFILE_SCHEMA_VERSION, NETWORK_PROFILE_SCHEMA_VERSION_V1,
-    NETWORK_PROFILE_SCHEMA_VERSION_V2, NETWORK_PROFILE_SCHEMA_VERSION_V3, NetworkProfileMode,
-    NetworkProfileStore, SharedNetworkProfile, resolve_shared_profile_path,
-    write_file_atomic_private,
+    DEFAULT_MANUAL_DOWNLOAD_THREADS, DEFAULT_NETWORK_NAMESPACE, DownloadConcurrencyMode,
+    ENV_NETWORK_NAMESPACE, ENV_NETWORK_PROFILE_PATH, MAX_DOWNLOAD_THREADS,
+    MIN_ADAPTIVE_MAX_DOWNLOAD_THREADS, MIN_MANUAL_DOWNLOAD_THREADS, NETWORK_PROFILE_FILE_NAME,
+    NETWORK_PROFILE_SCHEMA_VERSION, NETWORK_PROFILE_SCHEMA_VERSION_V1,
+    NETWORK_PROFILE_SCHEMA_VERSION_V2, NETWORK_PROFILE_SCHEMA_VERSION_V3, NetworkDownloadConfig,
+    NetworkProfileMode, NetworkProfileStore, ResolvedDownloadConcurrency, SharedNetworkProfile,
+    resolve_shared_profile_path, write_file_atomic_private,
 };
 pub use proxy::{
     DEFAULT_TIMEOUT_SECS, DetectedSystemProxy, FORCED_LOOPBACK_NO_PROXY, MAX_TIMEOUT_SECS,
@@ -44,7 +46,8 @@ pub use transport::{
     DEFAULT_CANDIDATE_MAX_RETRIES, DEFAULT_DOWNLOAD_CONNECTIONS, DEFAULT_LOW_SPEED_LIMIT_BPS,
     DEFAULT_LOW_SPEED_WINDOW_SECS, DEFAULT_MAX_REDIRECTS, DEFAULT_MIN_CHUNKED_BYTES,
     DEFAULT_RACE_PROBE_BYTES, DEFAULT_RACE_TIMEOUT_SECS, DEFAULT_RETRY_BASE_DELAY_MS,
-    DEFAULT_RETRY_MAX_DELAY_MS, DownloadChunkCallback, FileDownloadResponse, HttpDownloadResponse,
+    DEFAULT_RETRY_MAX_DELAY_MS, DownloadChunkCallback, FileDownloadResponse,
+    GlobalConcurrencyBudget, GlobalConcurrencyPermit, HttpDownloadResponse,
     MAX_DOWNLOAD_CONNECTIONS, MirrorHttpClient, MirrorRequestOptions, ParsedContentRange,
     ResumableChunkMeta, ResumableDownloadRequest, ResumablePartMeta, RetryPolicy,
     build_reqwest_client, parse_content_range, parse_retry_after_header, part_file_path,
