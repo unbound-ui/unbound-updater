@@ -46,7 +46,7 @@ use crate::local_package::{
     LocalPackageStageReport, LocalPackageStageRequest, inspect_and_verify_local_package,
 };
 use crate::network::mirror::{MirrorHealthTracker, build_rewrite_candidates_with_health};
-use crate::network::profile::SharedNetworkProfile;
+use crate::network::profile::{ResolvedDownloadConcurrency, SharedNetworkProfile};
 use crate::network::transport::{
     DEFAULT_DOWNLOAD_CONNECTIONS, DEFAULT_MIN_CHUNKED_BYTES, DownloadChunkCallback,
     FileDownloadResponse, HttpDownloadResponse, MAX_DOWNLOAD_CONNECTIONS, MirrorHttpClient,
@@ -369,6 +369,8 @@ pub struct IncrementalUpdateRequest {
     pub max_concurrent_downloads: usize,
     /// 单文件多线程 HTTP `Range` 分片并发连接数（`0` 时按默认 [`DEFAULT_DOWNLOAD_CONNECTIONS`]）。
     pub max_connections_per_file: usize,
+    /// 可选运行时下载并发策略（缺省读取 `SharedNetworkProfile.download.resolve_concurrency()`）。
+    pub concurrency: Option<ResolvedDownloadConcurrency>,
     /// 可选 GitHub 仓库标识（`owner/repo`）；提供且未设 `manifest_url_override` 时，
     /// 先走资产真实存在发现，避免发版编译窗口期 404 误报。
     pub github_repo: Option<String>,
@@ -2138,6 +2140,7 @@ fn build_resumable_request(
     opts.cancel_flag = Some(Arc::clone(&handle.cancel_flag));
     opts.pause_flag = Some(Arc::clone(&handle.pause_flag));
     opts.retry_counter = Some(Arc::clone(&handle.retry_counter));
+    let clamped = max_connections.clamp(1, MAX_DOWNLOAD_CONNECTIONS);
     ResumableDownloadRequest {
         dest_path,
         expected_sha256,
@@ -2145,7 +2148,9 @@ fn build_resumable_request(
         version: Some(version.to_string()),
         options: opts,
         retry_policy: RetryPolicy::default(),
-        max_connections: max_connections.clamp(1, MAX_DOWNLOAD_CONNECTIONS),
+        max_connections: clamped,
+        concurrency: ResolvedDownloadConcurrency::Fixed(clamped as u8),
+        global_budget: None,
         min_chunked_bytes: DEFAULT_MIN_CHUNKED_BYTES,
     }
 }
@@ -2687,6 +2692,7 @@ mod tests {
             }),
             max_concurrent_downloads: DEFAULT_MAX_CONCURRENT_FILES,
             max_connections_per_file: DEFAULT_DOWNLOAD_CONNECTIONS,
+            concurrency: None,
             github_repo: None,
             channel: ReleaseChannel::Stable,
         };
@@ -2775,6 +2781,7 @@ mod tests {
             }),
             max_concurrent_downloads: DEFAULT_MAX_CONCURRENT_FILES,
             max_connections_per_file: DEFAULT_DOWNLOAD_CONNECTIONS,
+            concurrency: None,
             github_repo: None,
             channel: ReleaseChannel::Stable,
         };
@@ -2955,6 +2962,7 @@ mod tests {
             full_package_fallback: None,
             max_concurrent_downloads: DEFAULT_MAX_CONCURRENT_FILES,
             max_connections_per_file: DEFAULT_DOWNLOAD_CONNECTIONS,
+            concurrency: None,
             github_repo: None,
             channel: ReleaseChannel::Stable,
         };
@@ -3040,6 +3048,7 @@ mod tests {
             }),
             max_concurrent_downloads: DEFAULT_MAX_CONCURRENT_FILES,
             max_connections_per_file: DEFAULT_DOWNLOAD_CONNECTIONS,
+            concurrency: None,
             github_repo: None,
             channel: ReleaseChannel::Stable,
         };
@@ -3753,6 +3762,7 @@ mod tests {
             full_package_fallback: None,
             max_concurrent_downloads: 4,
             max_connections_per_file: DEFAULT_DOWNLOAD_CONNECTIONS,
+            concurrency: None,
             github_repo: None,
             channel: ReleaseChannel::Stable,
         };
@@ -3831,6 +3841,7 @@ mod tests {
             }),
             max_concurrent_downloads: DEFAULT_MAX_CONCURRENT_FILES,
             max_connections_per_file: DEFAULT_DOWNLOAD_CONNECTIONS,
+            concurrency: None,
             github_repo: None,
             channel: ReleaseChannel::Stable,
         };
@@ -4056,6 +4067,7 @@ mod tests {
             full_package_fallback: None,
             max_concurrent_downloads: DEFAULT_MAX_CONCURRENT_FILES,
             max_connections_per_file: DEFAULT_DOWNLOAD_CONNECTIONS,
+            concurrency: None,
             github_repo: Some(String::from("unbound-ui/demo")),
             channel: ReleaseChannel::Preview,
         };
@@ -4128,6 +4140,7 @@ mod tests {
             full_package_fallback: None,
             max_concurrent_downloads: DEFAULT_MAX_CONCURRENT_FILES,
             max_connections_per_file: DEFAULT_DOWNLOAD_CONNECTIONS,
+            concurrency: None,
             github_repo: None,
             channel: ReleaseChannel::Stable,
         };

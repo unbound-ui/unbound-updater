@@ -68,6 +68,145 @@ const LEGACY_V4_BUILTIN_MIRROR_IDS: &[&str] = &[
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// 手动模式默认下载并发线程数。
+pub const DEFAULT_MANUAL_DOWNLOAD_THREADS: u8 = 1;
+/// 手动模式最小下载并发线程数。
+pub const MIN_MANUAL_DOWNLOAD_THREADS: u8 = 1;
+/// 下载并发线程数硬上限（所有模式统一封顶）。
+pub const MAX_DOWNLOAD_THREADS: u8 = 16;
+/// 自适应模式显式配置非零上限时的最小值。
+pub const MIN_ADAPTIVE_MAX_DOWNLOAD_THREADS: u8 = 2;
+
+/// 下载并发控制模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadConcurrencyMode {
+    /// 手动固定并发连接数（默认）。
+    #[default]
+    Manual,
+    /// 智能自适应并发连接数。
+    Adaptive,
+}
+
+/// 经归一化解析后的引擎运行时下载并发策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedDownloadConcurrency {
+    /// 固定并发连接数（钳制 `1..=16`）。
+    Fixed(u8),
+    /// 智能自适应并发策略（硬上限钳制 `2..=16`）。
+    Adaptive {
+        /// 自适应模式允许的最大并发连接数。
+        max_connections: u8,
+    },
+}
+
+impl Default for ResolvedDownloadConcurrency {
+    fn default() -> Self {
+        Self::Fixed(DEFAULT_MANUAL_DOWNLOAD_THREADS)
+    }
+}
+
+impl ResolvedDownloadConcurrency {
+    /// 返回当前策略允许的最大并发连接数（至少为 `1`，硬封顶 `16`）。
+    #[must_use]
+    pub fn max_connections(self) -> usize {
+        match self {
+            Self::Fixed(n) => {
+                usize::from(n.clamp(MIN_MANUAL_DOWNLOAD_THREADS, MAX_DOWNLOAD_THREADS))
+            }
+            Self::Adaptive { max_connections } => usize::from(
+                max_connections.clamp(MIN_ADAPTIVE_MAX_DOWNLOAD_THREADS, MAX_DOWNLOAD_THREADS),
+            ),
+        }
+    }
+
+    /// 是否启用智能自适应并发模式。
+    #[must_use]
+    pub const fn is_adaptive(self) -> bool {
+        matches!(self, Self::Adaptive { .. })
+    }
+}
+
+/// 共享下载并发加速配置（持久化于 `SharedNetworkProfile.download`，schema v4 向后兼容）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkDownloadConfig {
+    /// 并发模式（`manual` 或 `adaptive`，默认 `manual`）。
+    #[serde(default)]
+    pub mode: DownloadConcurrencyMode,
+    /// 手动固定并发线程数（默认 `1`，归一化钳制 `1..=16`）。
+    #[serde(default = "default_manual_threads")]
+    pub manual_threads: u8,
+    /// 自适应模式最大线程上限（`0` 表示按设备硬件自动计算 `min(16, max(4, 2 * available_parallelism))`；非零钳制 `2..=16`）。
+    #[serde(default)]
+    pub adaptive_max_threads: u8,
+}
+
+const fn default_manual_threads() -> u8 {
+    DEFAULT_MANUAL_DOWNLOAD_THREADS
+}
+
+impl Default for NetworkDownloadConfig {
+    fn default() -> Self {
+        Self {
+            mode: DownloadConcurrencyMode::Manual,
+            manual_threads: DEFAULT_MANUAL_DOWNLOAD_THREADS,
+            adaptive_max_threads: 0,
+        }
+    }
+}
+
+impl NetworkDownloadConfig {
+    /// 按主机硬件并发度计算默认的自适应最大线程上限：
+    /// `min(16, max(4, 2 * available_parallelism))`。
+    #[must_use]
+    pub fn auto_adaptive_max_threads() -> u8 {
+        let cpus = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1);
+        let doubled = cpus.saturating_mul(2);
+        let clamped = doubled.clamp(4, usize::from(MAX_DOWNLOAD_THREADS));
+        clamped as u8
+    }
+
+    /// 返回归一化后的配置副本（`manual_threads` 钳制 `1..=16`，`adaptive_max_threads` 保持 `0` 或钳制 `2..=16`）。
+    #[must_use]
+    pub fn normalize(self) -> Self {
+        let manual_threads = self
+            .manual_threads
+            .clamp(MIN_MANUAL_DOWNLOAD_THREADS, MAX_DOWNLOAD_THREADS);
+        let adaptive_max_threads = if self.adaptive_max_threads == 0 {
+            0
+        } else {
+            self.adaptive_max_threads
+                .clamp(MIN_ADAPTIVE_MAX_DOWNLOAD_THREADS, MAX_DOWNLOAD_THREADS)
+        };
+        Self {
+            mode: self.mode,
+            manual_threads,
+            adaptive_max_threads,
+        }
+    }
+
+    /// 解析为供传输层与更新协调器直接消费的运行时并发策略。
+    #[must_use]
+    pub fn resolve_concurrency(self) -> ResolvedDownloadConcurrency {
+        let normalized = self.normalize();
+        match normalized.mode {
+            DownloadConcurrencyMode::Manual => {
+                ResolvedDownloadConcurrency::Fixed(normalized.manual_threads)
+            }
+            DownloadConcurrencyMode::Adaptive => {
+                let max_connections = if normalized.adaptive_max_threads == 0 {
+                    Self::auto_adaptive_max_threads()
+                } else {
+                    normalized.adaptive_max_threads
+                };
+                ResolvedDownloadConcurrency::Adaptive { max_connections }
+            }
+        }
+    }
+}
+
 /// 网络档案两层继承模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -88,6 +227,9 @@ pub struct SharedNetworkProfile {
     /// 网络代理与超时配置。
     #[serde(default)]
     pub proxy: NetworkProxyConfig,
+    /// 下载并发加速配置（schema v4 向后兼容新增字段，缺省回退 `Manual` + `1` 线程）。
+    #[serde(default)]
+    pub download: NetworkDownloadConfig,
     /// 镜像路由策略模式（`auto` / `direct_only` / `mirror_first`，默认 `auto` 区域与代理感知）。
     #[serde(default)]
     pub mirror_routing_mode: MirrorRoutingMode,
@@ -119,6 +261,7 @@ impl Default for SharedNetworkProfile {
         Self {
             schema_version: NETWORK_PROFILE_SCHEMA_VERSION,
             proxy: NetworkProxyConfig::default(),
+            download: NetworkDownloadConfig::default(),
             mirror_routing_mode: MirrorRoutingMode::default(),
             mirror_rules,
             builtin_mirrors_seeded: true,
@@ -135,6 +278,7 @@ impl SharedNetworkProfile {
         Self {
             schema_version: self.schema_version,
             proxy: self.proxy.redacted_clone(),
+            download: self.download,
             mirror_routing_mode: self.mirror_routing_mode,
             mirror_rules: self.mirror_rules.clone(),
             builtin_mirrors_seeded: self.builtin_mirrors_seeded,

@@ -84,6 +84,8 @@ pub struct UpdateProgressSnapshot {
     pub active_mirror_name: Option<String>,
     /// 当前活跃传输源数量（直连原站计为独立源；非下载或未统计时为 `None`）。
     pub active_source_count: Option<usize>,
+    /// 当前真实活跃下载连接线程数（非下载或未统计时为 `None`）。
+    pub active_threads: Option<usize>,
 }
 
 impl UpdateProgressSnapshot {
@@ -98,7 +100,7 @@ impl UpdateProgressSnapshot {
         Some(ratio.clamp(0.0, 1.0))
     }
 
-    /// 构造指定阶段的进度快照（向后兼容既有 7 参数调用，默认 `active_source_count = None`）。
+    /// 构造指定阶段的进度快照（向后兼容既有 7 参数调用，默认 `active_source_count = None`、`active_threads = None`）。
     #[must_use]
     pub fn new(
         job_id: u64,
@@ -119,6 +121,7 @@ impl UpdateProgressSnapshot {
             stage_detail: stage_detail.into(),
             active_mirror_name,
             active_source_count: None,
+            active_threads: None,
         }
     }
 
@@ -126,6 +129,13 @@ impl UpdateProgressSnapshot {
     #[must_use]
     pub const fn with_active_source_count(mut self, count: Option<usize>) -> Self {
         self.active_source_count = count;
+        self
+    }
+
+    /// 设置当前真实活跃下载连接线程数（链式构造，保持向后兼容）。
+    #[must_use]
+    pub const fn with_active_threads(mut self, count: Option<usize>) -> Self {
+        self.active_threads = count;
         self
     }
 }

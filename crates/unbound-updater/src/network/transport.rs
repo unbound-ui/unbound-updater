@@ -16,7 +16,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use reqwest::Method;
@@ -36,7 +36,9 @@ use crate::network::mirror::{
     MirrorProbeResult, MirrorRaceCache, MirrorRaceMeasurement, MirrorRoutingMode, UrlMirrorRule,
     build_rewrite_candidates_with_health, detect_local_region_hint, is_same_origin,
 };
-use crate::network::profile::{SharedNetworkProfile, write_file_atomic_private};
+use crate::network::profile::{
+    ResolvedDownloadConcurrency, SharedNetworkProfile, write_file_atomic_private,
+};
 use unbound_updater_core::ManifestSignatureVerifier;
 
 use crate::network::proxy::{NetworkProxyConfig, ProxyMode, detect_system_proxy, is_loopback_host};
@@ -46,13 +48,13 @@ use crate::network::remote_mirrors::SignedMirrorCatalog;
 pub const DEFAULT_MAX_REDIRECTS: usize = 10;
 
 /// 单文件多线程 HTTP `Range` 分片下载默认并发连接数。
-pub const DEFAULT_DOWNLOAD_CONNECTIONS: usize = 4;
+pub const DEFAULT_DOWNLOAD_CONNECTIONS: usize = 1;
 
 /// 单文件多线程 HTTP `Range` 分片下载允许的最大并发连接数上限。
-pub const MAX_DOWNLOAD_CONNECTIONS: usize = 8;
+pub const MAX_DOWNLOAD_CONNECTIONS: usize = 16;
 
-/// 触发单文件多线程分片下载的最小体积阈值（默认 2 MiB；更小文件直接单流下载避免探测开销）。
-pub const DEFAULT_MIN_CHUNKED_BYTES: u64 = 2 * 1024 * 1024;
+/// 触发单文件多线程分片下载的最小体积阈值（默认 4 MiB；更小文件直接单流下载避免探测开销）。
+pub const DEFAULT_MIN_CHUNKED_BYTES: u64 = 4 * 1024 * 1024;
 
 /// 按需并发竞速测速单候选拉取字节数（64 KiB：同时验证 206 Range 支持、TTFB 与真实回源吞吐）。
 pub const DEFAULT_RACE_PROBE_BYTES: u64 = 64 * 1024;
@@ -277,6 +279,104 @@ impl ResumableChunkMeta {
     }
 }
 
+#[derive(Debug)]
+struct BudgetInner {
+    max_connections: usize,
+    in_flight: usize,
+}
+
+/// 跨文件共享的全局 HTTP 并发连接预算控制器。
+///
+/// 用于约束多文件并发下载时全局总在途连接数不超过配置上限；
+/// `Fixed(1)` 时应使用 `max_connections = 1` 确保全局峰值不超过 1 条连接。
+#[derive(Debug)]
+pub struct GlobalConcurrencyBudget {
+    state: Mutex<BudgetInner>,
+    available: Condvar,
+}
+
+/// 全局并发预算 RAII 许可（离开作用域时自动归还一个连接槽位）。
+#[derive(Debug)]
+pub struct GlobalConcurrencyPermit<'a> {
+    budget: &'a GlobalConcurrencyBudget,
+}
+
+impl Drop for GlobalConcurrencyPermit<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .budget
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.in_flight = guard.in_flight.saturating_sub(1);
+        self.budget.available.notify_one();
+    }
+}
+
+impl GlobalConcurrencyBudget {
+    /// 构造全局并发预算控制器（上限自动钳制至 `1..=MAX_DOWNLOAD_CONNECTIONS`）。
+    #[must_use]
+    pub fn new(max_connections: usize) -> Self {
+        Self {
+            state: Mutex::new(BudgetInner {
+                max_connections: max_connections.clamp(1, MAX_DOWNLOAD_CONNECTIONS),
+                in_flight: 0,
+            }),
+            available: Condvar::new(),
+        }
+    }
+
+    /// 返回当前预算上限。
+    #[must_use]
+    pub fn max_connections(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .max_connections
+    }
+
+    /// 返回当前在途连接数。
+    #[must_use]
+    pub fn in_flight(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .in_flight
+    }
+
+    /// 尝试非阻塞获取一个连接许可；预算已满时返回 `None`。
+    #[must_use]
+    pub fn try_acquire(&self) -> Option<GlobalConcurrencyPermit<'_>> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.in_flight < guard.max_connections {
+            guard.in_flight += 1;
+            Some(GlobalConcurrencyPermit { budget: self })
+        } else {
+            None
+        }
+    }
+
+    /// 阻塞等待并获取一个连接许可。
+    #[must_use]
+    pub fn acquire_blocking(&self) -> GlobalConcurrencyPermit<'_> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while guard.in_flight >= guard.max_connections {
+            guard = self
+                .available
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        guard.in_flight += 1;
+        GlobalConcurrencyPermit { budget: self }
+    }
+}
+
 /// 磁盘流式断点续传下载请求参数。
 #[derive(Debug, Clone)]
 pub struct ResumableDownloadRequest {
@@ -294,12 +394,16 @@ pub struct ResumableDownloadRequest {
     pub retry_policy: RetryPolicy,
     /// 单文件并发 HTTP `Range` 分片连接数（`1` 表示纯单流；默认 [`DEFAULT_DOWNLOAD_CONNECTIONS`]）。
     pub max_connections: usize,
+    /// 运行时下载并发策略（默认 `Fixed(1)`；兼容旧字段 `max_connections`）。
+    pub concurrency: ResolvedDownloadConcurrency,
+    /// 可选跨文件共享的全局并发连接预算控制器。
+    pub global_budget: Option<Arc<GlobalConcurrencyBudget>>,
     /// 触发单文件分片并发下载的最小文件体积阈值（默认 [`DEFAULT_MIN_CHUNKED_BYTES`]）。
     pub min_chunked_bytes: u64,
 }
 
 impl ResumableDownloadRequest {
-    /// 构造公开只读制品的默认断点续传请求（默认开启 4 连接分片并发与 2 MiB 阈值）。
+    /// 构造公开只读制品的默认断点续传请求（默认单连接与 4 MiB 分片阈值）。
     #[must_use]
     pub fn public_read_only(dest_path: PathBuf) -> Self {
         Self {
@@ -310,14 +414,41 @@ impl ResumableDownloadRequest {
             options: MirrorRequestOptions::public_read_only(),
             retry_policy: RetryPolicy::default(),
             max_connections: DEFAULT_DOWNLOAD_CONNECTIONS,
+            concurrency: ResolvedDownloadConcurrency::default(),
+            global_budget: None,
             min_chunked_bytes: DEFAULT_MIN_CHUNKED_BYTES,
         }
     }
 
-    /// 设置单文件并发连接数（自动钳制至 `1..=MAX_DOWNLOAD_CONNECTIONS`）。
+    /// 设置单文件并发连接数（自动钳制至 `1..=MAX_DOWNLOAD_CONNECTIONS` 并同步更新 `concurrency`）。
     #[must_use]
     pub fn with_max_connections(mut self, max_connections: usize) -> Self {
-        self.max_connections = max_connections.clamp(1, MAX_DOWNLOAD_CONNECTIONS);
+        let clamped = max_connections.clamp(1, MAX_DOWNLOAD_CONNECTIONS);
+        self.max_connections = clamped;
+        self.concurrency = ResolvedDownloadConcurrency::Fixed(clamped as u8);
+        self
+    }
+
+    /// 设置运行时下载并发策略（同时同步更新 `max_connections`）。
+    #[must_use]
+    pub fn with_concurrency(mut self, concurrency: ResolvedDownloadConcurrency) -> Self {
+        let normalized_max = concurrency.max_connections();
+        self.concurrency = match concurrency {
+            ResolvedDownloadConcurrency::Fixed(_) => {
+                ResolvedDownloadConcurrency::Fixed(normalized_max as u8)
+            }
+            ResolvedDownloadConcurrency::Adaptive { .. } => ResolvedDownloadConcurrency::Adaptive {
+                max_connections: normalized_max as u8,
+            },
+        };
+        self.max_connections = normalized_max;
+        self
+    }
+
+    /// 绑定跨文件共享的全局并发连接预算控制器。
+    #[must_use]
+    pub fn with_global_budget(mut self, budget: Arc<GlobalConcurrencyBudget>) -> Self {
+        self.global_budget = Some(budget);
         self
     }
 
