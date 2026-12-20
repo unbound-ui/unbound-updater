@@ -48,9 +48,9 @@ use crate::local_package::{
 use crate::network::mirror::{MirrorHealthTracker, build_rewrite_candidates_with_health};
 use crate::network::profile::{ResolvedDownloadConcurrency, SharedNetworkProfile};
 use crate::network::transport::{
-    DEFAULT_DOWNLOAD_CONNECTIONS, DEFAULT_MIN_CHUNKED_BYTES, DownloadChunkCallback,
-    FileDownloadResponse, GlobalConcurrencyBudget, HttpDownloadResponse, MAX_DOWNLOAD_CONNECTIONS,
-    MirrorHttpClient, MirrorRequestOptions, ResumableDownloadRequest, RetryPolicy, part_file_path,
+    DEFAULT_MIN_CHUNKED_BYTES, DownloadChunkCallback, FileDownloadResponse,
+    GlobalConcurrencyBudget, HttpDownloadResponse, MAX_DOWNLOAD_CONNECTIONS, MirrorHttpClient,
+    MirrorRequestOptions, ResumableDownloadRequest, RetryPolicy, part_file_path,
 };
 use crate::progress::{
     DominantSourceTracker, SessionSpeedTracker, ThrottledProgressReporter, UpdateProgressPhase,
@@ -1285,11 +1285,7 @@ impl UpdateCoordinator {
             kind: DownloadedActionKind,
         }
 
-        let resolved_concurrency = req.concurrency.unwrap_or_else(|| {
-            ResolvedDownloadConcurrency::Fixed(effective_connections_per_file(
-                req.max_connections_per_file,
-            ) as u8)
-        });
+        let resolved_concurrency = req.concurrency.unwrap_or_default();
         let max_connections = resolved_concurrency.max_connections();
         let (worker_cap, global_budget_limit) = match req.concurrency {
             Some(c) => {
@@ -1310,8 +1306,13 @@ impl UpdateCoordinator {
                 )
             }
             None => {
-                // 未显式指定并发策略且未放大多文件并发时，默认遵循档案 Fixed(1) 全局预算
-                (1, max_connections.max(1))
+                // 未显式指定并发策略时，默认解析为 Adaptive 并与全局并发预算匹配
+                let configured_workers =
+                    effective_concurrent_files(req.max_concurrent_downloads).max(1);
+                (
+                    configured_workers.min(max_connections).max(1),
+                    max_connections,
+                )
             }
         };
         let global_budget = Arc::new(GlobalConcurrencyBudget::new(global_budget_limit));
@@ -1764,11 +1765,7 @@ impl UpdateCoordinator {
             .filter(|s| !s.is_empty())
             .unwrap_or("full-package.tar.gz");
         let cached_archive_path = downloads_dir.join(archive_name);
-        let fallback_concurrency = req.concurrency.unwrap_or_else(|| {
-            ResolvedDownloadConcurrency::Fixed(effective_connections_per_file(
-                req.max_connections_per_file,
-            ) as u8)
-        });
+        let fallback_concurrency = req.concurrency.unwrap_or_default();
         let fallback_max = fallback_concurrency.max_connections();
         let fallback_budget = Arc::new(GlobalConcurrencyBudget::new(fallback_max));
         let fallback_budget_cb = Arc::clone(&fallback_budget);
@@ -2171,14 +2168,6 @@ fn effective_concurrent_files(configured: usize) -> usize {
     }
 }
 
-fn effective_connections_per_file(configured: usize) -> usize {
-    if configured == 0 {
-        DEFAULT_DOWNLOAD_CONNECTIONS
-    } else {
-        configured.clamp(1, MAX_DOWNLOAD_CONNECTIONS)
-    }
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper forwards per-request resumable download options without introducing a one-off wrapper struct"
@@ -2513,6 +2502,7 @@ impl DownloadTelemetry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::network::transport::DEFAULT_DOWNLOAD_CONNECTIONS;
     use unbound_updater_core::{
         ComponentSpec, DELTA_ALGORITHM_V1, DeltaPatch, FullPackage, MANIFEST_SCHEMA_VERSION,
         ManifestFile, MemoryArchiveExtractor, compress_bytes, generate_delta,

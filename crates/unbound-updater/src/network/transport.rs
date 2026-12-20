@@ -443,7 +443,7 @@ pub struct ResumableDownloadRequest {
     pub retry_policy: RetryPolicy,
     /// 单文件并发 HTTP `Range` 分片连接数（`1` 表示纯单流；默认 [`DEFAULT_DOWNLOAD_CONNECTIONS`]）。
     pub max_connections: usize,
-    /// 运行时下载并发策略（默认 `Fixed(1)`；兼容旧字段 `max_connections`）。
+    /// 运行时下载并发策略（默认 `Adaptive` 按设备自动定上限；兼容旧字段 `max_connections`）。
     pub concurrency: ResolvedDownloadConcurrency,
     /// 可选跨文件共享的全局并发连接预算控制器。
     pub global_budget: Option<Arc<GlobalConcurrencyBudget>>,
@@ -452,9 +452,10 @@ pub struct ResumableDownloadRequest {
 }
 
 impl ResumableDownloadRequest {
-    /// 构造公开只读制品的默认断点续传请求（默认单连接与 4 MiB 分片阈值）。
+    /// 构造公开只读制品的默认断点续传请求（默认自适应并发与 4 MiB 分片阈值）。
     #[must_use]
     pub fn public_read_only(dest_path: PathBuf) -> Self {
+        let concurrency = ResolvedDownloadConcurrency::default();
         Self {
             dest_path,
             expected_sha256: None,
@@ -462,8 +463,8 @@ impl ResumableDownloadRequest {
             version: None,
             options: MirrorRequestOptions::public_read_only(),
             retry_policy: RetryPolicy::default(),
-            max_connections: DEFAULT_DOWNLOAD_CONNECTIONS,
-            concurrency: ResolvedDownloadConcurrency::default(),
+            max_connections: concurrency.max_connections(),
+            concurrency,
             global_budget: None,
             min_chunked_bytes: DEFAULT_MIN_CHUNKED_BYTES,
         }
@@ -4881,7 +4882,8 @@ mod tests {
         let client = MirrorHttpClient::new(profile, "unbound-updater-test/0.1")
             .unwrap()
             .with_backoff_sleeper(zero_sleep_recorder(sleeps));
-        let mut req = ResumableDownloadRequest::public_read_only(dest.clone());
+        let mut req = ResumableDownloadRequest::public_read_only(dest.clone())
+            .with_concurrency(ResolvedDownloadConcurrency::Fixed(1));
         req.expected_sha256 = Some(full_sha);
 
         let res = client
@@ -4983,7 +4985,8 @@ mod tests {
             .with_backoff_sleeper(zero_sleep_recorder(Arc::clone(&sleeps)));
 
         let dest = dir.join("retry.bin");
-        let mut req = ResumableDownloadRequest::public_read_only(dest.clone());
+        let mut req = ResumableDownloadRequest::public_read_only(dest.clone())
+            .with_concurrency(ResolvedDownloadConcurrency::Fixed(1));
         req.expected_sha256 = Some(full_sha);
         req.retry_policy = RetryPolicy {
             max_retries: 2,
@@ -5026,7 +5029,8 @@ mod tests {
         let pause_client = MirrorHttpClient::new(p2, "unbound-updater-test/0.1")
             .unwrap()
             .with_backoff_sleeper(pause_sleeper);
-        let mut pause_req = ResumableDownloadRequest::public_read_only(dir.join("paused.bin"));
+        let mut pause_req = ResumableDownloadRequest::public_read_only(dir.join("paused.bin"))
+            .with_concurrency(ResolvedDownloadConcurrency::Fixed(1));
         pause_req.options.pause_flag = Some(pause_flag);
         let err = pause_client
             .download_to_file_resumable(&format!("{pause_base}/paused.bin"), &pause_req, None)
