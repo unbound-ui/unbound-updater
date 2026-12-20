@@ -1291,18 +1291,28 @@ impl UpdateCoordinator {
             ) as u8)
         });
         let max_connections = resolved_concurrency.max_connections();
-        let configured_workers = effective_concurrent_files(req.max_concurrent_downloads).max(1);
         let (worker_cap, global_budget_limit) = match req.concurrency {
             Some(c) => {
+                let configured_workers =
+                    effective_concurrent_files(req.max_concurrent_downloads).max(1);
                 let cap = c.max_connections();
                 (configured_workers.min(cap).max(1), cap)
             }
-            None => (
-                configured_workers,
-                configured_workers
-                    .saturating_mul(max_connections)
-                    .clamp(1, MAX_DOWNLOAD_CONNECTIONS),
-            ),
+            None if req.max_concurrent_downloads > 1 => {
+                // 显式传入多文件并发数的旧版调用方按其参数执行
+                let configured_workers =
+                    req.max_concurrent_downloads.clamp(1, MAX_CONCURRENT_FILES);
+                (
+                    configured_workers,
+                    configured_workers
+                        .saturating_mul(max_connections)
+                        .clamp(1, MAX_DOWNLOAD_CONNECTIONS),
+                )
+            }
+            None => {
+                // 未显式指定并发策略且未放大多文件并发时，默认遵循档案 Fixed(1) 全局预算
+                (1, max_connections.max(1))
+            }
         };
         let global_budget = Arc::new(GlobalConcurrencyBudget::new(global_budget_limit));
         if !download_actions.is_empty() {
@@ -1367,7 +1377,8 @@ impl UpdateCoordinator {
                             detail,
                             dominant_mirror,
                         )
-                        .with_active_source_count(Some(active_sources)),
+                        .with_active_source_count(Some(active_sources))
+                        .with_active_threads(Some(global_budget.in_flight().max(1))),
                     );
                 };
 
@@ -1760,6 +1771,7 @@ impl UpdateCoordinator {
         });
         let fallback_max = fallback_concurrency.max_connections();
         let fallback_budget = Arc::new(GlobalConcurrencyBudget::new(fallback_max));
+        let fallback_budget_cb = Arc::clone(&fallback_budget);
         let dl_req = build_resumable_request(
             cached_archive_path.clone(),
             Some(fallback.expected_sha256.clone()),
@@ -1799,7 +1811,8 @@ impl UpdateCoordinator {
                     "downloading full fallback package",
                     dominant_mirror,
                 )
-                .with_active_source_count(Some(active_sources)),
+                .with_active_source_count(Some(active_sources))
+                .with_active_threads(Some(fallback_budget_cb.in_flight().max(1))),
             );
         };
 
@@ -2166,7 +2179,10 @@ fn effective_connections_per_file(configured: usize) -> usize {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper forwards per-request resumable download options without introducing a one-off wrapper struct"
+)]
 fn build_resumable_request(
     dest_path: PathBuf,
     expected_sha256: Option<String>,

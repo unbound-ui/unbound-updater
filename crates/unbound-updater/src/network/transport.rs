@@ -1111,6 +1111,8 @@ impl MirrorHttpClient {
                     .filter(|v| is_strong_etag(v))
                     .or_else(|| meta.etag.clone().filter(|v| is_strong_etag(v))),
                 last_modified: meta.last_modified.clone(),
+                bypass_proxy: false,
+                mirror_origin: None,
             }
         } else {
             let probe_permit = req
@@ -1216,6 +1218,8 @@ impl MirrorHttpClient {
                 chunks: initial_runtime_chunks,
                 cached_final_url: probe.final_url.clone(),
                 strong_etag: probe.strong_etag.clone(),
+                bypass_proxy: probe.bypass_proxy,
+                mirror_origin: probe.mirror_origin.clone(),
                 url_refresh_generation: 0,
                 url_refreshed_once: false,
                 active_workers: 0,
@@ -1632,6 +1636,8 @@ impl MirrorHttpClient {
                             active_mirror_name: candidate.mirror_name.clone(),
                             strong_etag,
                             last_modified,
+                            bypass_proxy: effective_bypass,
+                            mirror_origin: mirror_origin.clone(),
                         }));
                     }
                     return Ok(None);
@@ -1748,7 +1754,16 @@ impl MirrorHttpClient {
                 return Ok(None);
             }
 
-            let (chunk_start, chunk_end, chunk_done, start_url, url_gen, expected_strong_etag) = {
+            let (
+                chunk_start,
+                chunk_end,
+                chunk_done,
+                start_url,
+                url_gen,
+                expected_strong_etag,
+                probe_bypass_proxy,
+                mirror_origin,
+            ) = {
                 let (lock, _) = &**shared_state;
                 let guard = lock
                     .lock()
@@ -1767,6 +1782,8 @@ impl MirrorHttpClient {
                     guard.cached_final_url.clone(),
                     guard.url_refresh_generation,
                     guard.strong_etag.clone(),
+                    guard.bypass_proxy,
+                    guard.mirror_origin.clone(),
                 )
             };
 
@@ -1782,27 +1799,85 @@ impl MirrorHttpClient {
             };
 
             let range_start = chunk_start.saturating_add(chunk_done);
-            let mut req_headers = req.options.headers.clone();
-            if !is_same_origin(origin_url, &parsed_start_url) {
-                strip_sensitive_auth_headers(&mut req_headers);
+            let mut current_url = parsed_start_url;
+            let mut current_headers = req.options.headers.clone();
+            if !is_same_origin(origin_url, &current_url) {
+                strip_sensitive_auth_headers(&mut current_headers);
             }
             if let Ok(range_val) =
                 HeaderValue::from_str(&format!("bytes={range_start}-{chunk_end}"))
             {
-                req_headers.insert(RANGE, range_val);
+                current_headers.insert(RANGE, range_val);
             }
             if let Some(ref strong) = expected_strong_etag
                 && is_strong_etag(strong)
                 && let Ok(if_range_val) = HeaderValue::from_str(strong)
             {
-                req_headers.insert(IF_RANGE, if_range_val);
+                current_headers.insert(IF_RANGE, if_range_val);
             }
 
-            let client = self.select_chunked_client(&parsed_start_url, false);
-            let send_res = client
-                .request(Method::GET, parsed_start_url.clone())
-                .headers(req_headers)
-                .send();
+            let max_hops = req.options.max_redirects.max(1);
+            let mut visited_urls: HashSet<String> = HashSet::new();
+            visited_urls.insert(current_url.as_str().to_string());
+            let mut send_res = None;
+            let mut redirect_failed = false;
+
+            for _hop in 0..=max_hops {
+                check_control_flags(cancel_flag, pause_flag)?;
+                let effective_bypass = probe_bypass_proxy
+                    && mirror_origin
+                        .as_ref()
+                        .is_some_and(|mo| is_same_origin(mo, &current_url));
+                let client = self.select_chunked_client(&current_url, effective_bypass);
+                match client
+                    .request(Method::GET, current_url.clone())
+                    .headers(current_headers.clone())
+                    .send()
+                {
+                    Ok(r) if r.status().is_redirection() => {
+                        let status_u16 = r.status().as_u16();
+                        let Ok(resolved) = resolve_redirect_url(
+                            &current_url,
+                            status_u16,
+                            r.headers(),
+                            &mut visited_urls,
+                        ) else {
+                            redirect_failed = true;
+                            break;
+                        };
+                        if !is_same_origin(&current_url, &resolved) {
+                            strip_sensitive_auth_headers(&mut current_headers);
+                        }
+                        current_url = resolved;
+                    }
+                    other => {
+                        send_res = Some(other);
+                        break;
+                    }
+                }
+            }
+
+            if redirect_failed {
+                let (lock, cvar) = &**shared_state;
+                let mut guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.restart_reason = Some(ChunkedRestartReason::FallbackSingleStream);
+                abort_flag.store(true, Ordering::Release);
+                cvar.notify_all();
+                return Ok(None);
+            }
+
+            let Some(send_res) = send_res else {
+                let (lock, cvar) = &**shared_state;
+                let mut guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.restart_reason = Some(ChunkedRestartReason::FallbackSingleStream);
+                abort_flag.store(true, Ordering::Release);
+                cvar.notify_all();
+                return Ok(None);
+            };
 
             let mut resp = match send_res {
                 Ok(r) => r,
@@ -2216,6 +2291,8 @@ impl MirrorHttpClient {
             return Ok(false);
         }
         guard.cached_final_url = probed.final_url.clone();
+        guard.bypass_proxy = probed.bypass_proxy;
+        guard.mirror_origin = probed.mirror_origin.clone();
         guard.meta.final_url = Some(probed.final_url);
         guard.url_refreshed_once = true;
         guard.url_refresh_generation = guard.url_refresh_generation.saturating_add(1);
@@ -3893,6 +3970,8 @@ struct RangeProbeInfo {
     active_mirror_name: Option<String>,
     strong_etag: Option<String>,
     last_modified: Option<String>,
+    bypass_proxy: bool,
+    mirror_origin: Option<Url>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3937,6 +4016,8 @@ struct SchedulerState {
     chunks: Vec<ChunkRuntime>,
     cached_final_url: String,
     strong_etag: Option<String>,
+    bypass_proxy: bool,
+    mirror_origin: Option<Url>,
     url_refresh_generation: u64,
     url_refreshed_once: bool,
     active_workers: usize,

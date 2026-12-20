@@ -23,7 +23,8 @@ verification:
 2. **默认并发与上限调整**：
    - `DEFAULT_DOWNLOAD_CONNECTIONS`：`4` → `1`（默认克制，避免无预期多连接触发限流）；
    - `MAX_DOWNLOAD_CONNECTIONS`：`8` → `16`（硬封顶）；
-   - `DEFAULT_MIN_CHUNKED_BYTES`：`2 MiB` → `4 MiB`（小文件优先直走单流）。
+   - `DEFAULT_MIN_CHUNKED_BYTES`：`2 MiB` → `4 MiB`（小文件优先直走单流）；
+   - `DEFAULT_CANDIDATE_MAX_RETRIES`：`2` → `3`（单候选最多尝试 4 次，确保连续 3 次瞬态 `429`/`503` 后第 4 次请求可恢复）。
 3. **运行时并发策略与全局并发预算公开契约**：
    - 新增并导出 `ResolvedDownloadConcurrency`（`Fixed(u8)` | `Adaptive { max_connections: u8 }`，默认 `Fixed(1)`）；
    - 新增并导出 `GlobalConcurrencyBudget` 与 `GlobalConcurrencyPermit<'a>`（RAII permit）；

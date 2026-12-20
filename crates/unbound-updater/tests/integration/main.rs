@@ -2,3 +2,4 @@
 
 mod adaptive_download_fault_tests;
 mod fault_server;
+mod real_network_and_wininet_tests;
