@@ -18,7 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use unbound_updater_core::{
     ArchiveExtractor, DEFAULT_MAX_OUTPUT_BYTES, ManifestSignatureVerifier, PlanAction,
@@ -64,6 +64,12 @@ pub const DEFAULT_MAX_CONCURRENT_FILES: usize = 4;
 
 /// 增量更新多文件并发下载最大线程数上限。
 pub const MAX_CONCURRENT_FILES: usize = 8;
+
+/// 已验签清单内存缓存默认固定 TTL（15 分钟，命中不续命）。
+pub const DEFAULT_MANIFEST_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// 已验签清单内存缓存最大条目数（超出时按 `verified_at` 淘汰最旧条目）。
+const MANIFEST_CACHE_MAX_ENTRIES: usize = 8;
 
 /// 制品下载抽象接缝（生产环境绑定 [`MirrorHttpClient`]，单测可注入内存/回环桩实现零外网确定性验证）。
 pub trait ArtifactFetcher: Send + Sync {
@@ -731,10 +737,169 @@ struct ActiveJobSlot {
     on_finalize: Option<FinalizeCallback>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ManifestCacheKey {
+    channel: ReleaseChannel,
+    current_version: String,
+    target_platform: String,
+    github_repo: Option<String>,
+    asset_base_url: String,
+    manifest_url_override: Option<String>,
+    channel_index_urls: Vec<String>,
+    discovery_high_water_path: Option<PathBuf>,
+}
+
+impl ManifestCacheKey {
+    fn from_request(req: &IncrementalUpdateRequest) -> Self {
+        Self {
+            channel: req.channel,
+            current_version: req.current_version.clone(),
+            target_platform: req.target_platform.clone(),
+            github_repo: req
+                .github_repo
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            asset_base_url: req.asset_base_url.trim_end_matches('/').to_string(),
+            manifest_url_override: req
+                .manifest_url_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            channel_index_urls: req.channel_index_urls.clone(),
+            discovery_high_water_path: req.discovery_high_water_path.clone(),
+        }
+    }
+}
+
+fn verifiers_match(
+    lhs: &Option<Arc<dyn ManifestSignatureVerifier + Send + Sync>>,
+    rhs: &Option<Arc<dyn ManifestSignatureVerifier + Send + Sync>>,
+) -> bool {
+    match (lhs, rhs) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
+struct CachedManifestEntry {
+    key: ManifestCacheKey,
+    verifier: Option<Arc<dyn ManifestSignatureVerifier + Send + Sync>>,
+    effective_asset_base_url: String,
+    effective_manifest_url_override: Option<String>,
+    manifest: UpdateManifest,
+    verified_at: Instant,
+}
+
+/// 进程内有界、固定 TTL 的已验签清单内存缓存（命中不续命）。
+struct VerifiedManifestCache {
+    ttl: Duration,
+    max_entries: usize,
+    entries: Vec<CachedManifestEntry>,
+}
+
+impl VerifiedManifestCache {
+    fn new(ttl: Duration, max_entries: usize) -> Self {
+        Self {
+            ttl,
+            max_entries,
+            entries: Vec::new(),
+        }
+    }
+
+    fn set_ttl(&mut self, ttl: Duration) {
+        self.ttl = ttl;
+        if ttl.is_zero() {
+            self.entries.clear();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        if self.ttl.is_zero() {
+            self.entries.clear();
+            return;
+        }
+        let ttl = self.ttl;
+        self.entries
+            .retain(|entry| now.saturating_duration_since(entry.verified_at) < ttl);
+    }
+
+    fn peek(
+        &mut self,
+        req: &IncrementalUpdateRequest,
+        now: Instant,
+    ) -> Option<(IncrementalUpdateRequest, UpdateManifest)> {
+        if self.ttl.is_zero() {
+            return None;
+        }
+        self.prune_expired(now);
+        let key = ManifestCacheKey::from_request(req);
+        let entry = self.entries.iter().find(|entry| {
+            entry.key == key && verifiers_match(&entry.verifier, &req.signature_verifier)
+        })?;
+        // 保留调用方最新的运行时目录与并发策略，仅复用已验签解析出的远端清单定位信息
+        let mut effective_req = req.clone();
+        effective_req.asset_base_url = entry.effective_asset_base_url.clone();
+        effective_req.manifest_url_override = entry.effective_manifest_url_override.clone();
+        Some((effective_req, entry.manifest.clone()))
+    }
+
+    fn insert(
+        &mut self,
+        req: &IncrementalUpdateRequest,
+        effective_req: &IncrementalUpdateRequest,
+        manifest: &UpdateManifest,
+        now: Instant,
+    ) {
+        if self.ttl.is_zero() || self.max_entries == 0 {
+            return;
+        }
+        self.prune_expired(now);
+        let key = ManifestCacheKey::from_request(req);
+        // 同一键与同一验签器实例存在旧记录时先移除，确保仅保留最新一次远端验签时刻
+        self.entries.retain(|entry| {
+            !(entry.key == key && verifiers_match(&entry.verifier, &req.signature_verifier))
+        });
+        while self.entries.len() >= self.max_entries {
+            if let Some((oldest_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.verified_at)
+            {
+                self.entries.remove(oldest_idx);
+            } else {
+                break;
+            }
+        }
+        self.entries.push(CachedManifestEntry {
+            key,
+            verifier: req.signature_verifier.clone(),
+            effective_asset_base_url: effective_req.asset_base_url.clone(),
+            effective_manifest_url_override: effective_req.manifest_url_override.clone(),
+            manifest: manifest.clone(),
+            verified_at: now,
+        });
+    }
+
+    fn invalidate_key(&mut self, req: &IncrementalUpdateRequest) {
+        let key = ManifestCacheKey::from_request(req);
+        self.entries.retain(|entry| entry.key != key);
+    }
+}
+
 struct CoordinatorInner {
     active_job: Option<ActiveJobSlot>,
     phase: CoordinatorPhase,
     pending_handoff: Option<PendingUpdateHandoff>,
+    manifest_cache: VerifiedManifestCache,
 }
 
 /// 严格单槽互斥的增量更新协调器。
@@ -768,9 +933,65 @@ impl UpdateCoordinator {
                 active_job: None,
                 phase: CoordinatorPhase::Idle,
                 pending_handoff: None,
+                manifest_cache: VerifiedManifestCache::new(
+                    DEFAULT_MANIFEST_CACHE_TTL,
+                    MANIFEST_CACHE_MAX_ENTRIES,
+                ),
             })),
             reporter,
         }
+    }
+
+    /// 配置已验签清单内存缓存的固定 TTL（命中不续命；传 [`Duration::ZERO`] 禁用缓存）。
+    #[must_use]
+    pub fn with_manifest_cache_ttl(self, ttl: Duration) -> Self {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .manifest_cache
+            .set_ttl(ttl);
+        self
+    }
+
+    /// 显式清空已验签清单内存缓存（例如宿主切换更新渠道时调用）。
+    pub fn invalidate_manifest_cache(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .manifest_cache
+            .clear();
+    }
+
+    fn peek_manifest_cache(
+        &self,
+        req: &IncrementalUpdateRequest,
+    ) -> Option<(IncrementalUpdateRequest, UpdateManifest)> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .manifest_cache
+            .peek(req, Instant::now())
+    }
+
+    fn store_manifest_cache(
+        &self,
+        req: &IncrementalUpdateRequest,
+        effective_req: &IncrementalUpdateRequest,
+        manifest: &UpdateManifest,
+    ) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .manifest_cache
+            .insert(req, effective_req, manifest, Instant::now());
+    }
+
+    fn invalidate_manifest_cache_for_request(&self, req: &IncrementalUpdateRequest) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .manifest_cache
+            .invalidate_key(req);
     }
 
     /// 获取当前状态机阶段快照。
@@ -1030,9 +1251,15 @@ impl UpdateCoordinator {
         let result = (|| -> UpdaterResult<UpdateCheckSummary> {
             ensure_not_paused_or_cancelled(&handle)?;
             let (effective_req, expected_manifest_sha256) =
-                match resolve_request_via_discovery(fetcher, req, &handle)? {
-                    Some(resolved) => resolved,
-                    None => return Ok(build_up_to_date_summary(req)),
+                match resolve_request_via_discovery(fetcher, req, &handle) {
+                    Ok(Some(resolved)) => resolved,
+                    Ok(None) => return Ok(build_up_to_date_summary(req)),
+                    Err(err) => {
+                        if err.is_security_or_integrity_error() {
+                            self.invalidate_manifest_cache_for_request(req);
+                        }
+                        return Err(err);
+                    }
                 };
             ensure_not_paused_or_cancelled(&handle)?;
             let manifest = match fetch_and_verify_manifest(
@@ -1044,7 +1271,12 @@ impl UpdateCoordinator {
                 Ok(manifest) => manifest,
                 // 清单拉取返回 HTTP 404 表示当前平台资产尚未就绪，静默返回 UpToDate 绝不报网络故障
                 Err(err) if err.is_not_found() => return Ok(build_up_to_date_summary(req)),
-                Err(err) => return Err(err),
+                Err(err) => {
+                    if err.is_security_or_integrity_error() {
+                        self.invalidate_manifest_cache_for_request(req);
+                    }
+                    return Err(err);
+                }
             };
             ensure_not_paused_or_cancelled(&handle)?;
 
@@ -1055,6 +1287,10 @@ impl UpdateCoordinator {
                 || plan.summary.delta_count > 0
                 || plan.summary.download_full_count > 0
                 || plan.summary.remove_count > 0;
+
+            if update_available {
+                self.store_manifest_cache(req, &effective_req, &manifest);
+            }
 
             let direct_pkg_url = manifest
                 .full_package
@@ -1150,25 +1386,43 @@ impl UpdateCoordinator {
             });
         }
 
-        let handle =
-            self.try_acquire_slot(|job_id| CoordinatorPhase::Checking { job_id }, on_finalize)?;
+        // 在抢占单槽前仅做只读 peek：命中则直接以 Downloading 相位抢占，避免闪回 1 帧 Checking
+        let cached_hit = self.peek_manifest_cache(req);
+        let (handle, used_cache) = match cached_hit {
+            Some((cached_effective_req, cached_manifest)) => {
+                let target_version = cached_manifest.version.clone();
+                let handle = self.try_acquire_slot(
+                    |job_id| CoordinatorPhase::Downloading {
+                        job_id,
+                        target_version: target_version.clone(),
+                    },
+                    on_finalize,
+                )?;
+                (handle, Some((cached_effective_req, cached_manifest)))
+            }
+            None => {
+                let handle = self
+                    .try_acquire_slot(|job_id| CoordinatorPhase::Checking { job_id }, on_finalize)?;
+                self.reporter.report(UpdateProgressSnapshot::new(
+                    handle.job_id,
+                    UpdateProgressPhase::Checking,
+                    0,
+                    None,
+                    0,
+                    "fetching update manifest",
+                    None,
+                ));
+                (handle, None)
+            }
+        };
         let job_id = handle.job_id;
-        self.reporter.report(UpdateProgressSnapshot::new(
-            job_id,
-            UpdateProgressPhase::Checking,
-            0,
-            None,
-            0,
-            "fetching update manifest",
-            None,
-        ));
 
-        let result = (|| -> UpdaterResult<StagedUpdateReport> {
+        let run_full_discovery_and_stage = || -> UpdaterResult<StagedUpdateReport> {
             ensure_not_paused_or_cancelled(&handle)?;
             let (effective_req, expected_manifest_sha256) =
-                match resolve_request_via_discovery(fetcher, req, &handle)? {
-                    Some(resolved) => resolved,
-                    None => {
+                match resolve_request_via_discovery(fetcher, req, &handle) {
+                    Ok(Some(resolved)) => resolved,
+                    Ok(None) => {
                         if let Some(ref fallback) = req.full_package_fallback {
                             return self.stage_from_full_package(
                                 fetcher, extractor, req, fallback, capability, &handle,
@@ -1182,6 +1436,12 @@ impl UpdateCoordinator {
                             404,
                         ));
                     }
+                    Err(err) => {
+                        if err.is_security_or_integrity_error() {
+                            self.invalidate_manifest_cache_for_request(req);
+                        }
+                        return Err(err);
+                    }
                 };
             ensure_not_paused_or_cancelled(&handle)?;
             match fetch_and_verify_manifest(
@@ -1190,19 +1450,29 @@ impl UpdateCoordinator {
                 expected_manifest_sha256.as_deref(),
                 &handle,
             ) {
-                Ok(manifest) => self.stage_from_manifest(
-                    fetcher,
-                    &effective_req,
-                    &manifest,
-                    capability,
-                    &handle,
-                ),
+                Ok(manifest) => {
+                    self.store_manifest_cache(req, &effective_req, &manifest);
+                    let stage_res = self.stage_from_manifest(
+                        fetcher,
+                        &effective_req,
+                        &manifest,
+                        capability,
+                        &handle,
+                    );
+                    if let Err(ref stage_err) = stage_res
+                        && stage_err.is_security_or_integrity_error()
+                    {
+                        self.invalidate_manifest_cache_for_request(req);
+                    }
+                    stage_res
+                }
                 Err(UpdaterError::Cancelled) => Err(UpdaterError::Cancelled),
                 Err(UpdaterError::Paused) => Err(UpdaterError::Paused),
                 Err(manifest_err) => {
                     // 安全与完整性错误（验签失败、版本降级、哈希不匹配、疑似劫持、非法清单）
-                    // 一律 Fail-Closed，严禁回退至未签名的整包兜底。
+                    // 一律 Fail-Closed，严禁回退至未签名的整包兜底，并失效同键缓存。
                     if manifest_err.is_security_or_integrity_error() {
+                        self.invalidate_manifest_cache_for_request(req);
                         return Err(manifest_err);
                     }
                     // 仅当明确非安全错误（远端无增量清单 HTTP 404）且配置了整包兜底时才回退整包
@@ -1216,6 +1486,45 @@ impl UpdateCoordinator {
                         Err(manifest_err)
                     }
                 }
+            }
+        };
+
+        let result = (|| -> UpdaterResult<StagedUpdateReport> {
+            if let Some((cached_effective_req, cached_manifest)) = used_cache {
+                ensure_not_paused_or_cancelled(&handle)?;
+                match self.stage_from_manifest(
+                    fetcher,
+                    &cached_effective_req,
+                    &cached_manifest,
+                    capability,
+                    &handle,
+                ) {
+                    Ok(report) => Ok(report),
+                    // 仅缓存命中路径在资产阶段遇 HTTP 404 时触发最多 1 次回退：
+                    // 失效该键缓存 -> 切回 Checking 并上报 -> 重跑完整发现与清单验签。
+                    Err(stage_err) if stage_err.is_not_found() => {
+                        self.invalidate_manifest_cache_for_request(req);
+                        self.set_phase_if_active(job_id, CoordinatorPhase::Checking { job_id });
+                        self.reporter.report(UpdateProgressSnapshot::new(
+                            job_id,
+                            UpdateProgressPhase::Checking,
+                            0,
+                            None,
+                            0,
+                            "refreshing update manifest after missing asset",
+                            None,
+                        ));
+                        run_full_discovery_and_stage()
+                    }
+                    Err(stage_err) => {
+                        if stage_err.is_security_or_integrity_error() {
+                            self.invalidate_manifest_cache_for_request(req);
+                        }
+                        Err(stage_err)
+                    }
+                }
+            } else {
+                run_full_discovery_and_stage()
             }
         })();
 
