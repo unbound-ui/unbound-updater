@@ -146,6 +146,7 @@ pub type ProgressSink = Arc<dyn Fn(UpdateProgressSnapshot) + Send + Sync>;
 #[derive(Debug)]
 struct ThrottleState {
     last_emit_at: Option<Instant>,
+    last_job_id: Option<u64>,
     last_phase: Option<UpdateProgressPhase>,
     last_progress: Option<f32>,
 }
@@ -155,7 +156,7 @@ struct ThrottleState {
 /// 满足以下契约：
 /// 1. 仅当距上次触发 `>= min_interval`（默认 `16ms`）或进度变化 `>= min_delta`（默认 `0.5%`）
 ///    时触发回调，避免高频字节流导致主事件循环唤醒风暴；
-/// 2. 阶段变化、暂停态或终态始终零节流立即触发。
+/// 2. 任务 ID 切换、阶段变化、暂停态或终态始终零节流立即触发。
 #[derive(Clone)]
 pub struct ThrottledProgressReporter {
     sink: ProgressSink,
@@ -193,6 +194,7 @@ impl ThrottledProgressReporter {
             min_delta: min_delta.max(0.0),
             state: Arc::new(Mutex::new(ThrottleState {
                 last_emit_at: None,
+                last_job_id: None,
                 last_phase: None,
                 last_progress: None,
             })),
@@ -222,6 +224,7 @@ impl ThrottledProgressReporter {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+            let job_changed = guard.last_job_id != Some(snapshot.job_id);
             let phase_changed = guard.last_phase != Some(snapshot.phase);
             let is_terminal = snapshot.phase.is_terminal();
             let interval_elapsed = guard
@@ -233,9 +236,11 @@ impl ThrottledProgressReporter {
                 _ => false,
             };
 
-            let emit = is_terminal || phase_changed || interval_elapsed || delta_exceeded;
+            let emit =
+                is_terminal || job_changed || phase_changed || interval_elapsed || delta_exceeded;
             if emit {
                 guard.last_emit_at = Some(now);
+                guard.last_job_id = Some(snapshot.job_id);
                 guard.last_phase = Some(snapshot.phase);
                 guard.last_progress = snapshot.progress;
             }

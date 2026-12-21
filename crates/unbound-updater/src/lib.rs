@@ -33,11 +33,11 @@ pub use discovery::{
     select_ready_release_for_platform, shared_release_discovery_cache,
 };
 pub use engine::{
-    ActiveJobHandle, ArtifactFetcher, CoordinatorPhase, DEFAULT_MAX_CONCURRENT_FILES,
-    FullPackageFallback, IncrementalUpdateRequest, JobTerminalState, MAX_CONCURRENT_FILES,
-    MirrorArtifactFetcher, StagedUpdateReport, UpdateCheckSummary, UpdateCoordinator,
-    UpdateDeltaMetrics, UpdateDownloadLinks, derive_github_release_page_url, version_downloads_dir,
-    version_staging_dir,
+    ActiveJobHandle, ArtifactFetcher, CoordinatorPhase, DEFAULT_MANIFEST_CACHE_TTL,
+    DEFAULT_MAX_CONCURRENT_FILES, FullPackageFallback, IncrementalUpdateRequest, JobTerminalState,
+    MAX_CONCURRENT_FILES, MirrorArtifactFetcher, StagedUpdateReport, UpdateCheckSummary,
+    UpdateCoordinator, UpdateDeltaMetrics, UpdateDownloadLinks, derive_github_release_page_url,
+    version_downloads_dir, version_staging_dir,
 };
 pub use error::{UpdaterError, UpdaterResult};
 pub use handoff::{
