@@ -74,7 +74,9 @@ impl Ed25519ManifestVerifier {
     ///
     /// 当 `allow_unsigned == true` 且公钥缺失时返回 `Ok(None)`；
     /// 若提供了非空公钥但格式非法或为禁用测试钥，无论是否豁免均 Fail-Closed 返回错误。
-    pub fn from_configured_release_key_with_policy(allow_unsigned: bool) -> UpdateResult<Option<Self>> {
+    pub fn from_configured_release_key_with_policy(
+        allow_unsigned: bool,
+    ) -> UpdateResult<Option<Self>> {
         resolve_configured_release_key_with_policy(
             option_env!("UNBOUND_RELEASE_ED25519_PUBLIC_KEY_HEX"),
             !cfg!(debug_assertions),

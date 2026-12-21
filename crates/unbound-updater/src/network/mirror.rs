@@ -1944,10 +1944,7 @@ pub fn mirror_operator_key(url: &Url) -> String {
             | "net.au"
     );
     if is_multipart_tld && labels.len() >= 3 {
-        format!(
-            "{}.{last_two}",
-            labels[labels.len() - 3]
-        )
+        format!("{}.{last_two}", labels[labels.len() - 3])
     } else {
         last_two
     }
@@ -1965,7 +1962,8 @@ pub fn select_diverse_race_candidates(
     if max_mirrors == 0 || candidates.is_empty() {
         return Vec::new();
     }
-    let mut selected: Vec<RewrittenCandidate> = Vec::with_capacity(max_mirrors.min(candidates.len()));
+    let mut selected: Vec<RewrittenCandidate> =
+        Vec::with_capacity(max_mirrors.min(candidates.len()));
     let mut overflow: Vec<RewrittenCandidate> = Vec::new();
     let mut seen_operators: HashSet<String> = HashSet::new();
 
@@ -2539,8 +2537,8 @@ mod tests {
     #[test]
     fn select_diverse_race_candidates_includes_independent_operator() {
         let rules = UrlMirrorRule::builtin_github_mirrors();
-        let origin = Url::parse("https://github.com/org/repo/releases/download/v1.0.0/app.zip")
-            .unwrap();
+        let origin =
+            Url::parse("https://github.com/org/repo/releases/download/v1.0.0/app.zip").unwrap();
         let attempted = HashSet::new();
         let all = build_rewrite_candidates(&rules, &origin, &attempted);
         assert_eq!(all.len(), 7);

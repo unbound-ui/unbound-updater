@@ -260,13 +260,7 @@ pub fn looks_like_html_prefix(bytes: &[u8]) -> bool {
     let trimmed = trim_leading_bom_and_ws(bytes);
     let sample_len = trimmed.len().min(64);
     let prefix = &trimmed[..sample_len];
-    const HTML_PREFIXES: &[&[u8]] = &[
-        b"<!doctype html",
-        b"<html",
-        b"<head",
-        b"<body",
-        b"<script",
-    ];
+    const HTML_PREFIXES: &[&[u8]] = &[b"<!doctype html", b"<html", b"<head", b"<body", b"<script"];
     HTML_PREFIXES.iter().any(|needle| {
         prefix.len() >= needle.len() && prefix[..needle.len()].eq_ignore_ascii_case(needle)
     })

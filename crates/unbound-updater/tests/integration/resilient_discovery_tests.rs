@@ -570,7 +570,8 @@ fn security_and_integrity_errors_never_fall_back_to_unsigned_full_package() {
 
     // 2. 版本降级 -> 严禁回退整包
     let downgrade_hits = Arc::new(AtomicUsize::new(0));
-    let downgrade_manifest = make_signed_manifest_json(&signing_key, "1.9.0", "stable", "linux-x64");
+    let downgrade_manifest =
+        make_signed_manifest_json(&signing_key, "1.9.0", "stable", "linux-x64");
     let fetcher = StubManifestFetcher {
         manifest_result: Mutex::new(Some(Ok(HttpDownloadResponse {
             bytes: downgrade_manifest.into_bytes(),

@@ -820,7 +820,8 @@ mod tests {
                 ]
             }
         ]"#;
-        let releases = parse_github_releases_json("pengjiaxusz/demo", json).expect("parse releases");
+        let releases =
+            parse_github_releases_json("pengjiaxusz/demo", json).expect("parse releases");
         assert_eq!(releases.len(), 2);
 
         assert_eq!(releases[0].tag, "v0.3.0-rc.1");

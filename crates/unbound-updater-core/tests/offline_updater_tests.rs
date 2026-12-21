@@ -13,10 +13,10 @@ use unbound_updater_core::{
     CHANNEL_INDEX_FILENAME, CHANNEL_INDEX_SCHEMA_VERSION, CHECKSUM_MANIFEST_NAME, ChannelEntry,
     ChannelIndex, ChannelPlatformAsset, ChecksumVerifier, ExternalUpdaterSpec, InstallLayout,
     ManifestSignatureVerifier, MemoryArchiveExtractor, MemoryReleaseSource, PlatformTarget,
-    ReleaseAsset, ReleaseChannel, ReleaseMetadata, SemVer, UpdateConfig, UpdateError,
-    UpdateResult, UpdaterEngine, VersionPolicy, cleanup_old_backups,
-    extract_tag_from_redirect_url, is_safe_relative_path, normalize_tag,
-    parse_and_verify_channel_index, parse_github_releases_json, parse_sha256sums, sha256_hex,
+    ReleaseAsset, ReleaseChannel, ReleaseMetadata, SemVer, UpdateConfig, UpdateError, UpdateResult,
+    UpdaterEngine, VersionPolicy, cleanup_old_backups, extract_tag_from_redirect_url,
+    is_safe_relative_path, normalize_tag, parse_and_verify_channel_index,
+    parse_github_releases_json, parse_sha256sums, sha256_hex,
 };
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -990,4 +990,3 @@ fn releases_json_parser_surfaces_explicit_errors_for_invalid_payloads() {
         Err(UpdateError::InvalidManifest(_))
     ));
 }
-

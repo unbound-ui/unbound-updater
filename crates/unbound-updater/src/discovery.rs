@@ -528,9 +528,7 @@ pub fn discover_release_multi_source_with_cache(
         let latest_url = options
             .latest_manifest_url_override
             .clone()
-            .unwrap_or_else(|| {
-                github_latest_platform_manifest_url(repo, &options.target_platform)
-            });
+            .unwrap_or_else(|| github_latest_platform_manifest_url(repo, &options.target_platform));
         match fetch_and_verify_latest_platform_manifest(
             client,
             &latest_url,
@@ -670,7 +668,10 @@ fn normalize_repo_key(repo: &str) -> String {
     repo.trim().trim_matches('/').to_ascii_lowercase()
 }
 
-fn build_dedup_channel_index_urls(repo: &str, options: &MultiSourceDiscoveryOptions) -> Vec<String> {
+fn build_dedup_channel_index_urls(
+    repo: &str,
+    options: &MultiSourceDiscoveryOptions,
+) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut urls = Vec::new();
     for raw in &options.channel_index_urls {

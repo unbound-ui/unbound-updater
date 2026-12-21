@@ -131,9 +131,8 @@ impl ChannelIndex {
         let map = root.as_object_map().map_err(UpdateError::InvalidManifest)?;
 
         let schema_u64 = required_u64(&map, "schema_version")?;
-        let schema_version = u32::try_from(schema_u64).map_err(|_| {
-            UpdateError::InvalidManifest(String::from("schema_version out of u32"))
-        })?;
+        let schema_version = u32::try_from(schema_u64)
+            .map_err(|_| UpdateError::InvalidManifest(String::from("schema_version out of u32")))?;
         let repo = required_string(&map, "repo")?;
         let sequence = required_u64(&map, "sequence")?;
         let generated_at = required_string(&map, "generated_at")?;

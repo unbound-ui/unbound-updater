@@ -770,8 +770,10 @@ fn suspected_hijack_html_response_triggers_failover_to_healthy_origin() {
     let hijack_mirror = FaultInjectionServer::start(|_ctx| {
         let mut resp =
             FaultResponse::ok_bytes(b"<!DOCTYPE html><html><body>portal</body></html>".to_vec());
-        resp.headers
-            .push(("Content-Type".to_string(), "text/html; charset=utf-8".to_string()));
+        resp.headers.push((
+            "Content-Type".to_string(),
+            "text/html; charset=utf-8".to_string(),
+        ));
         resp
     });
     // 原站返回合法 JSON
@@ -851,9 +853,8 @@ fn suspected_hijack_html_magic_and_empty_json_are_rejected() {
 fn rate_limit_responses_classify_as_rate_limited() {
     use unbound_updater::network::MirrorRequestOptions;
 
-    let server_429 = FaultInjectionServer::start(|_ctx| {
-        FaultResponse::status_empty(429, "Too Many Requests")
-    });
+    let server_429 =
+        FaultInjectionServer::start(|_ctx| FaultResponse::status_empty(429, "Too Many Requests"));
     let err_429 = direct_client()
         .get_bytes(
             &server_429.url("/releases"),
@@ -897,8 +898,7 @@ fn layered_connectivity_check_reports_each_layer_and_rejects_hijack() {
             ));
             resp
         } else {
-            let mut resp =
-                FaultResponse::ok_bytes(b"<!DOCTYPE html><html>portal</html>".to_vec());
+            let mut resp = FaultResponse::ok_bytes(b"<!DOCTYPE html><html>portal</html>".to_vec());
             resp.headers
                 .push(("Content-Type".to_string(), "text/html".to_string()));
             resp
@@ -935,8 +935,8 @@ fn discovery_budget_constants_and_retry_preset_are_tightened() {
         DEFAULT_DISCOVERY_MAX_RETRIES, DEFAULT_DISCOVERY_TIMEOUT_SECS, RetryPolicy,
     };
 
-    assert!(DEFAULT_DISCOVERY_TIMEOUT_SECS <= 10);
-    assert!(DEFAULT_DISCOVERY_MAX_RETRIES <= 1);
+    const { assert!(DEFAULT_DISCOVERY_TIMEOUT_SECS <= 10) };
+    const { assert!(DEFAULT_DISCOVERY_MAX_RETRIES <= 1) };
     let policy = RetryPolicy::discovery();
     assert_eq!(policy.max_retries, DEFAULT_DISCOVERY_MAX_RETRIES);
     assert!(policy.max_delay_ms <= 2_000);

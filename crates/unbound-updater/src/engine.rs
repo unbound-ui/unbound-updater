@@ -188,7 +188,8 @@ pub trait ArtifactFetcher: Send + Sync {
                 "GitHub releases response is not valid UTF-8: {err}"
             )))
         })?;
-        let releases = parse_github_releases_json(repo, &raw_json).map_err(UpdaterError::CoreUpdate)?;
+        let releases =
+            parse_github_releases_json(repo, &raw_json).map_err(UpdaterError::CoreUpdate)?;
         select_ready_release_for_platform(
             repo,
             &releases,
