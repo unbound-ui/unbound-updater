@@ -58,15 +58,30 @@ impl Ed25519ManifestVerifier {
         Self::from_public_key_bytes(bytes)
     }
 
-    /// Constructs a verifier from the compile-time environment variable
-    /// [`ENV_RELEASE_ED25519_PUBLIC_KEY_HEX`].
+    /// 从编译期环境变量 [`ENV_RELEASE_ED25519_PUBLIC_KEY_HEX`] 解析发布验签公钥。
     ///
-    /// Returns `None` when the variable is unset, blank, malformed, wrong length,
-    /// or equals [`RFC8032_ALL_ZERO_SEED_PUBLIC_KEY`], preserving backward
-    /// compatibility for unsigned development or legacy builds.
-    #[must_use]
-    pub fn from_configured_release_key() -> Option<Self> {
-        Self::from_public_key_hex(option_env!("UNBOUND_RELEASE_ED25519_PUBLIC_KEY_HEX"))
+    /// - 在 `#[cfg(not(debug_assertions))]` 发布构建中：缺钥、空白、格式非法或命中
+    ///   [`RFC8032_ALL_ZERO_SEED_PUBLIC_KEY`] 时默认 Fail-Closed 返回 `Err(UpdateError::Signature(_))`；
+    /// - 在 `#[cfg(debug_assertions)]` 开发构建中：缺钥或非法时返回 `Ok(None)`，便于无签名本地调试。
+    ///
+    /// 如需在发布构建中显式豁免无签名模式，请调用
+    /// [`Self::from_configured_release_key_with_policy`]。
+    pub fn from_configured_release_key() -> UpdateResult<Option<Self>> {
+        Self::from_configured_release_key_with_policy(false)
+    }
+
+    /// 按显式无签名豁免开关解析编译期发布公钥。
+    ///
+    /// 当 `allow_unsigned == true` 且公钥缺失时返回 `Ok(None)`；
+    /// 若提供了非空公钥但格式非法或为禁用测试钥，无论是否豁免均 Fail-Closed 返回错误。
+    pub fn from_configured_release_key_with_policy(
+        allow_unsigned: bool,
+    ) -> UpdateResult<Option<Self>> {
+        resolve_configured_release_key_with_policy(
+            option_env!("UNBOUND_RELEASE_ED25519_PUBLIC_KEY_HEX"),
+            !cfg!(debug_assertions),
+            allow_unsigned,
+        )
     }
 
     /// Returns the raw 32-byte public key bytes.
@@ -80,6 +95,49 @@ impl Ed25519ManifestVerifier {
     pub fn public_key_hex(&self) -> String {
         encode_hex_lower(&self.verifying_key.to_bytes())
     }
+}
+
+/// 按构建模式解析发布验签公钥（`is_release_build == true` 时缺钥或非法公钥一律 Fail-Closed）。
+pub fn resolve_configured_release_key(
+    raw_hex: Option<&str>,
+    is_release_build: bool,
+) -> UpdateResult<Option<Ed25519ManifestVerifier>> {
+    resolve_configured_release_key_with_policy(raw_hex, is_release_build, false)
+}
+
+/// 按构建模式与显式无签名豁免开关解析发布验签公钥。
+///
+/// 规则：
+/// - 若提供非空公钥但格式非法或命中 [`RFC8032_ALL_ZERO_SEED_PUBLIC_KEY`]：
+///   在发布构建中（以及未豁免场景）一律返回 `Err(UpdateError::Signature(_))`；
+/// - 若公钥缺失或全空白：
+///   - `allow_unsigned == true` 或 `!is_release_build` 时返回 `Ok(None)`；
+///   - `is_release_build && !allow_unsigned` 时 Fail-Closed 返回 `Err(UpdateError::Signature(_))`。
+pub fn resolve_configured_release_key_with_policy(
+    raw_hex: Option<&str>,
+    is_release_build: bool,
+    allow_unsigned: bool,
+) -> UpdateResult<Option<Ed25519ManifestVerifier>> {
+    let normalized = raw_hex.map(str::trim).filter(|s| !s.is_empty());
+    let Some(hex_str) = normalized else {
+        if is_release_build && !allow_unsigned {
+            return Err(UpdateError::Signature(format!(
+                "release build requires {ENV_RELEASE_ED25519_PUBLIC_KEY_HEX} to be configured"
+            )));
+        }
+        return Ok(None);
+    };
+
+    if let Some(verifier) = Ed25519ManifestVerifier::from_public_key_hex(Some(hex_str)) {
+        return Ok(Some(verifier));
+    }
+
+    if is_release_build {
+        return Err(UpdateError::Signature(format!(
+            "configured {ENV_RELEASE_ED25519_PUBLIC_KEY_HEX} is invalid or uses a forbidden test key"
+        )));
+    }
+    Ok(None)
 }
 
 impl ManifestSignatureVerifier for Ed25519ManifestVerifier {
@@ -276,9 +334,69 @@ mod tests {
     }
 
     #[test]
-    fn from_configured_release_key_returns_none_when_unset() {
+    fn from_configured_release_key_follows_build_mode_when_unset() {
         if option_env!("UNBOUND_RELEASE_ED25519_PUBLIC_KEY_HEX").is_none() {
-            assert!(Ed25519ManifestVerifier::from_configured_release_key().is_none());
+            let result = Ed25519ManifestVerifier::from_configured_release_key();
+            if cfg!(debug_assertions) {
+                assert!(result.expect("debug allows missing key").is_none());
+            } else {
+                assert!(matches!(result, Err(UpdateError::Signature(_))));
+            }
+            assert!(
+                Ed25519ManifestVerifier::from_configured_release_key_with_policy(true)
+                    .expect("explicit unsigned override")
+                    .is_none()
+            );
         }
+    }
+
+    #[test]
+    fn resolve_configured_release_key_fails_closed_in_release_mode() {
+        // 发布构建缺钥 / 空白 / 非法格式 / 禁用全零测试钥 -> 一律 Fail-Closed
+        assert!(matches!(
+            resolve_configured_release_key(None, true),
+            Err(UpdateError::Signature(_))
+        ));
+        assert!(matches!(
+            resolve_configured_release_key(Some("   "), true),
+            Err(UpdateError::Signature(_))
+        ));
+        assert!(matches!(
+            resolve_configured_release_key(Some("not-hex"), true),
+            Err(UpdateError::Signature(_))
+        ));
+        assert!(matches!(
+            resolve_configured_release_key(Some(TEST_RFC8032_ALL_ZERO_SEED_PUBLIC_KEY_HEX), true),
+            Err(UpdateError::Signature(_))
+        ));
+
+        // 显式无签名豁免仅放行缺钥，不放行非法公钥或禁用测试钥
+        assert!(
+            resolve_configured_release_key_with_policy(None, true, true)
+                .expect("explicit allow_unsigned permits missing key")
+                .is_none()
+        );
+        assert!(matches!(
+            resolve_configured_release_key_with_policy(
+                Some(TEST_RFC8032_ALL_ZERO_SEED_PUBLIC_KEY_HEX),
+                true,
+                true
+            ),
+            Err(UpdateError::Signature(_))
+        ));
+
+        // 合法公钥在发布与开发构建中均返回 verifier
+        let valid_pub_hex = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
+        let resolved = resolve_configured_release_key(Some(valid_pub_hex), true)
+            .expect("valid release key")
+            .expect("verifier present");
+        assert_eq!(resolved.public_key_hex(), valid_pub_hex);
+
+        // 开发构建缺钥允许返回 Ok(None)
+        assert!(
+            resolve_configured_release_key(None, false)
+                .expect("debug permits missing key")
+                .is_none()
+        );
     }
 }

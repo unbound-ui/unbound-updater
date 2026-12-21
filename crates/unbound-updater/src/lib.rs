@@ -23,8 +23,12 @@ pub mod progress;
 pub mod signature;
 
 pub use discovery::{
-    DiscoveredRelease, GITHUB_RELEASES_API_PER_PAGE, ReleaseDiscoveryCache,
-    discover_github_release, discover_github_release_from_api_url,
+    DEFAULT_CHANNEL_INDEX_TAG, DEFAULT_DISCOVERY_AGGREGATION_WINDOW_MS,
+    DISCOVERY_HIGH_WATER_MARK_FILE_NAME, DiscoveredRelease, DiscoveryHighWaterStore,
+    DiscoverySource, GITHUB_RELEASES_API_PER_PAGE, MultiSourceDiscoveryOptions,
+    ReleaseDiscoveryCache, discover_github_release, discover_github_release_from_api_url,
+    discover_release_multi_source, discover_release_multi_source_with_cache,
+    github_default_channel_index_url, github_latest_platform_manifest_url,
     github_release_download_base_url, github_releases_api_url, platform_manifest_asset_name,
     select_ready_release_for_platform, shared_release_discovery_cache,
 };
@@ -90,13 +94,16 @@ pub use progress::{
 };
 pub use signature::{
     ENV_RELEASE_ED25519_PUBLIC_KEY_HEX, Ed25519ManifestVerifier, RFC8032_ALL_ZERO_SEED_PUBLIC_KEY,
+    resolve_configured_release_key, resolve_configured_release_key_with_policy,
 };
 
-// 重导出 unbound-updater-core 核心清单、版本与通用外部更新器配置类型，便于宿主复用
+// 重导出 unbound-updater-core 核心清单、版本、通道索引与通用外部更新器配置类型，便于宿主复用
 pub use unbound_updater_core::{
-    ExternalUpdaterOptions, ManifestSignatureVerifier, ReleaseAsset, ReleaseChannel,
-    ReleaseMetadata, SemVer, UpdateManifest, VersionPolicy, cleanup_rollback_backups,
-    cleanup_stale_backup_dirs, parse_github_releases_json,
+    CHANNEL_INDEX_FILENAME, CHANNEL_INDEX_SCHEMA_VERSION, ChannelEntry, ChannelIndex,
+    ChannelPlatformAsset, ExternalUpdaterOptions, ManifestSignatureVerifier, ReleaseAsset,
+    ReleaseChannel, ReleaseMetadata, SemVer, UpdateManifest, VersionPolicy,
+    cleanup_rollback_backups, cleanup_stale_backup_dirs, parse_and_verify_channel_index,
+    parse_github_releases_json,
 };
 
 pub use unbound_updater_core as core;

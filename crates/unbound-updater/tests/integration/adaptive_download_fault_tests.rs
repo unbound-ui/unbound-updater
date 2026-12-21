@@ -759,3 +759,185 @@ fn single_byte_range_boundary_bytes_n_dash_n() {
     assert_eq!(resp.sha256, expected_sha);
     assert_eq!(fs::read(&dest).expect("read"), payload);
 }
+
+#[test]
+fn suspected_hijack_html_response_triggers_failover_to_healthy_origin() {
+    use unbound_updater::network::{
+        ExpectedContentKind, MirrorRequestOptions, MirrorRoutingMode, MirrorRuleMode, UrlMirrorRule,
+    };
+
+    // 镜像返回 HTTP 200 text/html 劫持页
+    let hijack_mirror = FaultInjectionServer::start(|_ctx| {
+        let mut resp =
+            FaultResponse::ok_bytes(b"<!DOCTYPE html><html><body>portal</body></html>".to_vec());
+        resp.headers.push((
+            "Content-Type".to_string(),
+            "text/html; charset=utf-8".to_string(),
+        ));
+        resp
+    });
+    // 原站返回合法 JSON
+    let origin = FaultInjectionServer::start(|_ctx| {
+        let mut resp = FaultResponse::ok_bytes(br#"{"ok":true}"#.to_vec());
+        resp.headers
+            .push(("Content-Type".to_string(), "application/json".to_string()));
+        resp
+    });
+
+    let origin_url = origin.url("/update-channels.json");
+    let origin_host = url::Url::parse(&origin_url)
+        .expect("parse origin url")
+        .host_str()
+        .expect("origin host")
+        .to_string();
+
+    let mut profile = SharedNetworkProfile::default();
+    profile.proxy.mode = ProxyMode::Direct;
+    profile.mirror_routing_mode = MirrorRoutingMode::MirrorFirst;
+    profile.mirror_rules = vec![UrlMirrorRule {
+        id: "test-hijack-mirror".to_string(),
+        name: "Test Hijack Mirror".to_string(),
+        enabled: true,
+        mode: MirrorRuleMode::PrefixWrap,
+        match_patterns: vec![origin_host],
+        target: hijack_mirror.url("/mirror/"),
+        priority: 10,
+        bypass_proxy: true,
+        fallback_to_origin: true,
+        last_latency_ms: None,
+        builtin: false,
+    }];
+
+    let client = MirrorHttpClient::new(profile, "unbound-updater-hijack-test/0.1")
+        .expect("build client")
+        .with_auto_race(false);
+
+    let opts = MirrorRequestOptions::discovery_read_only(ExpectedContentKind::Json);
+    let resp = client
+        .get_bytes(&origin_url, &opts, None)
+        .expect("hijacked mirror must fail over to healthy origin");
+
+    assert_eq!(resp.status_code, 200);
+    assert_eq!(resp.bytes, br#"{"ok":true}"#);
+    assert!(
+        resp.active_mirror_name.is_none(),
+        "expected origin fallback after hijacked mirror"
+    );
+    assert!(
+        !hijack_mirror.metrics().requests().is_empty(),
+        "hijacked mirror should have been tried first"
+    );
+}
+
+#[test]
+fn suspected_hijack_html_magic_and_empty_json_are_rejected() {
+    use unbound_updater::network::{ExpectedContentKind, MirrorRequestOptions};
+
+    let html_magic_server = FaultInjectionServer::start(|_ctx| {
+        let mut resp = FaultResponse::ok_bytes(b"  <html><body>login</body></html>".to_vec());
+        resp.headers.push((
+            "Content-Type".to_string(),
+            "application/octet-stream".to_string(),
+        ));
+        resp
+    });
+    let opts = MirrorRequestOptions::default().with_expected_content(ExpectedContentKind::Json);
+    let err = direct_client()
+        .get_bytes(&html_magic_server.url("/channels.json"), &opts, None)
+        .expect_err("HTML magic must be rejected as SuspectedHijack");
+    assert!(err.is_suspected_hijack(), "unexpected error: {err}");
+    assert!(err.is_retryable(), "SuspectedHijack must be retryable");
+}
+
+#[test]
+fn rate_limit_responses_classify_as_rate_limited() {
+    use unbound_updater::network::MirrorRequestOptions;
+
+    let server_429 =
+        FaultInjectionServer::start(|_ctx| FaultResponse::status_empty(429, "Too Many Requests"));
+    let err_429 = direct_client()
+        .get_bytes(
+            &server_429.url("/releases"),
+            &MirrorRequestOptions::default(),
+            None,
+        )
+        .expect_err("429 should fail");
+    assert!(err_429.is_rate_limited(), "expected RateLimited: {err_429}");
+    assert_eq!(err_429.http_status_code(), Some(429));
+
+    let server_403 = FaultInjectionServer::start(|_ctx| {
+        let mut resp = FaultResponse::status_empty(403, "Forbidden");
+        resp.headers
+            .push(("X-RateLimit-Remaining".to_string(), "0".to_string()));
+        resp
+    });
+    let err_403 = direct_client()
+        .get_bytes(
+            &server_403.url("/releases"),
+            &MirrorRequestOptions::default(),
+            None,
+        )
+        .expect_err("403 with zero remaining should fail");
+    assert!(err_403.is_rate_limited(), "expected RateLimited: {err_403}");
+    assert_eq!(err_403.http_status_code(), Some(403));
+}
+
+#[test]
+fn layered_connectivity_check_reports_each_layer_and_rejects_hijack() {
+    let server = FaultInjectionServer::start(|ctx| {
+        if ctx.path.starts_with("/api") {
+            let mut resp = FaultResponse::ok_bytes(br#"[]"#.to_vec());
+            resp.headers
+                .push(("Content-Type".to_string(), "application/json".to_string()));
+            resp
+        } else if ctx.path.starts_with("/mirror") {
+            let mut resp = FaultResponse::ok_bytes(b"ok-binary".to_vec());
+            resp.headers.push((
+                "Content-Type".to_string(),
+                "application/octet-stream".to_string(),
+            ));
+            resp
+        } else {
+            let mut resp = FaultResponse::ok_bytes(b"<!DOCTYPE html><html>portal</html>".to_vec());
+            resp.headers
+                .push(("Content-Type".to_string(), "text/html".to_string()));
+            resp
+        }
+    });
+
+    let result = direct_client().check_connectivity_layered(
+        &server.url("/api"),
+        &server.url("/mirror"),
+        Some(&server.url("/custom-hijack")),
+    );
+
+    assert!(!result.is_network_reachable());
+    assert!(result.api_probe.as_ref().is_some_and(|p| p.reachable));
+    assert!(result.mirror_probe.as_ref().is_some_and(|p| p.reachable));
+    assert!(
+        result
+            .custom_discovery_probe
+            .as_ref()
+            .is_some_and(|p| !p.reachable && p.suspected_hijack)
+    );
+    let summary = result.diagnostic_summary();
+    assert!(
+        summary.contains("api=ok")
+            && summary.contains("mirror=ok")
+            && summary.contains("custom_discovery=suspected_hijack"),
+        "unexpected layered summary: {summary}"
+    );
+}
+
+#[test]
+fn discovery_budget_constants_and_retry_preset_are_tightened() {
+    use unbound_updater::network::{
+        DEFAULT_DISCOVERY_MAX_RETRIES, DEFAULT_DISCOVERY_TIMEOUT_SECS, RetryPolicy,
+    };
+
+    const { assert!(DEFAULT_DISCOVERY_TIMEOUT_SECS <= 10) };
+    const { assert!(DEFAULT_DISCOVERY_MAX_RETRIES <= 1) };
+    let policy = RetryPolicy::discovery();
+    assert_eq!(policy.max_retries, DEFAULT_DISCOVERY_MAX_RETRIES);
+    assert!(policy.max_delay_ms <= 2_000);
+}

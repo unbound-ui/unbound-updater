@@ -107,10 +107,6 @@ pub fn classify_region_from_signals(
         if base == "zh_cn" || base == "zh_hans_cn" || base.starts_with("zh_cn_") {
             return LocalRegionHint::ChinaMainland;
         }
-        // 明确的非大陆区域 Locale（如 zh_tw / zh_hk / en_us / ja_jp）直接判定为 Global
-        if base.contains('_') && base != "zh_hans" {
-            return LocalRegionHint::Global;
-        }
     }
 
     if let Some(raw_tz) = tz_hint {
@@ -1907,6 +1903,91 @@ pub fn build_rewrite_candidates_with_health_at(
     out
 }
 
+/// 从镜像目标 URL 提取运营方/根域名分组键，用于竞速选池去重分层。
+///
+/// 例如 `https://hk.gh-proxy.org/...` 与 `https://cdn.gh-proxy.org/...` 均归为 `"gh-proxy.org"`，
+/// 而 `https://ghfast.top/...` 归为 `"ghfast.top"`。
+/// 常见多段国家级后缀（如 `.com.cn` / `.co.uk` / `.com.hk`）保留三级标签。
+#[must_use]
+pub fn mirror_operator_key(url: &Url) -> String {
+    let Some(host) = url.host_str() else {
+        return String::new();
+    };
+    let lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if lower.is_empty() || lower == "localhost" || lower.parse::<std::net::IpAddr>().is_ok() {
+        return lower;
+    }
+    let labels: Vec<&str> = lower.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.len() <= 2 {
+        return lower;
+    }
+    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    let is_multipart_tld = matches!(
+        last_two.as_str(),
+        "co.uk"
+            | "org.uk"
+            | "gov.uk"
+            | "ac.uk"
+            | "com.cn"
+            | "net.cn"
+            | "org.cn"
+            | "gov.cn"
+            | "edu.cn"
+            | "ac.cn"
+            | "com.hk"
+            | "org.hk"
+            | "com.tw"
+            | "org.tw"
+            | "co.jp"
+            | "or.jp"
+            | "com.au"
+            | "net.au"
+    );
+    if is_multipart_tld && labels.len() >= 3 {
+        format!("{}.{last_two}", labels[labels.len() - 3])
+    } else {
+        last_two
+    }
+}
+
+/// 按运营方/根域名分层去重挑选竞速候选池。
+///
+/// 第一轮优先为每个不同的运营方保留最高优先级候选（保证独立运营方如 `ghfast.top` 必进竞速池，
+/// 不被单一运营方的子域名挤出）；第二轮按原优先级顺序用剩余候选补齐至 `max_mirrors`。
+#[must_use]
+pub fn select_diverse_race_candidates(
+    candidates: &[RewrittenCandidate],
+    max_mirrors: usize,
+) -> Vec<RewrittenCandidate> {
+    if max_mirrors == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut selected: Vec<RewrittenCandidate> =
+        Vec::with_capacity(max_mirrors.min(candidates.len()));
+    let mut overflow: Vec<RewrittenCandidate> = Vec::new();
+    let mut seen_operators: HashSet<String> = HashSet::new();
+
+    for cand in candidates {
+        let key = mirror_operator_key(&cand.rewritten_url);
+        if seen_operators.insert(key) {
+            if selected.len() < max_mirrors {
+                selected.push(cand.clone());
+            }
+        } else {
+            overflow.push(cand.clone());
+        }
+    }
+
+    for cand in overflow {
+        if selected.len() >= max_mirrors {
+            break;
+        }
+        selected.push(cand);
+    }
+
+    selected
+}
+
 /// 按探针测速延迟升序重排镜像规则，并重算连续优先级（10, 20, 30...）。
 ///
 /// 可达规则排在前列并按延迟升序排列；未测速或不可达规则保留相对顺序排在后列。
@@ -2422,6 +2503,15 @@ mod tests {
             classify_region_from_signals(None, &["zh_CN.UTF-8"], None),
             LocalRegionHint::ChinaMainland
         );
+        // 非中文 Locale 不得短路时区信号
+        assert_eq!(
+            classify_region_from_signals(None, &["en_US.UTF-8"], Some("Asia/Shanghai")),
+            LocalRegionHint::ChinaMainland
+        );
+        assert_eq!(
+            classify_region_from_signals(None, &["en_US.UTF-8"], Some("America/New_York")),
+            LocalRegionHint::Global
+        );
         assert_eq!(
             classify_region_from_signals(None, &["zh_TW.UTF-8"], Some("Asia/Taipei")),
             LocalRegionHint::Global
@@ -2441,6 +2531,45 @@ mod tests {
         assert_eq!(
             classify_region_from_signals(None, &[], None),
             LocalRegionHint::Global
+        );
+    }
+
+    #[test]
+    fn select_diverse_race_candidates_includes_independent_operator() {
+        let rules = UrlMirrorRule::builtin_github_mirrors();
+        let origin =
+            Url::parse("https://github.com/org/repo/releases/download/v1.0.0/app.zip").unwrap();
+        let attempted = HashSet::new();
+        let all = build_rewrite_candidates(&rules, &origin, &attempted);
+        assert_eq!(all.len(), 7);
+
+        let selected = select_diverse_race_candidates(&all, 5);
+        assert_eq!(selected.len(), 5);
+        let selected_ids: Vec<&str> = selected.iter().map(|c| c.rule_id.as_str()).collect();
+        assert!(
+            selected_ids.contains(&"builtin-github-ghfast"),
+            "independent operator ghfast.top must enter race pool, got {selected_ids:?}"
+        );
+        assert_eq!(
+            selected_ids[0], "builtin-github-gh-proxy-hk",
+            "highest priority gh-proxy.org node should remain first"
+        );
+
+        assert_eq!(
+            mirror_operator_key(&Url::parse("https://hk.gh-proxy.org/foo").unwrap()),
+            "gh-proxy.org"
+        );
+        assert_eq!(
+            mirror_operator_key(&Url::parse("https://ghfast.top/foo").unwrap()),
+            "ghfast.top"
+        );
+        assert_eq!(
+            mirror_operator_key(&Url::parse("https://cdn.mirror.co.uk/foo").unwrap()),
+            "mirror.co.uk"
+        );
+        assert_eq!(
+            mirror_operator_key(&Url::parse("http://127.0.0.1:8080/foo").unwrap()),
+            "127.0.0.1"
         );
     }
 
