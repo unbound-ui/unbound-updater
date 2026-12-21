@@ -1,6 +1,6 @@
 ---
 id: 2026-12-21-windows-elevated-relaunch
-kind: behavior-change
+kind: new-system
 crates:
   - unbound-updater-core
   - unbound-updater
