@@ -1029,12 +1029,18 @@ impl UpdateCoordinator {
 
         let result = (|| -> UpdaterResult<UpdateCheckSummary> {
             ensure_not_paused_or_cancelled(&handle)?;
-            let effective_req = match resolve_request_via_discovery(fetcher, req, &handle)? {
-                Some(resolved) => resolved,
-                None => return Ok(build_up_to_date_summary(req)),
-            };
+            let (effective_req, expected_manifest_sha256) =
+                match resolve_request_via_discovery(fetcher, req, &handle)? {
+                    Some(resolved) => resolved,
+                    None => return Ok(build_up_to_date_summary(req)),
+                };
             ensure_not_paused_or_cancelled(&handle)?;
-            let manifest = match fetch_and_verify_manifest(fetcher, &effective_req, &handle) {
+            let manifest = match fetch_and_verify_manifest(
+                fetcher,
+                &effective_req,
+                expected_manifest_sha256.as_deref(),
+                &handle,
+            ) {
                 Ok(manifest) => manifest,
                 // 清单拉取返回 HTTP 404 表示当前平台资产尚未就绪，静默返回 UpToDate 绝不报网络故障
                 Err(err) if err.is_not_found() => return Ok(build_up_to_date_summary(req)),
@@ -1159,25 +1165,31 @@ impl UpdateCoordinator {
 
         let result = (|| -> UpdaterResult<StagedUpdateReport> {
             ensure_not_paused_or_cancelled(&handle)?;
-            let effective_req = match resolve_request_via_discovery(fetcher, req, &handle)? {
-                Some(resolved) => resolved,
-                None => {
-                    if let Some(ref fallback) = req.full_package_fallback {
-                        return self.stage_from_full_package(
-                            fetcher, extractor, req, fallback, capability, &handle,
-                        );
+            let (effective_req, expected_manifest_sha256) =
+                match resolve_request_via_discovery(fetcher, req, &handle)? {
+                    Some(resolved) => resolved,
+                    None => {
+                        if let Some(ref fallback) = req.full_package_fallback {
+                            return self.stage_from_full_package(
+                                fetcher, extractor, req, fallback, capability, &handle,
+                            );
+                        }
+                        return Err(UpdaterError::http_status(
+                            format!(
+                                "no asset-ready release found for platform `{}`",
+                                req.target_platform
+                            ),
+                            404,
+                        ));
                     }
-                    return Err(UpdaterError::http_status(
-                        format!(
-                            "no asset-ready release found for platform `{}`",
-                            req.target_platform
-                        ),
-                        404,
-                    ));
-                }
-            };
+                };
             ensure_not_paused_or_cancelled(&handle)?;
-            match fetch_and_verify_manifest(fetcher, &effective_req, &handle) {
+            match fetch_and_verify_manifest(
+                fetcher,
+                &effective_req,
+                expected_manifest_sha256.as_deref(),
+                &handle,
+            ) {
                 Ok(manifest) => self.stage_from_manifest(
                     fetcher,
                     &effective_req,
@@ -2268,9 +2280,9 @@ fn resolve_request_via_discovery(
     fetcher: &dyn ArtifactFetcher,
     req: &IncrementalUpdateRequest,
     handle: &ActiveJobHandle,
-) -> UpdaterResult<Option<IncrementalUpdateRequest>> {
+) -> UpdaterResult<Option<(IncrementalUpdateRequest, Option<String>)>> {
     if req.manifest_url_override.is_some() {
-        return Ok(Some(req.clone()));
+        return Ok(Some((req.clone(), None)));
     }
     let Some(repo) = req
         .github_repo
@@ -2278,7 +2290,7 @@ fn resolve_request_via_discovery(
         .map(str::trim)
         .filter(|r| !r.is_empty())
     else {
-        return Ok(Some(req.clone()));
+        return Ok(Some((req.clone(), None)));
     };
 
     let high_water_store = req
@@ -2305,7 +2317,7 @@ fn resolve_request_via_discovery(
     let mut resolved = req.clone();
     resolved.asset_base_url = discovered.asset_base_url;
     resolved.manifest_url_override = Some(discovered.manifest_url);
-    Ok(Some(resolved))
+    Ok(Some((resolved, discovered.manifest_sha256)))
 }
 
 fn build_up_to_date_summary(req: &IncrementalUpdateRequest) -> UpdateCheckSummary {
@@ -2329,11 +2341,19 @@ fn build_up_to_date_summary(req: &IncrementalUpdateRequest) -> UpdateCheckSummar
 fn fetch_and_verify_manifest(
     fetcher: &dyn ArtifactFetcher,
     req: &IncrementalUpdateRequest,
+    expected_manifest_sha256: Option<&str>,
     handle: &ActiveJobHandle,
 ) -> UpdaterResult<UpdateManifest> {
     let url = req.manifest_url();
     let resp = fetcher.fetch_bytes(&url, Some(Arc::clone(&handle.cancel_flag)), None)?;
     ensure_not_paused_or_cancelled(handle)?;
+    // 若签名静态通道索引提供了清单 SHA-256，必须在解析前强制校验摘要，不匹配即 Fail-Closed。
+    if let Some(expected_sha) = expected_manifest_sha256
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        verify_sha256(&url, &resp.bytes, expected_sha)?;
+    }
     let raw_json = String::from_utf8(resp.bytes).map_err(|err| {
         UpdaterError::CoreUpdate(UpdateError::InvalidManifest(format!(
             "manifest response is not valid UTF-8: {err}"

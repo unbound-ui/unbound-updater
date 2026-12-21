@@ -8,18 +8,18 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{Signer, SigningKey};
 use unbound_updater::core::{
     CHANNEL_INDEX_SCHEMA_VERSION, ChannelEntry, ChannelIndex, ChannelPlatformAsset, ManifestFile,
-    UpdateError, UpdateManifest,
+    SemVer, UpdateError, UpdateManifest,
 };
 use unbound_updater::{
-    ArtifactFetcher, DiscoveryHighWaterStore, DiscoverySource, DownloadChunkCallback,
-    Ed25519ManifestVerifier, FullPackageFallback, HttpDownloadResponse, IncrementalUpdateRequest,
-    MirrorHttpClient, MultiSourceDiscoveryOptions, ReleaseChannel, ReleaseDiscoveryCache,
-    SharedNetworkProfile, UpdateCoordinator, UpdaterError, UpdaterResult,
+    ArtifactFetcher, DiscoveredRelease, DiscoveryHighWaterStore, DiscoverySource,
+    DownloadChunkCallback, Ed25519ManifestVerifier, FullPackageFallback, HttpDownloadResponse,
+    IncrementalUpdateRequest, MirrorHttpClient, MultiSourceDiscoveryOptions, ReleaseChannel,
+    ReleaseDiscoveryCache, SharedNetworkProfile, UpdateCoordinator, UpdaterError, UpdaterResult,
     discover_github_release_from_api_url, discover_release_multi_source_with_cache,
     resolve_configured_release_key,
 };
@@ -612,6 +612,183 @@ fn security_and_integrity_errors_never_fall_back_to_unsigned_full_package() {
         resolve_configured_release_key(None, true),
         Err(UpdateError::Signature(_))
     ));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn fast_channel_index_returns_within_aggregation_window_without_waiting_for_slow_source() {
+    let signing_key = SigningKey::from_bytes(&[0x44u8; 32]);
+    let pub_hex = encode_hex_lower(&signing_key.verifying_key().to_bytes());
+    let verifier = Arc::new(
+        Ed25519ManifestVerifier::from_public_key_hex(Some(&pub_hex)).expect("valid verifier"),
+    );
+
+    let fast_body = make_signed_channel_index(
+        &signing_key,
+        "unbound-ui/demo-app",
+        10,
+        "2.1.0",
+        Some((
+            "linux-x64",
+            "http://127.0.0.1/v2.1.0/update-manifest-linux-x64.json",
+        )),
+    );
+    let slow_body = make_signed_channel_index(
+        &signing_key,
+        "unbound-ui/demo-app",
+        99,
+        "9.9.9",
+        Some((
+            "linux-x64",
+            "http://127.0.0.1/v9.9.9/update-manifest-linux-x64.json",
+        )),
+    );
+
+    let fast_url =
+        spawn_single_response_server("200 OK", "application/json", fast_body, Duration::ZERO, None);
+    let slow_url = spawn_single_response_server(
+        "200 OK",
+        "application/json",
+        slow_body,
+        Duration::from_millis(2500),
+        None,
+    );
+
+    let client =
+        MirrorHttpClient::new(SharedNetworkProfile::default(), "unbound-updater-test")
+            .expect("build client");
+    let cache = ReleaseDiscoveryCache::new();
+    let mut options = MultiSourceDiscoveryOptions::new(
+        "unbound-ui/demo-app",
+        ReleaseChannel::Stable,
+        "linux-x64",
+        Some(String::from("2.0.0")),
+    );
+    options.channel_index_urls = vec![fast_url];
+    options.default_channel_index_url_override = Some(slow_url);
+    options.signature_verifier = Some(Arc::clone(&verifier) as _);
+    options.aggregation_window = Duration::from_millis(120);
+
+    let started = Instant::now();
+    let discovered = discover_release_multi_source_with_cache(&client, &options, &cache)
+        .expect("discovery should succeed")
+        .expect("fast source release should be selected");
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_millis(1000),
+        "concurrent discovery must not block on slow source (elapsed={elapsed:?})"
+    );
+    assert_eq!(discovered.source, DiscoverySource::ChannelIndex);
+    assert_eq!(discovered.index_sequence, Some(10));
+    assert_eq!(discovered.tag, "v2.1.0");
+}
+
+struct StubDiscoveryAndManifestFetcher {
+    discovered: Mutex<Option<DiscoveredRelease>>,
+    manifest_bytes: Vec<u8>,
+    fallback_hits: Arc<AtomicUsize>,
+}
+
+impl ArtifactFetcher for StubDiscoveryAndManifestFetcher {
+    fn fetch_bytes(
+        &self,
+        url: &str,
+        _cancel_flag: Option<Arc<AtomicBool>>,
+        _on_chunk: Option<DownloadChunkCallback<'_>>,
+    ) -> UpdaterResult<HttpDownloadResponse> {
+        if url.contains("full-package.tar.gz") {
+            self.fallback_hits.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(HttpDownloadResponse {
+            bytes: self.manifest_bytes.clone(),
+            status_code: 200,
+            final_url: url.to_string(),
+            active_mirror_name: None,
+            etag: None,
+        })
+    }
+
+    fn discover_release_multi_source(
+        &self,
+        _options: &MultiSourceDiscoveryOptions,
+    ) -> UpdaterResult<Option<DiscoveredRelease>> {
+        let mut guard = self
+            .discovered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(guard.take())
+    }
+}
+
+#[test]
+fn manifest_sha256_mismatch_fails_closed_without_full_package_fallback() {
+    let root = unique_temp_dir("manifest-sha256-mismatch");
+    let app_dir = root.join("app");
+    let updates_dir = root.join("updates");
+    fs::create_dir_all(&app_dir).expect("create app dir");
+    fs::create_dir_all(&updates_dir).expect("create updates dir");
+
+    let signing_key = SigningKey::from_bytes(&[0xaau8; 32]);
+    let pub_hex = encode_hex_lower(&signing_key.verifying_key().to_bytes());
+    let verifier = Arc::new(
+        Ed25519ManifestVerifier::from_public_key_hex(Some(&pub_hex)).expect("valid verifier"),
+    );
+
+    let manifest_json = make_signed_manifest_json(&signing_key, "2.1.0", "stable", "linux-x64");
+    let fallback_hits = Arc::new(AtomicUsize::new(0));
+    let fetcher = StubDiscoveryAndManifestFetcher {
+        discovered: Mutex::new(Some(DiscoveredRelease {
+            tag: String::from("v2.1.0"),
+            version: SemVer::parse("2.1.0").expect("valid semver"),
+            prerelease: false,
+            asset_base_url: String::from("http://127.0.0.1/v2.1.0"),
+            release_url: String::from("https://github.com/unbound-ui/demo-app/releases/tag/v2.1.0"),
+            manifest_asset_name: String::from("update-manifest-linux-x64.json"),
+            manifest_url: String::from("http://127.0.0.1/v2.1.0/update-manifest-linux-x64.json"),
+            from_etag_cache: false,
+            source: DiscoverySource::ChannelIndex,
+            index_sequence: Some(42),
+            manifest_sha256: Some("d".repeat(64)),
+        })),
+        manifest_bytes: manifest_json.into_bytes(),
+        fallback_hits: Arc::clone(&fallback_hits),
+    };
+
+    let req = IncrementalUpdateRequest {
+        target_platform: String::from("linux-x64"),
+        asset_base_url: String::from("http://127.0.0.1/v2.0.0"),
+        manifest_url_override: None,
+        current_version: String::from("2.0.0"),
+        app_dir: app_dir.clone(),
+        updates_dir,
+        updater_binary: app_dir.join("updater"),
+        relaunch_exe: app_dir.join("app.bin"),
+        signature_verifier: Some(Arc::clone(&verifier) as _),
+        full_package_fallback: Some(FullPackageFallback {
+            target_version: String::from("2.1.0"),
+            url: String::from("http://127.0.0.1/v2.1.0/full-package.tar.gz"),
+            expected_sha256: "c".repeat(64),
+            size: 1024,
+        }),
+        max_concurrent_downloads: 1,
+        max_connections_per_file: 1,
+        concurrency: None,
+        github_repo: Some(String::from("unbound-ui/demo-app")),
+        channel: ReleaseChannel::Stable,
+        channel_index_urls: Vec::new(),
+        discovery_high_water_path: None,
+    };
+
+    let err = UpdateCoordinator::default()
+        .stage_incremental_update(&fetcher, &req, None)
+        .expect_err("manifest sha256 mismatch must fail closed");
+    assert!(matches!(
+        err,
+        UpdaterError::CoreUpdate(UpdateError::ChecksumMismatch { .. })
+    ));
+    assert_eq!(fallback_hits.load(Ordering::SeqCst), 0);
 
     let _ = fs::remove_dir_all(&root);
 }

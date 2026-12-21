@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -499,7 +499,7 @@ pub fn discover_release_multi_source_with_cache(
                 client,
                 &index_urls,
                 &normalized_repo,
-                verifier.as_ref(),
+                Arc::clone(verifier),
                 options.aggregation_window,
                 options.cancel_flag.as_ref(),
             );
@@ -696,77 +696,112 @@ fn fetch_and_verify_channel_indices_concurrently(
     client: &MirrorHttpClient,
     urls: &[String],
     expected_repo_key: &str,
-    verifier: &(dyn ManifestSignatureVerifier + Send + Sync),
+    verifier: Arc<dyn ManifestSignatureVerifier + Send + Sync>,
     aggregation_window: Duration,
     cancel_flag: Option<&Arc<AtomicBool>>,
 ) -> (Vec<ChannelIndex>, Vec<UpdaterError>) {
     let total = urls.len();
     let (tx, rx) = mpsc::channel::<UpdaterResult<ChannelIndex>>();
+    let window_cancel = Arc::new(AtomicBool::new(false));
     let mut valid = Vec::new();
     let mut errors = Vec::new();
 
-    std::thread::scope(|scope| {
-        for url in urls {
-            let tx_clone = tx.clone();
-            let cancel_clone = cancel_flag.cloned();
-            let url_ref = url.as_str();
-            scope.spawn(move || {
-                let res = (|| -> UpdaterResult<ChannelIndex> {
-                    let mut opts =
-                        MirrorRequestOptions::discovery_read_only(ExpectedContentKind::Json);
-                    opts.cancel_flag = cancel_clone;
-                    let resp = client.get_bytes(url_ref, &opts, None)?;
-                    let text = String::from_utf8(resp.bytes).map_err(|err| {
-                        UpdaterError::CoreUpdate(UpdateError::InvalidManifest(format!(
-                            "channel index response is not valid UTF-8: {err}"
-                        )))
-                    })?;
-                    let index = parse_and_verify_channel_index(&text, verifier)?;
-                    let actual_repo = normalize_repo_key(&index.repo);
-                    if actual_repo != expected_repo_key {
-                        return Err(UpdaterError::CoreUpdate(UpdateError::Signature(format!(
-                            "channel index repo mismatch: expected `{expected_repo_key}`, got `{actual_repo}`"
-                        ))));
-                    }
-                    Ok(index)
-                })();
-                let _ = tx_clone.send(res);
-            });
-        }
-        drop(tx);
+    for url in urls {
+        let tx_clone = tx.clone();
+        let client_clone = client.clone();
+        let url_owned = url.clone();
+        let expected_repo = expected_repo_key.to_string();
+        let verifier_clone = Arc::clone(&verifier);
+        let window_cancel_clone = Arc::clone(&window_cancel);
+        let external_cancel_clone = cancel_flag.cloned();
 
-        let mut received = 0usize;
-        let mut deadline: Option<Instant> = None;
-        while received < total {
-            let recv_result = match deadline {
-                None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
-                Some(dl) => {
-                    let now = Instant::now();
-                    if now >= dl {
-                        break;
-                    }
-                    rx.recv_timeout(dl.saturating_duration_since(now))
+        // 使用 detached 线程并发探测，避免 std::thread::scope 退出时隐式 join 阻塞等待慢源或挂起源。
+        std::thread::spawn(move || {
+            let res = (|| -> UpdaterResult<ChannelIndex> {
+                if window_cancel_clone.load(Ordering::Relaxed)
+                    || external_cancel_clone
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                {
+                    return Err(UpdaterError::Cancelled);
                 }
-            };
-            match recv_result {
-                Ok(Ok(idx)) => {
-                    received += 1;
-                    if deadline.is_none() {
-                        deadline = Some(Instant::now() + aggregation_window);
-                    }
-                    valid.push(idx);
+                let mut opts =
+                    MirrorRequestOptions::discovery_read_only(ExpectedContentKind::Json);
+                opts.cancel_flag = Some(Arc::clone(&window_cancel_clone));
+                let resp = client_clone.get_bytes(&url_owned, &opts, None)?;
+                let text = String::from_utf8(resp.bytes).map_err(|err| {
+                    UpdaterError::CoreUpdate(UpdateError::InvalidManifest(format!(
+                        "channel index response is not valid UTF-8: {err}"
+                    )))
+                })?;
+                let index = parse_and_verify_channel_index(&text, verifier_clone.as_ref())?;
+                let actual_repo = normalize_repo_key(&index.repo);
+                if actual_repo != expected_repo {
+                    return Err(UpdaterError::CoreUpdate(UpdateError::Signature(format!(
+                        "channel index repo mismatch: expected `{expected_repo}`, got `{actual_repo}`"
+                    ))));
                 }
-                Ok(Err(err)) => {
-                    received += 1;
-                    errors.push(err);
+                Ok(index)
+            })();
+            let _ = tx_clone.send(res);
+        });
+    }
+    drop(tx);
+
+    let poll_interval = Duration::from_millis(50);
+    let mut received = 0usize;
+    let mut deadline: Option<Instant> = None;
+    while received < total {
+        if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            break;
+        }
+        let recv_result = match deadline {
+            None => {
+                if cancel_flag.is_some() {
+                    rx.recv_timeout(poll_interval)
+                } else {
+                    rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
                 }
-                Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
+            }
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    break;
+                }
+                let remaining = dl.saturating_duration_since(now);
+                let wait = if cancel_flag.is_some() {
+                    remaining.min(poll_interval)
+                } else {
+                    remaining
+                };
+                rx.recv_timeout(wait)
+            }
+        };
+        match recv_result {
+            Ok(Ok(idx)) => {
+                received += 1;
+                if deadline.is_none() {
+                    deadline = Some(Instant::now() + aggregation_window);
+                }
+                valid.push(idx);
+            }
+            Ok(Err(err)) => {
+                received += 1;
+                errors.push(err);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
                     break;
                 }
             }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                break;
+            }
         }
-    });
+    }
 
+    // 窗口到期、全部返回或外部取消后立即通知仍在途的慢源终止，绝不阻塞主流程。
+    window_cancel.store(true, Ordering::Release);
     (valid, errors)
 }
 
