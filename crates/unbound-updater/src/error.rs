@@ -27,6 +27,22 @@ pub enum UpdaterError {
         /// 是否属于网络层故障（供 UI 引导用户跳转网络设置页；HTTP 404 固定为 `false`）。
         is_network_related: bool,
     },
+    /// 疑似响应劫持或 Captive Portal（期望 JSON/二进制却收到 HTML 或非法结构），可安全重试切源。
+    SuspectedHijack {
+        /// 脱敏诊断摘要。
+        message: String,
+        /// 可选 HTTP 状态码。
+        status_code: Option<u16>,
+        /// 可选 `Content-Type` 响应头值。
+        content_type: Option<String>,
+    },
+    /// 远端接口返回配额限流（如 HTTP 429 或带限流特征的 HTTP 403）。
+    RateLimited {
+        /// 脱敏诊断摘要。
+        message: String,
+        /// HTTP 状态码（通常为 `429` 或 `403`）。
+        status_code: u16,
+    },
     /// 重定向链超出最大跳数或触发环路防护。
     RedirectLoop(String),
     /// 已有更新任务在途，单槽互斥拒绝并发重入。
@@ -62,7 +78,9 @@ impl UpdaterError {
             Self::Network {
                 is_network_related: true,
                 ..
-            } | Self::RedirectLoop(_)
+            } | Self::SuspectedHijack { .. }
+                | Self::RateLimited { .. }
+                | Self::RedirectLoop(_)
                 | Self::CoreUpdate(UpdateError::Transport(_))
         )
     }
@@ -79,11 +97,47 @@ impl UpdaterError {
         )
     }
 
+    /// 判断错误是否为疑似响应劫持 / Captive Portal（可重试切源）。
+    #[must_use]
+    pub const fn is_suspected_hijack(&self) -> bool {
+        matches!(self, Self::SuspectedHijack { .. })
+    }
+
+    /// 判断错误是否为远端配额限流（`HTTP 429` 或显式分类的限流 `403`）。
+    #[must_use]
+    pub const fn is_rate_limited(&self) -> bool {
+        matches!(
+            self,
+            Self::RateLimited { .. }
+                | Self::Network {
+                    status_code: Some(429),
+                    ..
+                }
+        )
+    }
+
+    /// 判断错误是否允许在多候选路由中安全重试或切换下一镜像源。
+    #[must_use]
+    pub const fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::SuspectedHijack { .. }
+                | Self::RateLimited { .. }
+                | Self::Network {
+                    is_network_related: true,
+                    ..
+                }
+        )
+    }
+
     /// 返回底层 HTTP 状态码（若有）。
     #[must_use]
     pub const fn http_status_code(&self) -> Option<u16> {
         match self {
-            Self::Network { status_code, .. } => *status_code,
+            Self::Network { status_code, .. } | Self::SuspectedHijack { status_code, .. } => {
+                *status_code
+            }
+            Self::RateLimited { status_code, .. } => Some(*status_code),
             _ => None,
         }
     }
@@ -105,6 +159,29 @@ impl UpdaterError {
             message: message.into(),
             status_code: Some(status_code),
             is_network_related: status_code != 404,
+        }
+    }
+
+    /// 构造疑似劫持 / Captive Portal 错误。
+    #[must_use]
+    pub fn suspected_hijack(
+        message: impl Into<String>,
+        status_code: Option<u16>,
+        content_type: Option<String>,
+    ) -> Self {
+        Self::SuspectedHijack {
+            message: message.into(),
+            status_code,
+            content_type,
+        }
+    }
+
+    /// 构造远端限流错误。
+    #[must_use]
+    pub fn rate_limited(message: impl Into<String>, status_code: u16) -> Self {
+        Self::RateLimited {
+            message: message.into(),
+            status_code,
         }
     }
 }
@@ -129,6 +206,24 @@ impl fmt::Display for UpdaterError {
                 status_code: None,
                 ..
             } => write!(f, "network error: {message}"),
+            Self::SuspectedHijack {
+                message,
+                status_code,
+                content_type,
+            } => {
+                write!(f, "suspected response hijack")?;
+                if let Some(code) = status_code {
+                    write!(f, " (HTTP {code})")?;
+                }
+                if let Some(ct) = content_type.as_deref() {
+                    write!(f, " [{ct}]")?;
+                }
+                write!(f, ": {message}")
+            }
+            Self::RateLimited {
+                message,
+                status_code,
+            } => write!(f, "rate limited (HTTP {status_code}): {message}"),
             Self::RedirectLoop(msg) => write!(f, "redirect loop detected: {msg}"),
             Self::AlreadyInProgress { active_job_id } => {
                 write!(
