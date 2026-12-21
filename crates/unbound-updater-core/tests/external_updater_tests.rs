@@ -1465,3 +1465,134 @@ fn portable_install_without_receipt_skips_installer_sync() {
     assert!(!report.arp_version_synced);
     assert!(runtime.arp_updates().is_empty());
 }
+
+#[test]
+fn format_windows_command_line_handles_spaces_quotes_and_trailing_backslashes() {
+    let args = vec![
+        s("--target-dir"),
+        s(r"C:\Program Files\Chahu Render\"),
+        s("--note"),
+        s(r#"say "hi"\"#),
+        s(""),
+        s("plain"),
+    ];
+    let formatted = unbound_updater_core::format_windows_command_line(&args);
+    assert_eq!(
+        formatted,
+        r#"--target-dir "C:\Program Files\Chahu Render\\" --note "say \"hi\"\\" "" plain"#
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_relaunch_via_shell_execute_passes_working_dir_and_reports_missing_exe() {
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new("win-relaunch-shell");
+    let work_dir = tmp.path().join("work dir");
+    fs::create_dir_all(&work_dir).unwrap();
+    let marker = tmp.path().join("cwd-marker.txt");
+    let script = tmp.path().join("probe-relaunch.cmd");
+    let script_body = format!("@echo off\r\necho %CD%>\"{}\"\r\n", marker.display());
+    fs::write(&script, script_body.as_bytes()).unwrap();
+
+    let runtime = unbound_updater_core::SystemExternalUpdaterRuntime;
+    let pid = runtime
+        .relaunch(&script, &work_dir)
+        .expect("ShellExecuteExW(\"open\") should launch probe script");
+    assert!(
+        pid.is_none_or(|id| id > 0),
+        "returned pid must be non-zero when present"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !marker.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let observed_cwd = fs::read_to_string(&marker)
+        .expect("probe script should write working directory marker")
+        .trim()
+        .to_owned();
+    assert_eq!(
+        observed_cwd.to_ascii_lowercase(),
+        work_dir.to_string_lossy().to_ascii_lowercase()
+    );
+
+    let missing = tmp.path().join("does-not-exist-chahu-ui.exe");
+    let err = runtime
+        .relaunch(&missing, &work_dir)
+        .expect_err("missing executable must return an error without blocking UI");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("ShellExecuteExW(\"open\")"),
+        "expected ShellExecuteExW diagnostic, got: {msg}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_launch_executable_passes_args_with_spaces_and_trailing_backslashes() {
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new("win-launch-args");
+    let work_dir = tmp.path().join("cwd");
+    fs::create_dir_all(&work_dir).unwrap();
+    let marker = tmp.path().join("args-marker.txt");
+    let script = tmp.path().join("probe-args.cmd");
+    let script_body = format!("@echo off\r\necho %~1^|%~2>\"{}\"\r\n", marker.display());
+    fs::write(&script, script_body.as_bytes()).unwrap();
+
+    let args = vec![s("hello world"), s(r"C:\Temp Dir\sub")];
+    unbound_updater_core::launch_executable(&script, &args, Some(&work_dir))
+        .expect("launch_executable should pass arguments cleanly");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !marker.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let observed = fs::read_to_string(&marker)
+        .expect("probe script should write args marker")
+        .trim()
+        .to_owned();
+    assert_eq!(observed, r"hello world|C:\Temp Dir\sub");
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_relaunch_sets_working_dir_and_reports_missing_exe() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new("unix-relaunch");
+    let work_dir = tmp.path().join("work dir");
+    fs::create_dir_all(&work_dir).unwrap();
+    let marker = tmp.path().join("cwd-marker.txt");
+    let script = tmp.path().join("probe-relaunch.sh");
+    let script_body = format!("#!/bin/sh\npwd > \"{}\"\n", marker.display());
+    fs::write(&script, script_body.as_bytes()).unwrap();
+    let mut perms = fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&script, perms).unwrap();
+
+    let runtime = unbound_updater_core::SystemExternalUpdaterRuntime;
+    let pid = runtime
+        .relaunch(&script, &work_dir)
+        .expect("unix relaunch should spawn probe script");
+    assert!(pid.is_some_and(|id| id > 0));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !marker.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let observed = fs::read_to_string(&marker)
+        .expect("probe script should write working directory")
+        .trim()
+        .to_owned();
+    assert_eq!(
+        fs::canonicalize(&observed).unwrap(),
+        fs::canonicalize(&work_dir).unwrap()
+    );
+
+    let missing = tmp.path().join("does-not-exist-bin");
+    assert!(runtime.relaunch(&missing, &work_dir).is_err());
+}

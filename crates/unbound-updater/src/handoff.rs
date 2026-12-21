@@ -433,16 +433,18 @@ impl ProcessLauncher for SystemProcessLauncher {
             return launch_elevated(plan);
         }
 
-        let child = Command::new(&plan.updater_binary)
-            .args(&plan.args)
-            .spawn()
-            .map_err(|err| {
-                UpdaterError::Handoff(format!(
-                    "failed to spawn external updater `{}`: {err}",
-                    plan.updater_binary.display()
-                ))
-            })?;
-        Ok(Some(child.id()))
+        match Command::new(&plan.updater_binary).args(&plan.args).spawn() {
+            Ok(child) => Ok(Some(child.id())),
+            Err(err) if cfg!(windows) && err.raw_os_error() == Some(740) => {
+                // 目标外部更新器自身声明了 requireAdministrator 清单时，经 ShellExecuteExW("open") 触发 UAC。
+                unbound_updater_core::launch_executable(&plan.updater_binary, &plan.args, None)
+                    .map_err(|e| UpdaterError::Handoff(e.to_string()))
+            }
+            Err(err) => Err(UpdaterError::Handoff(format!(
+                "failed to spawn external updater `{}`: {err}",
+                plan.updater_binary.display()
+            ))),
+        }
     }
 }
 
@@ -494,20 +496,10 @@ fn launch_elevated(_plan: &ExternalUpdaterLaunchPlan) -> UpdaterResult<Option<u3
     )))
 }
 
-/// 将参数列表转义为 Windows `ShellExecuteW` 参数串。
+/// 将参数列表转义为 Windows `ShellExecuteW` 参数串（复用 `unbound-updater-core` 统一实现）。
 #[must_use]
 pub fn format_windows_command_line(args: &[String]) -> String {
-    args.iter()
-        .map(|arg| {
-            if arg.is_empty() || arg.contains([' ', '\t', '"']) {
-                let escaped = arg.replace('"', "\\\"");
-                format!("\"{escaped}\"")
-            } else {
-                arg.clone()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    unbound_updater_core::format_windows_command_line(args)
 }
 
 /// 构造外部更新器原地启动计划（[`ExternalUpdaterLaunchPlan`]）。
