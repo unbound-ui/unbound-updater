@@ -725,8 +725,7 @@ fn fetch_and_verify_channel_indices_concurrently(
                 {
                     return Err(UpdaterError::Cancelled);
                 }
-                let mut opts =
-                    MirrorRequestOptions::discovery_read_only(ExpectedContentKind::Json);
+                let mut opts = MirrorRequestOptions::discovery_read_only(ExpectedContentKind::Json);
                 opts.cancel_flag = Some(Arc::clone(&window_cancel_clone));
                 let resp = client_clone.get_bytes(&url_owned, &opts, None)?;
                 let text = String::from_utf8(resp.bytes).map_err(|err| {

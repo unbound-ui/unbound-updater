@@ -645,8 +645,13 @@ fn fast_channel_index_returns_within_aggregation_window_without_waiting_for_slow
         )),
     );
 
-    let fast_url =
-        spawn_single_response_server("200 OK", "application/json", fast_body, Duration::ZERO, None);
+    let fast_url = spawn_single_response_server(
+        "200 OK",
+        "application/json",
+        fast_body,
+        Duration::ZERO,
+        None,
+    );
     let slow_url = spawn_single_response_server(
         "200 OK",
         "application/json",
@@ -655,9 +660,8 @@ fn fast_channel_index_returns_within_aggregation_window_without_waiting_for_slow
         None,
     );
 
-    let client =
-        MirrorHttpClient::new(SharedNetworkProfile::default(), "unbound-updater-test")
-            .expect("build client");
+    let client = MirrorHttpClient::new(SharedNetworkProfile::default(), "unbound-updater-test")
+        .expect("build client");
     let cache = ReleaseDiscoveryCache::new();
     let mut options = MultiSourceDiscoveryOptions::new(
         "unbound-ui/demo-app",
