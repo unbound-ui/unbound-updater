@@ -19,8 +19,9 @@ pub use mirror::{
     SUPPORTED_PATH_TEMPLATE_PLACEHOLDERS, UrlMirrorRule, build_rewrite_candidates,
     build_rewrite_candidates_with_health, build_rewrite_candidates_with_health_at,
     classify_region_from_signals, detect_local_region_hint, expand_path_template, is_same_origin,
-    rank_race_measurements, sort_rules_by_latency, supplement_builtin_mirrors,
-    validate_mirror_target, validate_path_template,
+    mirror_operator_key, rank_race_measurements, select_diverse_race_candidates,
+    sort_rules_by_latency, supplement_builtin_mirrors, validate_mirror_target,
+    validate_path_template,
 };
 pub use profile::{
     DEFAULT_MANUAL_DOWNLOAD_THREADS, DEFAULT_NETWORK_NAMESPACE, DownloadConcurrencyMode,
@@ -42,15 +43,16 @@ pub use remote_mirrors::{
     SignedMirrorCatalog,
 };
 pub use transport::{
-    BackoffSleeper, ConnectivityCheckResult, ConnectivityCheckStatus,
-    DEFAULT_CANDIDATE_MAX_RETRIES, DEFAULT_DOWNLOAD_CONNECTIONS, DEFAULT_LOW_SPEED_LIMIT_BPS,
-    DEFAULT_LOW_SPEED_WINDOW_SECS, DEFAULT_MAX_REDIRECTS, DEFAULT_MIN_CHUNKED_BYTES,
-    DEFAULT_RACE_PROBE_BYTES, DEFAULT_RACE_TIMEOUT_SECS, DEFAULT_RETRY_BASE_DELAY_MS,
-    DEFAULT_RETRY_MAX_DELAY_MS, DownloadChunkCallback, FileDownloadResponse,
-    GlobalConcurrencyBudget, GlobalConcurrencyPermit, HttpDownloadResponse,
-    MAX_DOWNLOAD_CONNECTIONS, MirrorHttpClient, MirrorRequestOptions, ParsedContentRange,
-    ResumableChunkMeta, ResumableDownloadRequest, ResumablePartMeta, RetryPolicy,
-    build_reqwest_client, parse_content_range, parse_retry_after_header, part_file_path,
-    part_meta_path, sanitize_http_user_agent, shared_mirror_race_cache,
+    BackoffSleeper, ConnectivityCheckResult, ConnectivityCheckStatus, ConnectivityLayerProbe,
+    DEFAULT_CANDIDATE_MAX_RETRIES, DEFAULT_DISCOVERY_MAX_RETRIES, DEFAULT_DISCOVERY_TIMEOUT_SECS,
+    DEFAULT_DOWNLOAD_CONNECTIONS, DEFAULT_LOW_SPEED_LIMIT_BPS, DEFAULT_LOW_SPEED_WINDOW_SECS,
+    DEFAULT_MAX_REDIRECTS, DEFAULT_MIN_CHUNKED_BYTES, DEFAULT_RACE_PROBE_BYTES,
+    DEFAULT_RACE_TIMEOUT_SECS, DEFAULT_RETRY_BASE_DELAY_MS, DEFAULT_RETRY_MAX_DELAY_MS,
+    DownloadChunkCallback, ExpectedContentKind, FileDownloadResponse, GlobalConcurrencyBudget,
+    GlobalConcurrencyPermit, HttpDownloadResponse, MAX_DOWNLOAD_CONNECTIONS, MirrorHttpClient,
+    MirrorRequestOptions, ParsedContentRange, ResumableChunkMeta, ResumableDownloadRequest,
+    ResumablePartMeta, RetryPolicy, build_reqwest_client, detect_suspected_hijack,
+    is_html_content_type, looks_like_html_prefix, parse_content_range, parse_retry_after_header,
+    part_file_path, part_meta_path, sanitize_http_user_agent, shared_mirror_race_cache,
     strip_sensitive_auth_headers,
 };

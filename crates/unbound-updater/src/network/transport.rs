@@ -22,9 +22,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use reqwest::Method;
 use reqwest::blocking::Client;
 use reqwest::header::{
-    ACCEPT_RANGES, AUTHORIZATION, CONTENT_RANGE, COOKIE, ETAG, HeaderMap, HeaderName, HeaderValue,
-    IF_RANGE, LAST_MODIFIED, LOCATION, PROXY_AUTHORIZATION, RANGE, RETRY_AFTER, TRANSFER_ENCODING,
-    USER_AGENT,
+    ACCEPT_RANGES, AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, COOKIE, ETAG, HeaderMap, HeaderName,
+    HeaderValue, IF_RANGE, LAST_MODIFIED, LOCATION, PROXY_AUTHORIZATION, RANGE, RETRY_AFTER,
+    TRANSFER_ENCODING, USER_AGENT,
 };
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,7 @@ use crate::network::mirror::{
     DEFAULT_GITHUB_PROBE_ORIGIN_URL, LocalRegionHint, MirrorHealthTracker, MirrorLatencyBand,
     MirrorProbeResult, MirrorRaceCache, MirrorRaceMeasurement, MirrorRoutingMode, UrlMirrorRule,
     build_rewrite_candidates_with_health, detect_local_region_hint, is_same_origin,
+    select_diverse_race_candidates,
 };
 use crate::network::profile::{
     ResolvedDownloadConcurrency, SharedNetworkProfile, write_file_atomic_private,
@@ -62,6 +63,12 @@ pub const DEFAULT_RACE_PROBE_BYTES: u64 = 64 * 1024;
 
 /// 按需并发竞速测速单候选超时上限（秒）。
 pub const DEFAULT_RACE_TIMEOUT_SECS: u64 = 4;
+
+/// 发现与轻量元数据请求默认单候选超时上限（秒，避免 30s×3 串行卡死）。
+pub const DEFAULT_DISCOVERY_TIMEOUT_SECS: u64 = 6;
+
+/// 发现与轻量元数据请求默认单候选最大重试次数。
+pub const DEFAULT_DISCOVERY_MAX_RETRIES: u32 = 1;
 
 /// 运行时低速熔断默认最低吞吐阈值（200 KiB/s；持续低于该速率且存在备选时自动切换下一候选）。
 pub const DEFAULT_LOW_SPEED_LIMIT_BPS: u64 = 200 * 1024;
@@ -162,6 +169,16 @@ impl Default for RetryPolicy {
 }
 
 impl RetryPolicy {
+    /// 面向发现与轻量元数据请求的收紧重试预设（避免长时间串行阻塞）。
+    #[must_use]
+    pub const fn discovery() -> Self {
+        Self {
+            max_retries: DEFAULT_DISCOVERY_MAX_RETRIES,
+            base_delay_ms: 250,
+            max_delay_ms: 1_500,
+        }
+    }
+
     /// 计算第 `retry_index`（从 0 开始）次重试的退避等待时长。
     ///
     /// 若服务端返回有效 `Retry-After` 则优先遵守（安全上限 `60 s`）；
@@ -204,6 +221,92 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+/// 期望的 HTTP 响应载荷类型（用于统一内容合法性与 HTML 劫持哨兵校验）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExpectedContentKind {
+    /// 不限制载荷类型（默认）。
+    #[default]
+    Any,
+    /// 期望 JSON 载荷（拒绝 HTML `Content-Type`、HTML 标签魔数、空响应与非 JSON 起始字节）。
+    Json,
+    /// 期望二进制制品或非 HTML 文本（拒绝 HTML `Content-Type` 与 HTML 标签魔数）。
+    Binary,
+}
+
+/// 判断 `Content-Type` 是否为 HTML / XHTML（疑似 Captive Portal 或异常反代错误页）。
+#[must_use]
+pub fn is_html_content_type(content_type: Option<&str>) -> bool {
+    let Some(raw) = content_type else {
+        return false;
+    };
+    let media_type = raw.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("text/html")
+        || media_type.eq_ignore_ascii_case("application/xhtml+xml")
+}
+
+/// 剥离 UTF-8 BOM 与前导 ASCII 空白字节。
+fn trim_leading_bom_and_ws(bytes: &[u8]) -> &[u8] {
+    let after_bom = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let start = after_bom
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(after_bom.len());
+    &after_bom[start..]
+}
+
+/// 判断字节前缀是否命中常见 HTML 标签魔数。
+#[must_use]
+pub fn looks_like_html_prefix(bytes: &[u8]) -> bool {
+    let trimmed = trim_leading_bom_and_ws(bytes);
+    let sample_len = trimmed.len().min(64);
+    let prefix = &trimmed[..sample_len];
+    const HTML_PREFIXES: &[&[u8]] = &[
+        b"<!doctype html",
+        b"<html",
+        b"<head",
+        b"<body",
+        b"<script",
+    ];
+    HTML_PREFIXES.iter().any(|needle| {
+        prefix.len() >= needle.len() && prefix[..needle.len()].eq_ignore_ascii_case(needle)
+    })
+}
+
+/// 统一响应内容劫持哨兵：命中异常 HTML / Captive Portal / 非法 JSON 结构时返回错误原因。
+#[must_use]
+pub fn detect_suspected_hijack(
+    expected: ExpectedContentKind,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> Option<String> {
+    if expected == ExpectedContentKind::Any {
+        return None;
+    }
+    if is_html_content_type(content_type) {
+        let media = content_type
+            .and_then(|raw| raw.split(';').next())
+            .map_or("text/html", str::trim);
+        return Some(format!("unexpected HTML content-type `{media}`"));
+    }
+    if looks_like_html_prefix(body) {
+        return Some(String::from(
+            "response body starts with HTML markup instead of expected payload",
+        ));
+    }
+    if expected == ExpectedContentKind::Json {
+        let trimmed = trim_leading_bom_and_ws(body);
+        if trimmed.is_empty() {
+            return Some(String::from("expected JSON response body was empty"));
+        }
+        if !matches!(trimmed[0], b'{' | b'[') {
+            return Some(String::from(
+                "response body does not start with JSON object or array",
+            ));
+        }
+    }
+    None
+}
+
 /// 单次出站请求控制选项。
 #[derive(Debug, Clone)]
 pub struct MirrorRequestOptions {
@@ -213,6 +316,10 @@ pub struct MirrorRequestOptions {
     pub headers: HeaderMap,
     /// 最大重定向跳数（默认 `10`）。
     pub max_redirects: usize,
+    /// 可选单次请求超时覆写（发现与竞速场景收紧超时，避免 30s×3 串行卡死）。
+    pub timeout_override: Option<Duration>,
+    /// 期望响应载荷类型（启用内容劫持哨兵校验）。
+    pub expected_content: ExpectedContentKind,
     /// 可选取消令牌。
     pub cancel_flag: Option<Arc<AtomicBool>>,
     /// 可选暂停令牌（触发时立即中断下载并保留 `.part` 断点文件）。
@@ -227,6 +334,8 @@ impl Default for MirrorRequestOptions {
             allow_mirror: false,
             headers: HeaderMap::new(),
             max_redirects: DEFAULT_MAX_REDIRECTS,
+            timeout_override: None,
+            expected_content: ExpectedContentKind::Any,
             cancel_flag: None,
             pause_flag: None,
             retry_counter: None,
@@ -242,6 +351,31 @@ impl MirrorRequestOptions {
             allow_mirror: true,
             ..Self::default()
         }
+    }
+
+    /// 构造面向发现与轻量元数据请求的选项（启用镜像池、收紧超时并开启内容劫持哨兵）。
+    #[must_use]
+    pub fn discovery_read_only(expected_content: ExpectedContentKind) -> Self {
+        Self {
+            allow_mirror: true,
+            timeout_override: Some(Duration::from_secs(DEFAULT_DISCOVERY_TIMEOUT_SECS)),
+            expected_content,
+            ..Self::default()
+        }
+    }
+
+    /// 设置单次请求超时覆写。
+    #[must_use]
+    pub const fn with_timeout_override(mut self, timeout: Duration) -> Self {
+        self.timeout_override = Some(timeout);
+        self
+    }
+
+    /// 设置期望响应载荷类型（启用 HTML/结构劫持哨兵）。
+    #[must_use]
+    pub const fn with_expected_content(mut self, expected_content: ExpectedContentKind) -> Self {
+        self.expected_content = expected_content;
+        self
     }
 }
 
@@ -884,12 +1018,16 @@ impl MirrorHttpClient {
     }
 
     /// 拉取并严格通过 Ed25519 验签的远程内置镜像目录（`mirrors.json`）。
+    ///
+    /// 目录本身已受 Ed25519 签名校验保护，因此默认启用 `allow_mirror = true` 经镜像池拉取，
+    /// 并启用发现级超时预算与 JSON 内容劫持哨兵。
     pub fn fetch_signed_mirror_catalog(
         &self,
         catalog_url: &str,
         verifier: &dyn ManifestSignatureVerifier,
     ) -> UpdaterResult<SignedMirrorCatalog> {
-        let response = self.get_bytes(catalog_url, &MirrorRequestOptions::default(), None)?;
+        let opts = MirrorRequestOptions::discovery_read_only(ExpectedContentKind::Json);
+        let response = self.get_bytes(catalog_url, &opts, None)?;
         SignedMirrorCatalog::parse_and_verify(&response.bytes, verifier)
     }
 
@@ -2480,10 +2618,13 @@ impl MirrorHttpClient {
             let effective_bypass =
                 effective_bypass_proxy(candidate, mirror_origin.as_ref(), &current_url);
             let client = self.select_client(&current_url, effective_bypass);
-            let send_result = client
+            let mut req_builder = client
                 .request(Method::GET, current_url.clone())
-                .headers(req_headers)
-                .send();
+                .headers(req_headers);
+            if let Some(timeout) = req.options.timeout_override {
+                req_builder = req_builder.timeout(timeout);
+            }
+            let send_result = req_builder.send();
 
             let mut resp = match send_result {
                 Ok(resp) => resp,
@@ -2504,6 +2645,29 @@ impl MirrorHttpClient {
 
             let status = resp.status();
             let status_u16 = status.as_u16();
+            if status.is_success() && req.options.expected_content != ExpectedContentKind::Any {
+                let ct = resp
+                    .headers()
+                    .get(CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                if is_html_content_type(ct.as_deref()) {
+                    let err = UpdaterError::suspected_hijack(
+                        format!(
+                            "unexpected HTML content-type from `{}`",
+                            sanitize_url_for_diag(&current_url)
+                        ),
+                        Some(status_u16),
+                        ct,
+                    );
+                    return Err(CandidateAttemptError::Retryable {
+                        err: Box::new(err),
+                        retry_after: None,
+                        hop,
+                        endpoint: sanitize_url_for_diag(&current_url),
+                    });
+                }
+            }
 
             if status.is_redirection() {
                 let resolved = match resolve_redirect_url(
@@ -2782,17 +2946,17 @@ impl MirrorHttpClient {
             return Vec::new();
         }
 
-        let mut pool: Vec<TransportCandidate> = mirror_cands
-            .into_iter()
-            .take(MAX_RACE_CANDIDATES.saturating_sub(1))
-            .map(|cand| TransportCandidate {
-                target_url: cand.rewritten_url,
-                rule_id: Some(cand.rule_id),
-                mirror_name: Some(cand.rule_name),
-                bypass_proxy: cand.bypass_proxy,
-                allow_fallback: cand.fallback_to_origin,
-            })
-            .collect();
+        let mut pool: Vec<TransportCandidate> =
+            select_diverse_race_candidates(&mirror_cands, MAX_RACE_CANDIDATES.saturating_sub(1))
+                .into_iter()
+                .map(|cand| TransportCandidate {
+                    target_url: cand.rewritten_url,
+                    rule_id: Some(cand.rule_id),
+                    mirror_name: Some(cand.rule_name),
+                    bypass_proxy: cand.bypass_proxy,
+                    allow_fallback: cand.fallback_to_origin,
+                })
+                .collect();
         pool.push(TransportCandidate {
             target_url: origin_url.clone(),
             rule_id: None,
@@ -2890,14 +3054,45 @@ impl MirrorHttpClient {
                 };
             }
 
+            let content_type = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok());
+            if is_html_content_type(content_type) {
+                return MirrorRaceMeasurement {
+                    rule_id: candidate.rule_id.clone(),
+                    reachable: false,
+                    ttfb_ms: Some(ttfb_ms),
+                    throughput_bps: 0,
+                    supports_range: false,
+                    status_code: Some(status_u16),
+                };
+            }
+
             let mut bytes_read: u64 = 0;
             let mut buf = [0u8; 16 * 1024];
+            let mut first_chunk = true;
             while bytes_read < DEFAULT_RACE_PROBE_BYTES {
                 let remaining = (DEFAULT_RACE_PROBE_BYTES - bytes_read) as usize;
                 let to_read = buf.len().min(remaining);
                 match resp.read(&mut buf[..to_read]) {
                     Ok(0) => break,
-                    Ok(n) => bytes_read = bytes_read.saturating_add(n as u64),
+                    Ok(n) => {
+                        if first_chunk {
+                            first_chunk = false;
+                            if looks_like_html_prefix(&buf[..n]) {
+                                return MirrorRaceMeasurement {
+                                    rule_id: candidate.rule_id.clone(),
+                                    reachable: false,
+                                    ttfb_ms: Some(ttfb_ms),
+                                    throughput_bps: 0,
+                                    supports_range: false,
+                                    status_code: Some(status_u16),
+                                };
+                            }
+                        }
+                        bytes_read = bytes_read.saturating_add(n as u64);
+                    }
                     Err(_) => {
                         return MirrorRaceMeasurement {
                             rule_id: candidate.rule_id.clone(),
@@ -3183,10 +3378,13 @@ impl MirrorHttpClient {
             let effective_bypass =
                 effective_bypass_proxy(candidate, mirror_origin.as_ref(), &current_url);
             let client = self.select_client(&current_url, effective_bypass);
-            let send_result = client
+            let mut req_builder = client
                 .request(Method::GET, current_url.clone())
-                .headers(current_headers.clone())
-                .send();
+                .headers(current_headers.clone());
+            if let Some(timeout) = options.timeout_override {
+                req_builder = req_builder.timeout(timeout);
+            }
+            let send_result = req_builder.send();
 
             let mut resp = match send_result {
                 Ok(resp) => resp,
@@ -3208,6 +3406,11 @@ impl MirrorHttpClient {
             let response_etag = resp
                 .headers()
                 .get(ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let response_content_type = resp
+                .headers()
+                .get(CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
 
@@ -3246,13 +3449,51 @@ impl MirrorHttpClient {
             }
 
             if !status.is_success() {
-                return Err(GetCandidateError::Failed {
-                    err: Box::new(UpdaterError::http_status(
+                let rate_limit_exhausted = status_u16 == 429
+                    || (status_u16 == 403
+                        && resp
+                            .headers()
+                            .get("x-ratelimit-remaining")
+                            .and_then(|v| v.to_str().ok())
+                            .is_some_and(|v| v.trim() == "0"));
+                let err = if rate_limit_exhausted {
+                    UpdaterError::rate_limited(
                         format!(
                             "http status {status_u16} from `{}`",
                             sanitize_url_for_diag(&current_url)
                         ),
                         status_u16,
+                    )
+                } else {
+                    UpdaterError::http_status(
+                        format!(
+                            "http status {status_u16} from `{}`",
+                            sanitize_url_for_diag(&current_url)
+                        ),
+                        status_u16,
+                    )
+                };
+                return Err(GetCandidateError::Failed {
+                    err: Box::new(err),
+                    hop,
+                    endpoint: sanitize_url_for_diag(&current_url),
+                });
+            }
+
+            // 若响应头已暴露 HTML / XHTML，直接判为疑似劫持并跳过正文缓冲以快速切源
+            if options.expected_content != ExpectedContentKind::Any
+                && is_html_content_type(response_content_type.as_deref())
+            {
+                let reason = format!(
+                    "unexpected HTML content-type `{}` from `{}`",
+                    response_content_type.as_deref().unwrap_or("text/html"),
+                    sanitize_url_for_diag(&current_url)
+                );
+                return Err(GetCandidateError::Failed {
+                    err: Box::new(UpdaterError::suspected_hijack(
+                        reason,
+                        Some(status_u16),
+                        response_content_type,
                     )),
                     hop,
                     endpoint: sanitize_url_for_diag(&current_url),
@@ -3272,6 +3513,21 @@ impl MirrorHttpClient {
                 .map_err(|e| GetCandidateError::Control(Box::new(e)))?;
                 match resp.read(&mut buf) {
                     Ok(0) => {
+                        if let Some(reason) = detect_suspected_hijack(
+                            options.expected_content,
+                            response_content_type.as_deref(),
+                            &body,
+                        ) {
+                            return Err(GetCandidateError::Failed {
+                                err: Box::new(UpdaterError::suspected_hijack(
+                                    reason,
+                                    Some(status_u16),
+                                    response_content_type,
+                                )),
+                                hop,
+                                endpoint: sanitize_url_for_diag(&current_url),
+                            });
+                        }
                         return Ok(HttpDownloadResponse {
                             bytes: body,
                             status_code: status_u16,
@@ -3510,20 +3766,39 @@ impl MirrorHttpClient {
         fallback_probe_url: &str,
         options: &MirrorRequestOptions,
     ) -> ConnectivityCheckResult {
+        let mut checked_options = options.clone();
+        if checked_options.expected_content == ExpectedContentKind::Any {
+            checked_options.expected_content = ExpectedContentKind::Binary;
+        }
         let primary_started = Instant::now();
-        match self.get_bytes(target_url, options, None) {
-            Ok(resp) => ConnectivityCheckResult {
-                status: ConnectivityCheckStatus::Reachable,
-                latency_ms: Some(primary_started.elapsed().as_millis() as u64),
-                primary_url: target_url.to_string(),
-                primary_status_code: Some(resp.status_code),
-                primary_error: None,
-                fallback_url: None,
-                fallback_status_code: None,
-                fallback_error: None,
-                active_mirror_name: resp.active_mirror_name,
-                final_url: Some(resp.final_url),
-            },
+        match self.get_bytes(target_url, &checked_options, None) {
+            Ok(resp) => {
+                let latency_ms = primary_started.elapsed().as_millis() as u64;
+                let mirror_probe = ConnectivityLayerProbe {
+                    url: target_url.to_string(),
+                    reachable: true,
+                    latency_ms: Some(latency_ms),
+                    status_code: Some(resp.status_code),
+                    active_mirror_name: resp.active_mirror_name.clone(),
+                    error: None,
+                    suspected_hijack: false,
+                };
+                ConnectivityCheckResult {
+                    status: ConnectivityCheckStatus::Reachable,
+                    latency_ms: Some(latency_ms),
+                    primary_url: target_url.to_string(),
+                    primary_status_code: Some(resp.status_code),
+                    primary_error: None,
+                    fallback_url: None,
+                    fallback_status_code: None,
+                    fallback_error: None,
+                    active_mirror_name: resp.active_mirror_name,
+                    final_url: Some(resp.final_url),
+                    api_probe: None,
+                    mirror_probe: Some(mirror_probe),
+                    custom_discovery_probe: None,
+                }
+            }
             Err(primary_err) => {
                 let fallback_trimmed = fallback_probe_url.trim();
                 let should_fallback = primary_err.is_not_found()
@@ -3531,34 +3806,72 @@ impl MirrorHttpClient {
                     && !urls_equivalent(target_url, fallback_trimmed);
                 if should_fallback {
                     let fallback_started = Instant::now();
-                    return match self.get_bytes(fallback_trimmed, options, None) {
-                        Ok(fb_resp) => ConnectivityCheckResult {
-                            status: ConnectivityCheckStatus::NetworkReachableManifestNotFound,
-                            latency_ms: Some(fallback_started.elapsed().as_millis() as u64),
-                            primary_url: target_url.to_string(),
-                            primary_status_code: primary_err.http_status_code(),
-                            primary_error: Some(primary_err.to_string()),
-                            fallback_url: Some(fallback_trimmed.to_string()),
-                            fallback_status_code: Some(fb_resp.status_code),
-                            fallback_error: None,
-                            active_mirror_name: fb_resp.active_mirror_name,
-                            final_url: Some(fb_resp.final_url),
-                        },
-                        Err(fb_err) => ConnectivityCheckResult {
-                            status: ConnectivityCheckStatus::NetworkUnreachable,
-                            latency_ms: None,
-                            primary_url: target_url.to_string(),
-                            primary_status_code: primary_err.http_status_code(),
-                            primary_error: Some(primary_err.to_string()),
-                            fallback_url: Some(fallback_trimmed.to_string()),
-                            fallback_status_code: fb_err.http_status_code(),
-                            fallback_error: Some(fb_err.to_string()),
-                            active_mirror_name: None,
-                            final_url: None,
-                        },
+                    return match self.get_bytes(fallback_trimmed, &checked_options, None) {
+                        Ok(fb_resp) => {
+                            let latency_ms = fallback_started.elapsed().as_millis() as u64;
+                            let mirror_probe = ConnectivityLayerProbe {
+                                url: fallback_trimmed.to_string(),
+                                reachable: true,
+                                latency_ms: Some(latency_ms),
+                                status_code: Some(fb_resp.status_code),
+                                active_mirror_name: fb_resp.active_mirror_name.clone(),
+                                error: None,
+                                suspected_hijack: false,
+                            };
+                            ConnectivityCheckResult {
+                                status: ConnectivityCheckStatus::NetworkReachableManifestNotFound,
+                                latency_ms: Some(latency_ms),
+                                primary_url: target_url.to_string(),
+                                primary_status_code: primary_err.http_status_code(),
+                                primary_error: Some(primary_err.to_string()),
+                                fallback_url: Some(fallback_trimmed.to_string()),
+                                fallback_status_code: Some(fb_resp.status_code),
+                                fallback_error: None,
+                                active_mirror_name: fb_resp.active_mirror_name,
+                                final_url: Some(fb_resp.final_url),
+                                api_probe: None,
+                                mirror_probe: Some(mirror_probe),
+                                custom_discovery_probe: None,
+                            }
+                        }
+                        Err(fb_err) => {
+                            let mirror_probe = ConnectivityLayerProbe {
+                                url: fallback_trimmed.to_string(),
+                                reachable: false,
+                                latency_ms: None,
+                                status_code: fb_err.http_status_code(),
+                                active_mirror_name: None,
+                                error: Some(fb_err.to_string()),
+                                suspected_hijack: fb_err.is_suspected_hijack(),
+                            };
+                            ConnectivityCheckResult {
+                                status: ConnectivityCheckStatus::NetworkUnreachable,
+                                latency_ms: None,
+                                primary_url: target_url.to_string(),
+                                primary_status_code: primary_err.http_status_code(),
+                                primary_error: Some(primary_err.to_string()),
+                                fallback_url: Some(fallback_trimmed.to_string()),
+                                fallback_status_code: fb_err.http_status_code(),
+                                fallback_error: Some(fb_err.to_string()),
+                                active_mirror_name: None,
+                                final_url: None,
+                                api_probe: None,
+                                mirror_probe: Some(mirror_probe),
+                                custom_discovery_probe: None,
+                            }
+                        }
                     };
                 }
 
+                let mirror_probe = ConnectivityLayerProbe {
+                    url: target_url.to_string(),
+                    reachable: false,
+                    latency_ms: None,
+                    status_code: primary_err.http_status_code(),
+                    active_mirror_name: None,
+                    error: Some(primary_err.to_string()),
+                    suspected_hijack: primary_err.is_suspected_hijack(),
+                };
                 ConnectivityCheckResult {
                     status: ConnectivityCheckStatus::NetworkUnreachable,
                     latency_ms: None,
@@ -3570,8 +3883,105 @@ impl MirrorHttpClient {
                     fallback_error: None,
                     active_mirror_name: None,
                     final_url: None,
+                    api_probe: None,
+                    mirror_probe: Some(mirror_probe),
+                    custom_discovery_probe: None,
                 }
             }
+        }
+    }
+
+    /// 完整三层连通性探测：分别验证并上报直连 API（`allow_mirror = false`, JSON 校验）、
+    /// 镜像下载（`allow_mirror = true`, 拒绝 HTML 劫持）与可选自定义发现源（`allow_mirror = true`, JSON 校验）。
+    #[must_use]
+    pub fn check_connectivity_layered(
+        &self,
+        api_url: &str,
+        mirror_probe_url: &str,
+        custom_discovery_url: Option<&str>,
+    ) -> ConnectivityCheckResult {
+        let api_opts = MirrorRequestOptions::default()
+            .with_timeout_override(Duration::from_secs(DEFAULT_DISCOVERY_TIMEOUT_SECS))
+            .with_expected_content(ExpectedContentKind::Json);
+        let api_probe = self.probe_connectivity_layer(api_url, &api_opts);
+
+        let mirror_opts = MirrorRequestOptions::discovery_read_only(ExpectedContentKind::Binary);
+        let mirror_probe = self.probe_connectivity_layer(mirror_probe_url, &mirror_opts);
+
+        let custom_discovery_probe = custom_discovery_url
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(|url| {
+                let custom_opts =
+                    MirrorRequestOptions::discovery_read_only(ExpectedContentKind::Json);
+                self.probe_connectivity_layer(url, &custom_opts)
+            });
+
+        let custom_ok = custom_discovery_probe
+            .as_ref()
+            .is_none_or(|layer| layer.reachable);
+        let status = if api_probe.reachable && mirror_probe.reachable && custom_ok {
+            ConnectivityCheckStatus::Reachable
+        } else if mirror_probe.reachable && api_probe.status_code == Some(404) && custom_ok {
+            ConnectivityCheckStatus::NetworkReachableManifestNotFound
+        } else {
+            ConnectivityCheckStatus::NetworkUnreachable
+        };
+
+        let latency_ms = match status {
+            ConnectivityCheckStatus::Reachable => api_probe.latency_ms.or(mirror_probe.latency_ms),
+            ConnectivityCheckStatus::NetworkReachableManifestNotFound => mirror_probe.latency_ms,
+            ConnectivityCheckStatus::NetworkUnreachable => None,
+        };
+
+        ConnectivityCheckResult {
+            status,
+            latency_ms,
+            primary_url: api_url.to_string(),
+            primary_status_code: api_probe.status_code,
+            primary_error: api_probe.error.clone(),
+            fallback_url: Some(mirror_probe_url.to_string()),
+            fallback_status_code: mirror_probe.status_code,
+            fallback_error: mirror_probe.error.clone(),
+            active_mirror_name: mirror_probe.active_mirror_name.clone(),
+            final_url: if api_probe.reachable {
+                Some(api_url.to_string())
+            } else if mirror_probe.reachable {
+                Some(mirror_probe_url.to_string())
+            } else {
+                None
+            },
+            api_probe: Some(api_probe),
+            mirror_probe: Some(mirror_probe),
+            custom_discovery_probe,
+        }
+    }
+
+    fn probe_connectivity_layer(
+        &self,
+        url: &str,
+        options: &MirrorRequestOptions,
+    ) -> ConnectivityLayerProbe {
+        let started = Instant::now();
+        match self.get_bytes(url, options, None) {
+            Ok(resp) => ConnectivityLayerProbe {
+                url: url.to_string(),
+                reachable: true,
+                latency_ms: Some(started.elapsed().as_millis() as u64),
+                status_code: Some(resp.status_code),
+                active_mirror_name: resp.active_mirror_name,
+                error: None,
+                suspected_hijack: false,
+            },
+            Err(err) => ConnectivityLayerProbe {
+                url: url.to_string(),
+                reachable: false,
+                latency_ms: None,
+                status_code: err.http_status_code(),
+                active_mirror_name: None,
+                error: Some(err.to_string()),
+                suspected_hijack: err.is_suspected_hijack(),
+            },
         }
     }
 }
@@ -3587,7 +3997,26 @@ pub enum ConnectivityCheckStatus {
     NetworkUnreachable,
 }
 
-/// 分层连通性自检结果，明确区分清单路径 404 与底层网络/TLS 故障。
+/// 单层连通性探测结果（区分直连 API、镜像下载与自定义发现源）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectivityLayerProbe {
+    /// 探测目标 URL。
+    pub url: String,
+    /// 是否可达且通过内容合法性校验。
+    pub reachable: bool,
+    /// 成功路径的往返耗时（毫秒）；失败时为 `None`。
+    pub latency_ms: Option<u64>,
+    /// HTTP 状态码（若有）。
+    pub status_code: Option<u16>,
+    /// 最终命中的镜像规则名称（直连或失败时为 `None`）。
+    pub active_mirror_name: Option<String>,
+    /// 失败诊断信息（成功时为 `None`）。
+    pub error: Option<String>,
+    /// 是否命中疑似 HTML 劫持 / Captive Portal 拦截。
+    pub suspected_hijack: bool,
+}
+
+/// 分层连通性自检结果，明确区分清单路径 404、劫持拦截与各层网络故障。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectivityCheckResult {
     /// 分层连通性判定状态。
@@ -3610,6 +4039,12 @@ pub struct ConnectivityCheckResult {
     pub active_mirror_name: Option<String>,
     /// 最终成功响应的 URL（若有）。
     pub final_url: Option<String>,
+    /// 直连 API 层探测结果（`check_connectivity_layered` 填充）。
+    pub api_probe: Option<ConnectivityLayerProbe>,
+    /// 镜像下载层探测结果。
+    pub mirror_probe: Option<ConnectivityLayerProbe>,
+    /// 可选自定义发现源层探测结果。
+    pub custom_discovery_probe: Option<ConnectivityLayerProbe>,
 }
 
 impl ConnectivityCheckResult {
@@ -3631,7 +4066,7 @@ impl ConnectivityCheckResult {
     /// 生成纯英文、可排查的分层连通性诊断摘要（供上层 UI 展示与复制详情）。
     #[must_use]
     pub fn diagnostic_summary(&self) -> String {
-        match self.status {
+        let mut base = match self.status {
             ConnectivityCheckStatus::Reachable => {
                 let status = self
                     .primary_status_code
@@ -3675,7 +4110,38 @@ impl ConnectivityCheckResult {
                     format!("network or TLS unreachable: {primary}")
                 }
             }
+        };
+
+        let mut layers = Vec::new();
+        if let Some(api) = &self.api_probe {
+            layers.push(format_layer_summary("api", api));
         }
+        if let Some(mirror) = &self.mirror_probe {
+            layers.push(format_layer_summary("mirror", mirror));
+        }
+        if let Some(custom) = &self.custom_discovery_probe {
+            layers.push(format_layer_summary("custom_discovery", custom));
+        }
+        if !layers.is_empty() {
+            base.push_str(" | layers: ");
+            base.push_str(&layers.join(", "));
+        }
+        base
+    }
+}
+
+fn format_layer_summary(name: &str, layer: &ConnectivityLayerProbe) -> String {
+    if layer.reachable {
+        let ms = layer
+            .latency_ms
+            .map_or_else(String::new, |v| format!(" {v}ms"));
+        format!("{name}=ok{ms}")
+    } else if layer.suspected_hijack {
+        format!("{name}=suspected_hijack")
+    } else if let Some(code) = layer.status_code {
+        format!("{name}=http_{code}")
+    } else {
+        format!("{name}=unreachable")
     }
 }
 
@@ -3839,7 +4305,9 @@ fn format_candidate_failure_trace(
 ) -> String {
     let label = candidate_diag_label(candidate);
     let reason = match err {
-        UpdaterError::Network { message, .. } => message.clone(),
+        UpdaterError::Network { message, .. }
+        | UpdaterError::SuspectedHijack { message, .. }
+        | UpdaterError::RateLimited { message, .. } => message.clone(),
         UpdaterError::RedirectLoop(msg) | UpdaterError::InvalidUrl(msg) => msg.clone(),
         other => other.to_string(),
     };
@@ -3876,6 +4344,25 @@ fn attach_failure_traces(err: UpdaterError, traces: &[String]) -> UpdaterError {
             ),
             status_code,
             is_network_related,
+        },
+        UpdaterError::SuspectedHijack {
+            status_code,
+            content_type,
+            ..
+        } => UpdaterError::SuspectedHijack {
+            message: format!(
+                "all attempted candidates failed [{}]",
+                format_bounded_failure_traces(traces)
+            ),
+            status_code,
+            content_type,
+        },
+        UpdaterError::RateLimited { status_code, .. } => UpdaterError::RateLimited {
+            message: format!(
+                "all attempted candidates failed [{}]",
+                format_bounded_failure_traces(traces)
+            ),
+            status_code,
         },
         other => other,
     }
