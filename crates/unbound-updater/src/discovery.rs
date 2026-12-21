@@ -1,28 +1,55 @@
-//! GitHub Releases 双通道（Stable / Preview）发现与目标平台资产就绪校验模块。
+//! 多途径弹性版本发现、仲裁防回放与目标平台资产就绪校验模块。
 //!
-//! 通过 [`MirrorHttpClient`] 查询 `https://api.github.com/repos/{repo}/releases?per_page=20`：
-//! - 严格禁用下载镜像重写（`allow_mirror = false`），确保 `api.github.com` 仅走直连或用户代理，
-//!   绝不误走 `github.com` 下载镜像；
-//! - 内置 `ETag` / `If-None-Match` 缓存（`HTTP 304 Not Modified` 直接复用已解析列表），
-//!   显著降低未认证 GitHub REST API 限流风险；
-//! - 按 [`ReleaseChannel`]（`Stable` / `Preview`）过滤 `draft == false` 且真实包含
-//!   `update-manifest-{target_platform}.json` 资产的最高版本；若最新发布的当前平台资产仍在编译，
-//!   自动跳过并检查更早版本，若无更高且资产就绪的版本则静默返回 `Ok(None)`（绝不报错）。
+//! 协同执行三条发现路径：
+//! 1. **静态通道索引并发竞速择优**（`channel_index_urls` + 仓库默认固定资产
+//!    `https://github.com/{repo}/releases/download/channel-index/update-channels.json`，
+//!    自动走镜像池 + 直连，强制 Ed25519 验签）：首条合法结果到达后在短聚合窗口内按最高
+//!    `sequence` / `SemVer` 择优，并通过本地持久化高水位线（按 `repo` 隔离）拒绝回放降级；
+//! 2. **`Stable` 通道无 API 兜底**：经镜像池拉取
+//!    `https://github.com/{repo}/releases/latest/download/update-manifest-{platform}.json`
+//!    并强制 Ed25519 验签；
+//! 3. **GitHub Releases REST API 最终兜底**：直连或用户代理查询
+//!    `https://api.github.com/repos/{repo}/releases?per_page=20`（严禁走下载镜像，带 `ETag` 缓存
+//!    且异常/HTML/非法响应绝不写入缓存）。
+//!
+//! 404 精确语义：仅在已确认目标版本存在但当前平台清单尚未就绪（发版窗口期）时静默返回
+//! `Ok(None)`；发现端点本身 404 或全部发现源均失败时返回结构化错误（区分 404 / 403·429 限流 /
+//! 疑似劫持 / 离线）。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use reqwest::header::{ACCEPT, HeaderName, HeaderValue, IF_NONE_MATCH};
+use serde::{Deserialize, Serialize};
 use unbound_updater_core::{
-    ReleaseChannel, ReleaseMetadata, SemVer, UpdateError, VersionPolicy, parse_github_releases_json,
+    CHANNEL_INDEX_FILENAME, ChannelEntry, ChannelIndex, ManifestSignatureVerifier, ReleaseChannel,
+    ReleaseMetadata, SemVer, UpdateError, UpdateManifest, VersionPolicy,
+    parse_and_verify_channel_index, parse_github_releases_json,
 };
 
 use crate::error::{UpdaterError, UpdaterResult};
-use crate::network::transport::{MirrorHttpClient, MirrorRequestOptions};
+use crate::network::profile::write_file_atomic_private;
+use crate::network::transport::{ExpectedContentKind, MirrorHttpClient, MirrorRequestOptions};
 
 /// GitHub Releases API 单页拉取数量上限。
 pub const GITHUB_RELEASES_API_PER_PAGE: usize = 20;
+
+/// 默认静态通道索引固定 Release Tag。
+pub const DEFAULT_CHANNEL_INDEX_TAG: &str = "channel-index";
+
+/// 首条合法静态通道索引到达后的默认短聚合等待窗口（毫秒）。
+pub const DEFAULT_DISCOVERY_AGGREGATION_WINDOW_MS: u64 = 300;
+
+/// 本地持久化发现高水位线默认文件名（落盘于 `updates_dir`）。
+pub const DISCOVERY_HIGH_WATER_MARK_FILE_NAME: &str = "discovery-high-water.json";
+
+/// 高水位线存储 Schema 版本号。
+const HIGH_WATER_STORE_SCHEMA_VERSION: u32 = 1;
 
 /// 构造 GitHub Releases 列表 API URL（`per_page=20`）。
 #[must_use]
@@ -46,6 +73,35 @@ pub fn github_release_download_base_url(repo: &str, tag: &str) -> String {
     format!("https://github.com/{normalized}/releases/download/{tag}")
 }
 
+/// 构造仓库默认固定静态通道索引资产 URL（天然复用内置下载镜像池）。
+#[must_use]
+pub fn github_default_channel_index_url(repo: &str) -> String {
+    let normalized = repo.trim().trim_matches('/');
+    format!(
+        "https://github.com/{normalized}/releases/download/{DEFAULT_CHANNEL_INDEX_TAG}/{CHANNEL_INDEX_FILENAME}"
+    )
+}
+
+/// 构造 `Stable` 通道无 API 兜底的最新平台清单资产 URL（走镜像池 + 强制验签）。
+#[must_use]
+pub fn github_latest_platform_manifest_url(repo: &str, target_platform: &str) -> String {
+    let normalized = repo.trim().trim_matches('/');
+    let asset = platform_manifest_asset_name(target_platform);
+    format!("https://github.com/{normalized}/releases/latest/download/{asset}")
+}
+
+/// 版本发现命中的来源类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiscoverySource {
+    /// 签名的统一静态通道索引（`update-channels.json`）。
+    ChannelIndex,
+    /// `Stable` 通道无 API 兜底：经镜像池拉取的最新平台签名清单。
+    LatestPlatformManifest,
+    /// GitHub Releases REST API（直连 + ETag）。
+    #[default]
+    GitHubApi,
+}
+
 /// 经通道筛选且通过目标平台清单资产真实存在校验的发现结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredRelease {
@@ -65,6 +121,12 @@ pub struct DiscoveredRelease {
     pub manifest_url: String,
     /// 本次结果是否命中 `ETag` / `HTTP 304` 缓存。
     pub from_etag_cache: bool,
+    /// 本次结果命中的发现来源类型。
+    pub source: DiscoverySource,
+    /// 若来自静态通道索引，记录其通过验签的 `sequence` 单调序号。
+    pub index_sequence: Option<u64>,
+    /// 若来自静态通道索引且声明了清单摘要，记录预期 SHA-256。
+    pub manifest_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -185,7 +247,325 @@ pub fn select_ready_release_for_platform(
         manifest_asset_name,
         manifest_url,
         from_etag_cache: false,
+        source: DiscoverySource::GitHubApi,
+        index_sequence: None,
+        manifest_sha256: None,
     }))
+}
+
+/// 持久化在本地的发现高水位线存储（按规范化仓库标识严格隔离）。
+///
+/// 用于在多源静态通道索引竞速中拒绝陈旧但签名合法的回放响应（freeze attack）；
+/// 文件损坏时严格 Fail-Closed，如需主动重置须显式调用 [`Self::reset_repo`] 或 [`Self::reset_all`]。
+#[derive(Debug)]
+pub struct DiscoveryHighWaterStore {
+    path: PathBuf,
+    io_lock: Mutex<()>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct HighWaterStorePayload {
+    schema_version: u32,
+    #[serde(default)]
+    repos: BTreeMap<String, u64>,
+}
+
+impl DiscoveryHighWaterStore {
+    /// 使用指定文件路径构造高水位线存储。
+    #[must_use]
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            io_lock: Mutex::new(()),
+        }
+    }
+
+    /// 在指定更新工作目录（`updates_dir`）下构造默认高水位线存储。
+    #[must_use]
+    pub fn in_updates_dir(updates_dir: &Path) -> Self {
+        Self::new(updates_dir.join(DISCOVERY_HIGH_WATER_MARK_FILE_NAME))
+    }
+
+    /// 返回底层持久化文件路径。
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// 查询指定仓库已记录的最高 `sequence`（不存在时返回 `Ok(None)`）。
+    pub fn get(&self, repo: &str) -> UpdaterResult<Option<u64>> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let payload = self.load_locked()?;
+        let key = normalize_repo_key(repo);
+        Ok(payload.repos.get(&key).copied())
+    }
+
+    /// 校验并推进指定仓库的 `sequence` 高水位线；若 `sequence` 低于已见高水位线则拒绝回放。
+    pub fn record_or_reject_replay(&self, repo: &str, sequence: u64) -> UpdaterResult<u64> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut payload = self.load_locked()?;
+        let key = normalize_repo_key(repo);
+        if let Some(&seen) = payload.repos.get(&key) {
+            if sequence < seen {
+                return Err(UpdaterError::CoreUpdate(UpdateError::Signature(format!(
+                    "channel index replay rollback rejected for `{key}`: high-water sequence is {seen}, received {sequence}"
+                ))));
+            }
+            if sequence == seen {
+                return Ok(seen);
+            }
+        }
+        payload.schema_version = HIGH_WATER_STORE_SCHEMA_VERSION;
+        payload.repos.insert(key, sequence);
+        self.save_locked(&payload)?;
+        Ok(sequence)
+    }
+
+    /// 显式重置单个仓库的高水位线（维护接口，绝不静默调用）。
+    pub fn reset_repo(&self, repo: &str) -> UpdaterResult<bool> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut payload = self.load_locked()?;
+        let key = normalize_repo_key(repo);
+        let removed = payload.repos.remove(&key).is_some();
+        if removed {
+            payload.schema_version = HIGH_WATER_STORE_SCHEMA_VERSION;
+            self.save_locked(&payload)?;
+        }
+        Ok(removed)
+    }
+
+    /// 显式清空全部仓库的高水位线（维护接口，绝不静默调用）。
+    pub fn reset_all(&self) -> UpdaterResult<()> {
+        let _guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let payload = HighWaterStorePayload {
+            schema_version: HIGH_WATER_STORE_SCHEMA_VERSION,
+            repos: BTreeMap::new(),
+        };
+        self.save_locked(&payload)
+    }
+
+    fn load_locked(&self) -> UpdaterResult<HighWaterStorePayload> {
+        if !self.path.exists() {
+            return Ok(HighWaterStorePayload {
+                schema_version: HIGH_WATER_STORE_SCHEMA_VERSION,
+                repos: BTreeMap::new(),
+            });
+        }
+        let raw = fs::read_to_string(&self.path)?;
+        let payload: HighWaterStorePayload = serde_json::from_str(&raw).map_err(|err| {
+            UpdaterError::InvalidConfig(format!(
+                "corrupted discovery high-water store `{}`: {err}",
+                self.path.display()
+            ))
+        })?;
+        if payload.schema_version != HIGH_WATER_STORE_SCHEMA_VERSION {
+            return Err(UpdaterError::InvalidConfig(format!(
+                "unsupported discovery high-water store schema_version {}, expected {HIGH_WATER_STORE_SCHEMA_VERSION}",
+                payload.schema_version
+            )));
+        }
+        Ok(payload)
+    }
+
+    fn save_locked(&self, payload: &HighWaterStorePayload) -> UpdaterResult<()> {
+        let json = serde_json::to_vec_pretty(payload).map_err(|err| {
+            UpdaterError::InvalidConfig(format!(
+                "failed to serialize discovery high-water store: {err}"
+            ))
+        })?;
+        write_file_atomic_private(&self.path, &json)
+    }
+}
+
+/// 多途径并发/回退发现参数。
+#[derive(Clone)]
+pub struct MultiSourceDiscoveryOptions {
+    /// 目标仓库标识（`owner/repo`）。
+    pub repo: String,
+    /// 目标发布通道（`Stable` 或 `Preview`）。
+    pub channel: ReleaseChannel,
+    /// 目标平台标识（如 `linux-x64`、`windows-x64`）。
+    pub target_platform: String,
+    /// 当前已安装版本号（用于过滤不高于当前版本的候选）。
+    pub current_version: Option<String>,
+    /// 宿主配置的自定义静态通道索引 URL 列表（走镜像池 + 直连）。
+    pub channel_index_urls: Vec<String>,
+    /// 可选仓库默认静态通道索引 URL 覆写（便于本地回环集成测试）。
+    pub default_channel_index_url_override: Option<String>,
+    /// 可选 `Stable` 通道最新平台清单兜底 URL 覆写（便于本地回环集成测试）。
+    pub latest_manifest_url_override: Option<String>,
+    /// 可选 GitHub Releases REST API URL 覆写（便于本地回环集成测试）。
+    pub api_url_override: Option<String>,
+    /// 可选 Ed25519 验签器；配置后静态索引与 `latest` 平台清单兜底强制验签。
+    pub signature_verifier: Option<Arc<dyn ManifestSignatureVerifier + Send + Sync>>,
+    /// 可选本地持久化高水位线存储（按仓库标识隔离）。
+    pub high_water_store: Option<Arc<DiscoveryHighWaterStore>>,
+    /// 首条合法静态通道索引到达后的短聚合等待窗口。
+    pub aggregation_window: Duration,
+    /// 可选取消令牌。
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+}
+
+impl std::fmt::Debug for MultiSourceDiscoveryOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MultiSourceDiscoveryOptions")
+            .field("repo", &self.repo)
+            .field("channel", &self.channel)
+            .field("target_platform", &self.target_platform)
+            .field("current_version", &self.current_version)
+            .field("channel_index_urls", &self.channel_index_urls)
+            .field("has_signature_verifier", &self.signature_verifier.is_some())
+            .field("has_high_water_store", &self.high_water_store.is_some())
+            .field("aggregation_window", &self.aggregation_window)
+            .finish()
+    }
+}
+
+impl MultiSourceDiscoveryOptions {
+    /// 使用推荐默认聚合窗口构造多途径发现配置。
+    #[must_use]
+    pub fn new(
+        repo: impl Into<String>,
+        channel: ReleaseChannel,
+        target_platform: impl Into<String>,
+        current_version: Option<String>,
+    ) -> Self {
+        Self {
+            repo: repo.into(),
+            channel,
+            target_platform: target_platform.into(),
+            current_version,
+            channel_index_urls: Vec::new(),
+            default_channel_index_url_override: None,
+            latest_manifest_url_override: None,
+            api_url_override: None,
+            signature_verifier: None,
+            high_water_store: None,
+            aggregation_window: Duration::from_millis(DEFAULT_DISCOVERY_AGGREGATION_WINDOW_MS),
+            cancel_flag: None,
+        }
+    }
+}
+
+/// 按多途径仲裁策略执行版本发现（使用进程级共享 `ETag` 缓存）。
+pub fn discover_release_multi_source(
+    client: &MirrorHttpClient,
+    options: &MultiSourceDiscoveryOptions,
+) -> UpdaterResult<Option<DiscoveredRelease>> {
+    discover_release_multi_source_with_cache(client, options, shared_release_discovery_cache())
+}
+
+/// 按多途径仲裁策略执行版本发现（支持注入自定义 `ETag` 缓存，便于离线测试）。
+///
+/// 发现顺序与仲裁规则：
+/// 1. 若配置了 `signature_verifier`，并发查询 `channel_index_urls` 与仓库默认固定静态索引资产；
+///    首条合法索引返回后开启 `aggregation_window` 短聚合窗口，按最高 `sequence` / `SemVer` 胜出，
+///    再经高水位线拒绝回放降级；
+/// 2. 若静态索引未命中且通道为 `Stable` 且配置了 `signature_verifier`，经镜像池拉取
+///    `releases/latest/download/update-manifest-{platform}.json` 并强制验签作为无 API 兜底；
+/// 3. 最终回退到直连 GitHub Releases REST API（带 `ETag` 缓存，异常响应绝不入缓存）；
+/// 4. 若全部途径均失败，按 `回放/签名 > SuspectedHijack > RateLimited > 404 > 网络/离线` 优先级返回结构化错误。
+pub fn discover_release_multi_source_with_cache(
+    client: &MirrorHttpClient,
+    options: &MultiSourceDiscoveryOptions,
+    api_cache: &ReleaseDiscoveryCache,
+) -> UpdaterResult<Option<DiscoveredRelease>> {
+    let repo = options.repo.trim().trim_matches('/');
+    if repo.is_empty() {
+        return Err(UpdaterError::InvalidConfig(String::from(
+            "discovery repo must not be empty",
+        )));
+    }
+    let normalized_repo = normalize_repo_key(repo);
+    let mut errors: Vec<UpdaterError> = Vec::new();
+
+    // 途径 1：并发查询签名的静态通道索引（自定义 URL + 仓库默认固定资产）
+    if let Some(ref verifier) = options.signature_verifier {
+        let index_urls = build_dedup_channel_index_urls(repo, options);
+        if !index_urls.is_empty() {
+            let (winners, idx_errors) = fetch_and_verify_channel_indices_concurrently(
+                client,
+                &index_urls,
+                &normalized_repo,
+                verifier.as_ref(),
+                options.aggregation_window,
+                options.cancel_flag.as_ref(),
+            );
+            errors.extend(idx_errors);
+
+            if let Some(best) = select_winning_channel_index(winners, options.channel) {
+                // 高水位线防冻结回放校验：一旦低于本地已见最高 sequence 立即 Fail-Closed 终止
+                if let Some(ref store) = options.high_water_store {
+                    store.record_or_reject_replay(repo, best.sequence)?;
+                }
+                return resolve_discovered_from_channel_index(
+                    repo,
+                    &best,
+                    options.channel,
+                    &options.target_platform,
+                    options.current_version.as_deref(),
+                );
+            }
+        }
+    }
+
+    // 途径 2：Stable 通道无 API 兜底（经镜像池拉取最新平台签名清单）
+    if options.channel == ReleaseChannel::Stable
+        && let Some(ref verifier) = options.signature_verifier
+    {
+        let latest_url = options
+            .latest_manifest_url_override
+            .clone()
+            .unwrap_or_else(|| {
+                github_latest_platform_manifest_url(repo, &options.target_platform)
+            });
+        match fetch_and_verify_latest_platform_manifest(
+            client,
+            &latest_url,
+            repo,
+            &options.target_platform,
+            options.current_version.as_deref(),
+            verifier.as_ref(),
+            options.cancel_flag.clone(),
+        ) {
+            Ok(result) => return Ok(result),
+            Err(err) => errors.push(err),
+        }
+    }
+
+    // 途径 3：GitHub Releases REST API（直连 + ETag 最终兜底）
+    let api_url = options
+        .api_url_override
+        .clone()
+        .unwrap_or_else(|| github_releases_api_url(repo));
+    match discover_github_release_from_api_url(
+        client,
+        &api_url,
+        repo,
+        options.channel,
+        &options.target_platform,
+        options.current_version.as_deref(),
+        api_cache,
+        options.cancel_flag.clone(),
+    ) {
+        Ok(result) => Ok(result),
+        Err(err) => {
+            errors.push(err);
+            Err(select_highest_priority_discovery_error(errors))
+        }
+    }
 }
 
 /// 通过 [`MirrorHttpClient`] 查询 GitHub Releases API（使用进程级 `ETag` 缓存）并筛选资产就绪的最高版本。
@@ -215,6 +595,9 @@ pub fn discover_github_release(
 }
 
 /// 从指定 Releases API URL 执行发现（便于注入自定义缓存与本地回环测试服务）。
+///
+/// 404 精确语义：当 API 发现端点本身返回 HTTP 404 时显式返回 `Err`，不再静默吞并；
+/// 仅当 API 响应解析成功且确认目标版本尚无当前平台清单资产（发版窗口期）或已最新时返回 `Ok(None)`。
 #[expect(
     clippy::too_many_arguments,
     reason = "explicit API URL and cache injection seam for deterministic loopback testing"
@@ -229,12 +612,10 @@ pub fn discover_github_release_from_api_url(
     cache: &ReleaseDiscoveryCache,
     cancel_flag: Option<Arc<AtomicBool>>,
 ) -> UpdaterResult<Option<DiscoveredRelease>> {
-    // 严格禁止对 GitHub API 启用 github.com 下载镜像重写
-    let mut opts = MirrorRequestOptions {
-        allow_mirror: false,
-        cancel_flag,
-        ..MirrorRequestOptions::default()
-    };
+    // 严格禁止对 GitHub API 启用 github.com 下载镜像重写，并启用短超时与 JSON 内容哨兵
+    let mut opts = MirrorRequestOptions::discovery_read_only(ExpectedContentKind::Json);
+    opts.allow_mirror = false;
+    opts.cancel_flag = cancel_flag;
     opts.headers.insert(
         ACCEPT,
         HeaderValue::from_static("application/vnd.github+json"),
@@ -251,12 +632,7 @@ pub fn discover_github_release_from_api_url(
         opts.headers.insert(IF_NONE_MATCH, val);
     }
 
-    let resp = match client.get_bytes(api_url, &opts, None) {
-        Ok(resp) => resp,
-        // 仓库尚无 Release 或接口返回 404 时静默视为无可用更新
-        Err(err) if err.is_not_found() => return Ok(None),
-        Err(err) => return Err(err),
-    };
+    let resp = client.get_bytes(api_url, &opts, None)?;
 
     let (releases, from_etag_cache) = if resp.status_code == 304 {
         let Some(entry) = cached else {
@@ -269,6 +645,7 @@ pub fn discover_github_release_from_api_url(
                 "GitHub releases API response is not valid UTF-8: {err}"
             )))
         })?;
+        // 仅在 JSON 严格解析成功后才允许写入 ETag 缓存，严禁缓存异常/HTML/空响应
         let parsed = parse_github_releases_json(repo, &text).map_err(UpdaterError::CoreUpdate)?;
         if let Some(etag) = resp.etag {
             cache.insert(api_url.to_string(), etag, parsed.clone());
@@ -287,6 +664,274 @@ pub fn discover_github_release_from_api_url(
         item.from_etag_cache = from_etag_cache;
     }
     Ok(discovered)
+}
+
+fn normalize_repo_key(repo: &str) -> String {
+    repo.trim().trim_matches('/').to_ascii_lowercase()
+}
+
+fn build_dedup_channel_index_urls(repo: &str, options: &MultiSourceDiscoveryOptions) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut urls = Vec::new();
+    for raw in &options.channel_index_urls {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            urls.push(trimmed.to_string());
+        }
+    }
+    let default_url = options
+        .default_channel_index_url_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| github_default_channel_index_url(repo), str::to_string);
+    if seen.insert(default_url.clone()) {
+        urls.push(default_url);
+    }
+    urls
+}
+
+fn fetch_and_verify_channel_indices_concurrently(
+    client: &MirrorHttpClient,
+    urls: &[String],
+    expected_repo_key: &str,
+    verifier: &(dyn ManifestSignatureVerifier + Send + Sync),
+    aggregation_window: Duration,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+) -> (Vec<ChannelIndex>, Vec<UpdaterError>) {
+    let total = urls.len();
+    let (tx, rx) = mpsc::channel::<UpdaterResult<ChannelIndex>>();
+    let mut valid = Vec::new();
+    let mut errors = Vec::new();
+
+    std::thread::scope(|scope| {
+        for url in urls {
+            let tx_clone = tx.clone();
+            let cancel_clone = cancel_flag.cloned();
+            let url_ref = url.as_str();
+            scope.spawn(move || {
+                let res = (|| -> UpdaterResult<ChannelIndex> {
+                    let mut opts =
+                        MirrorRequestOptions::discovery_read_only(ExpectedContentKind::Json);
+                    opts.cancel_flag = cancel_clone;
+                    let resp = client.get_bytes(url_ref, &opts, None)?;
+                    let text = String::from_utf8(resp.bytes).map_err(|err| {
+                        UpdaterError::CoreUpdate(UpdateError::InvalidManifest(format!(
+                            "channel index response is not valid UTF-8: {err}"
+                        )))
+                    })?;
+                    let index = parse_and_verify_channel_index(&text, verifier)?;
+                    let actual_repo = normalize_repo_key(&index.repo);
+                    if actual_repo != expected_repo_key {
+                        return Err(UpdaterError::CoreUpdate(UpdateError::Signature(format!(
+                            "channel index repo mismatch: expected `{expected_repo_key}`, got `{actual_repo}`"
+                        ))));
+                    }
+                    Ok(index)
+                })();
+                let _ = tx_clone.send(res);
+            });
+        }
+        drop(tx);
+
+        let mut received = 0usize;
+        let mut deadline: Option<Instant> = None;
+        while received < total {
+            let recv_result = match deadline {
+                None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        break;
+                    }
+                    rx.recv_timeout(dl.saturating_duration_since(now))
+                }
+            };
+            match recv_result {
+                Ok(Ok(idx)) => {
+                    received += 1;
+                    if deadline.is_none() {
+                        deadline = Some(Instant::now() + aggregation_window);
+                    }
+                    valid.push(idx);
+                }
+                Ok(Err(err)) => {
+                    received += 1;
+                    errors.push(err);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
+                    break;
+                }
+            }
+        }
+    });
+
+    (valid, errors)
+}
+
+fn select_winning_channel_index(
+    indices: Vec<ChannelIndex>,
+    channel: ReleaseChannel,
+) -> Option<ChannelIndex> {
+    indices.into_iter().max_by(|a, b| {
+        a.sequence.cmp(&b.sequence).then_with(|| {
+            let va = channel_entry_semver(a.channel(channel));
+            let vb = channel_entry_semver(b.channel(channel));
+            va.cmp(&vb)
+        })
+    })
+}
+
+fn channel_entry_semver(entry: Option<&ChannelEntry>) -> Option<SemVer> {
+    entry.and_then(|e| e.semver().ok())
+}
+
+fn resolve_discovered_from_channel_index(
+    repo: &str,
+    index: &ChannelIndex,
+    channel: ReleaseChannel,
+    target_platform: &str,
+    current_version: Option<&str>,
+) -> UpdaterResult<Option<DiscoveredRelease>> {
+    let Some(entry) = index.channel(channel) else {
+        return Ok(None);
+    };
+    let target_semver = entry.semver()?;
+    if let Some(current_raw) = current_version {
+        let current_semver = SemVer::parse(current_raw)?;
+        let policy = VersionPolicy {
+            channel,
+            allow_downgrade: false,
+            allow_reinstall: false,
+        };
+        if !policy.should_update(&current_semver, &target_semver) {
+            return Ok(None);
+        }
+    }
+
+    // 404 精确语义：已通过签名索引确认目标版本存在，但当前平台清单尚未就绪（发版窗口期）-> 静默返回 UpToDate
+    let Some(asset) = entry.find_platform_asset(target_platform) else {
+        return Ok(None);
+    };
+
+    let manifest_asset_name = platform_manifest_asset_name(target_platform);
+    let asset_base_url = asset
+        .asset_base_url
+        .clone()
+        .unwrap_or_else(|| github_release_download_base_url(repo, &entry.tag));
+    let release_url = entry
+        .release_url
+        .clone()
+        .unwrap_or_else(|| format!("https://github.com/{repo}/releases/tag/{}", entry.tag));
+
+    Ok(Some(DiscoveredRelease {
+        tag: entry.tag.clone(),
+        version: target_semver,
+        prerelease: entry.prerelease,
+        asset_base_url,
+        release_url,
+        manifest_asset_name,
+        manifest_url: asset.manifest_url.clone(),
+        from_etag_cache: false,
+        source: DiscoverySource::ChannelIndex,
+        index_sequence: Some(index.sequence),
+        manifest_sha256: asset.manifest_sha256.clone(),
+    }))
+}
+
+fn fetch_and_verify_latest_platform_manifest(
+    client: &MirrorHttpClient,
+    latest_manifest_url: &str,
+    repo: &str,
+    target_platform: &str,
+    current_version: Option<&str>,
+    verifier: &dyn ManifestSignatureVerifier,
+    cancel_flag: Option<Arc<AtomicBool>>,
+) -> UpdaterResult<Option<DiscoveredRelease>> {
+    let mut opts = MirrorRequestOptions::discovery_read_only(ExpectedContentKind::Json);
+    opts.cancel_flag = cancel_flag;
+    let resp = client.get_bytes(latest_manifest_url, &opts, None)?;
+    let text = String::from_utf8(resp.bytes).map_err(|err| {
+        UpdaterError::CoreUpdate(UpdateError::InvalidManifest(format!(
+            "latest platform manifest is not valid UTF-8: {err}"
+        )))
+    })?;
+    let manifest = UpdateManifest::from_json(&text)?;
+    manifest.validate()?;
+    manifest.verify_signature(verifier)?;
+
+    let target_semver = SemVer::parse(&manifest.version)?;
+    if target_semver.is_prerelease() || manifest.channel.eq_ignore_ascii_case("preview") {
+        return Err(UpdaterError::CoreUpdate(UpdateError::InvalidManifest(
+            format!(
+                "stable latest manifest fallback rejected prerelease version `{}`",
+                manifest.version
+            ),
+        )));
+    }
+    if let Some(current_raw) = current_version {
+        let current_semver = SemVer::parse(current_raw)?;
+        let policy = VersionPolicy {
+            channel: ReleaseChannel::Stable,
+            allow_downgrade: false,
+            allow_reinstall: false,
+        };
+        if !policy.should_update(&current_semver, &target_semver) {
+            return Ok(None);
+        }
+    }
+
+    let tag = format!("v{}", manifest.version);
+    let asset_base_url = github_release_download_base_url(repo, &tag);
+    let manifest_asset_name = platform_manifest_asset_name(target_platform);
+    let release_url = format!("https://github.com/{repo}/releases/tag/{tag}");
+
+    Ok(Some(DiscoveredRelease {
+        tag,
+        version: target_semver,
+        prerelease: false,
+        asset_base_url,
+        release_url,
+        manifest_asset_name,
+        manifest_url: latest_manifest_url.to_string(),
+        from_etag_cache: false,
+        source: DiscoverySource::LatestPlatformManifest,
+        index_sequence: None,
+        manifest_sha256: None,
+    }))
+}
+
+fn select_highest_priority_discovery_error(mut errors: Vec<UpdaterError>) -> UpdaterError {
+    if errors.is_empty() {
+        return UpdaterError::network("all release discovery sources failed", None);
+    }
+    let best_idx = errors
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, err)| discovery_error_priority(err))
+        .map_or(0, |(idx, _)| idx);
+    errors.swap_remove(best_idx)
+}
+
+const fn discovery_error_priority(err: &UpdaterError) -> u8 {
+    match err {
+        UpdaterError::CoreUpdate(UpdateError::Signature(_)) => 60,
+        UpdaterError::SuspectedHijack { .. } => 50,
+        UpdaterError::RateLimited { .. } => 40,
+        UpdaterError::Network {
+            status_code: Some(429),
+            ..
+        } => 40,
+        UpdaterError::Network {
+            status_code: Some(404),
+            ..
+        } => 30,
+        UpdaterError::Network {
+            is_network_related: true,
+            ..
+        } => 20,
+        _ => 10,
+    }
 }
 
 #[cfg(test)]

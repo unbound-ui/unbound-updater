@@ -130,6 +130,24 @@ impl UpdaterError {
         )
     }
 
+    /// 判断错误是否属于安全或完整性错误（严禁回退至未签名整包兜底）。
+    #[must_use]
+    pub const fn is_security_or_integrity_error(&self) -> bool {
+        matches!(
+            self,
+            Self::SuspectedHijack { .. }
+                | Self::RedirectLoop(_)
+                | Self::CoreUpdate(
+                    UpdateError::Signature(_)
+                        | UpdateError::ChecksumMismatch { .. }
+                        | UpdateError::MissingChecksum(_)
+                        | UpdateError::UnsafePath(_)
+                        | UpdateError::InvalidManifest(_)
+                        | UpdateError::InvalidVersion(_)
+                )
+        )
+    }
+
     /// 返回底层 HTTP 状态码（若有）。
     #[must_use]
     pub const fn http_status_code(&self) -> Option<u16> {

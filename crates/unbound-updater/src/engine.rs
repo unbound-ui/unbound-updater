@@ -22,13 +22,15 @@ use std::time::Instant;
 
 use unbound_updater_core::{
     ArchiveExtractor, DEFAULT_MAX_OUTPUT_BYTES, ManifestSignatureVerifier, PlanAction,
-    ReleaseChannel, SystemArchiveExtractor, UpdateError, UpdateManifest, UpdatePlan, apply_delta,
-    decompress_bytes, is_safe_relative_path, parse_github_releases_json, plan_update, sha256_hex,
-    verify_sha256,
+    ReleaseChannel, SemVer, SystemArchiveExtractor, UpdateError, UpdateManifest, UpdatePlan,
+    apply_delta, decompress_bytes, is_safe_relative_path, parse_github_releases_json, plan_update,
+    sha256_hex, verify_sha256,
 };
 
 use crate::discovery::{
-    DiscoveredRelease, discover_github_release as discover_github_release_via_client,
+    DiscoveredRelease, DiscoveryHighWaterStore, MultiSourceDiscoveryOptions,
+    discover_github_release as discover_github_release_via_client,
+    discover_release_multi_source as discover_release_multi_source_via_client,
     github_releases_api_url, select_ready_release_for_platform,
 };
 
@@ -180,23 +182,36 @@ pub trait ArtifactFetcher: Send + Sync {
         cancel_flag: Option<Arc<AtomicBool>>,
     ) -> UpdaterResult<Option<DiscoveredRelease>> {
         let api_url = github_releases_api_url(repo);
-        let resp = match self.fetch_bytes(&api_url, cancel_flag, None) {
-            Ok(resp) => resp,
-            Err(err) if err.is_not_found() => return Ok(None),
-            Err(err) => return Err(err),
-        };
+        let resp = self.fetch_bytes(&api_url, cancel_flag, None)?;
         let raw_json = String::from_utf8(resp.bytes).map_err(|err| {
             UpdaterError::CoreUpdate(UpdateError::InvalidManifest(format!(
                 "GitHub releases response is not valid UTF-8: {err}"
             )))
         })?;
-        let releases = parse_github_releases_json(repo, &raw_json);
+        let releases = parse_github_releases_json(repo, &raw_json).map_err(UpdaterError::CoreUpdate)?;
         select_ready_release_for_platform(
             repo,
             &releases,
             channel,
             target_platform,
             current_version,
+        )
+    }
+
+    /// 按多途径仲裁策略发现可用版本。
+    ///
+    /// 默认实现回退到 [`Self::discover_github_release`]（兼容既有测试桩）；
+    /// 生产实现 [`MirrorArtifactFetcher`] 会并发查询静态通道索引、`Stable` 最新清单兜底与 GitHub API。
+    fn discover_release_multi_source(
+        &self,
+        options: &MultiSourceDiscoveryOptions,
+    ) -> UpdaterResult<Option<DiscoveredRelease>> {
+        self.discover_github_release(
+            &options.repo,
+            options.channel,
+            &options.target_platform,
+            options.current_version.as_deref(),
+            options.cancel_flag.clone(),
         )
     }
 }
@@ -267,6 +282,13 @@ impl ArtifactFetcher for MirrorArtifactFetcher {
             current_version,
             cancel_flag,
         )
+    }
+
+    fn discover_release_multi_source(
+        &self,
+        options: &MultiSourceDiscoveryOptions,
+    ) -> UpdaterResult<Option<DiscoveredRelease>> {
+        discover_release_multi_source_via_client(&self.client, options)
     }
 }
 
@@ -376,6 +398,10 @@ pub struct IncrementalUpdateRequest {
     pub github_repo: Option<String>,
     /// 目标发布通道（[`ReleaseChannel::Stable`] 或 [`ReleaseChannel::Preview`]）。
     pub channel: ReleaseChannel,
+    /// 宿主配置的自定义静态通道索引 URL 列表（走镜像池 + 直连，与仓库默认静态索引并发仲裁）。
+    pub channel_index_urls: Vec<String>,
+    /// 可选发现高水位线持久化文件路径（缺省落盘于 `updates_dir/discovery-high-water.json` 并按仓库隔离）。
+    pub discovery_high_water_path: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for IncrementalUpdateRequest {
@@ -386,6 +412,8 @@ impl std::fmt::Debug for IncrementalUpdateRequest {
             .field("manifest_url_override", &self.manifest_url_override)
             .field("github_repo", &self.github_repo)
             .field("channel", &self.channel)
+            .field("channel_index_urls", &self.channel_index_urls)
+            .field("discovery_high_water_path", &self.discovery_high_water_path)
             .field("current_version", &self.current_version)
             .field("app_dir", &self.app_dir)
             .field("updates_dir", &self.updates_dir)
@@ -1159,8 +1187,15 @@ impl UpdateCoordinator {
                 Err(UpdaterError::Cancelled) => Err(UpdaterError::Cancelled),
                 Err(UpdaterError::Paused) => Err(UpdaterError::Paused),
                 Err(manifest_err) => {
-                    // 仅当增量清单不可用且配置了整包兜底时才回退整包
-                    if let Some(ref fallback) = req.full_package_fallback {
+                    // 安全与完整性错误（验签失败、版本降级、哈希不匹配、疑似劫持、非法清单）
+                    // 一律 Fail-Closed，严禁回退至未签名的整包兜底。
+                    if manifest_err.is_security_or_integrity_error() {
+                        return Err(manifest_err);
+                    }
+                    // 仅当明确非安全错误（远端无增量清单 HTTP 404）且配置了整包兜底时才回退整包
+                    if manifest_err.is_not_found()
+                        && let Some(ref fallback) = req.full_package_fallback
+                    {
                         self.stage_from_full_package(
                             fetcher, extractor, req, fallback, capability, &handle,
                         )
@@ -1485,6 +1520,9 @@ impl UpdateCoordinator {
                                                 Err(UpdaterError::Cancelled)
                                             }
                                             Err(UpdaterError::Paused) => Err(UpdaterError::Paused),
+                                            Err(err @ UpdaterError::SuspectedHijack { .. }) => {
+                                                Err(err)
+                                            }
                                             Err(_) => {
                                                 // 差分失败自动降级单文件归档下载（仍走持久化缓存与断点续传）
                                                 per_file_bytes_ref[slot]
@@ -2242,19 +2280,30 @@ fn resolve_request_via_discovery(
         return Ok(Some(req.clone()));
     };
 
-    let Some(discovered) = fetcher.discover_github_release(
+    let high_water_store = req
+        .discovery_high_water_path
+        .clone()
+        .map(DiscoveryHighWaterStore::new)
+        .unwrap_or_else(|| DiscoveryHighWaterStore::in_updates_dir(&req.updates_dir));
+
+    let mut options = MultiSourceDiscoveryOptions::new(
         repo,
         req.channel,
         &req.target_platform,
-        Some(&req.current_version),
-        Some(Arc::clone(&handle.cancel_flag)),
-    )?
-    else {
+        Some(req.current_version.clone()),
+    );
+    options.channel_index_urls = req.channel_index_urls.clone();
+    options.signature_verifier = req.signature_verifier.clone();
+    options.high_water_store = Some(Arc::new(high_water_store));
+    options.cancel_flag = Some(Arc::clone(&handle.cancel_flag));
+
+    let Some(discovered) = fetcher.discover_release_multi_source(&options)? else {
         return Ok(None);
     };
 
     let mut resolved = req.clone();
     resolved.asset_base_url = discovered.asset_base_url;
+    resolved.manifest_url_override = Some(discovered.manifest_url);
     Ok(Some(resolved))
 }
 
@@ -2293,6 +2342,19 @@ fn fetch_and_verify_manifest(
     manifest.validate()?;
     if let Some(ref verifier) = req.signature_verifier {
         manifest.verify_signature(verifier.as_ref())?;
+    }
+    // 防降级校验：目标清单版本严禁低于当前已安装版本（SemVer）
+    if let (Ok(target), Ok(current)) = (
+        SemVer::parse(&manifest.version),
+        SemVer::parse(&req.current_version),
+    ) && target < current
+    {
+        return Err(UpdaterError::CoreUpdate(UpdateError::InvalidVersion(
+            format!(
+                "manifest version `{}` is a downgrade from current version `{}`",
+                manifest.version, req.current_version
+            ),
+        )));
     }
     Ok(manifest)
 }
@@ -2742,6 +2804,8 @@ mod tests {
             concurrency: None,
             github_repo: None,
             channel: ReleaseChannel::Stable,
+            channel_index_urls: Vec::new(),
+            discovery_high_water_path: None,
         };
 
         let finalized = Arc::new(Mutex::new(Vec::<(u64, JobTerminalState)>::new()));
@@ -2831,6 +2895,8 @@ mod tests {
             concurrency: None,
             github_repo: None,
             channel: ReleaseChannel::Stable,
+            channel_index_urls: Vec::new(),
+            discovery_high_water_path: None,
         };
 
         let coordinator = UpdateCoordinator::default();
@@ -3012,6 +3078,8 @@ mod tests {
             concurrency: None,
             github_repo: None,
             channel: ReleaseChannel::Stable,
+            channel_index_urls: Vec::new(),
+            discovery_high_water_path: None,
         };
 
         let coordinator = UpdateCoordinator::default();
@@ -3098,6 +3166,8 @@ mod tests {
             concurrency: None,
             github_repo: None,
             channel: ReleaseChannel::Stable,
+            channel_index_urls: Vec::new(),
+            discovery_high_water_path: None,
         };
 
         let coordinator = UpdateCoordinator::default();
@@ -3812,6 +3882,8 @@ mod tests {
             concurrency: None,
             github_repo: None,
             channel: ReleaseChannel::Stable,
+            channel_index_urls: Vec::new(),
+            discovery_high_water_path: None,
         };
 
         let coordinator = UpdateCoordinator::default();
@@ -3891,6 +3963,8 @@ mod tests {
             concurrency: None,
             github_repo: None,
             channel: ReleaseChannel::Stable,
+            channel_index_urls: Vec::new(),
+            discovery_high_water_path: None,
         };
 
         let coordinator = UpdateCoordinator::default();
@@ -4117,6 +4191,8 @@ mod tests {
             concurrency: None,
             github_repo: Some(String::from("unbound-ui/demo")),
             channel: ReleaseChannel::Preview,
+            channel_index_urls: Vec::new(),
+            discovery_high_water_path: None,
         };
 
         // 1. Linux 在 Preview 通道遇到 Windows 已发但 Linux 仍在编译 -> 静默返回 UpToDate，绝不报错
@@ -4190,6 +4266,8 @@ mod tests {
             concurrency: None,
             github_repo: None,
             channel: ReleaseChannel::Stable,
+            channel_index_urls: Vec::new(),
+            discovery_high_water_path: None,
         };
 
         let coordinator = UpdateCoordinator::default();
