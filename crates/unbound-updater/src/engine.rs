@@ -1401,8 +1401,10 @@ impl UpdateCoordinator {
                 (handle, Some((cached_effective_req, cached_manifest)))
             }
             None => {
-                let handle = self
-                    .try_acquire_slot(|job_id| CoordinatorPhase::Checking { job_id }, on_finalize)?;
+                let handle = self.try_acquire_slot(
+                    |job_id| CoordinatorPhase::Checking { job_id },
+                    on_finalize,
+                )?;
                 self.reporter.report(UpdateProgressSnapshot::new(
                     handle.job_id,
                     UpdateProgressPhase::Checking,

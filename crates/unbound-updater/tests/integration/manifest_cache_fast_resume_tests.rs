@@ -9,9 +9,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{Signer, SigningKey};
-use unbound_updater::core::{
-    ManifestFile, UpdateManifest, sha256_hex,
-};
+use unbound_updater::core::{ManifestFile, SemVer, UpdateManifest, sha256_hex};
 use unbound_updater::{
     ArtifactFetcher, CoordinatorPhase, DEFAULT_MANIFEST_CACHE_TTL, DiscoveredRelease,
     DiscoverySource, DownloadChunkCallback, Ed25519ManifestVerifier, FullPackageFallback,
@@ -237,7 +235,9 @@ impl ArtifactFetcher for StubFetcher {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(url)
                 .cloned()
-                .ok_or_else(|| UpdaterError::http_status(format!("missing stub url: {url}"), 404))?,
+                .ok_or_else(|| {
+                    UpdaterError::http_status(format!("missing stub url: {url}"), 404)
+                })?,
         };
 
         if resp.status_code >= 400 {
@@ -252,6 +252,7 @@ impl ArtifactFetcher for StubFetcher {
             status_code: resp.status_code,
             final_url: url.to_string(),
             active_mirror_name: None,
+            etag: None,
         })
     }
 
@@ -265,7 +266,11 @@ impl ArtifactFetcher for StubFetcher {
                 .discovery_results
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if q.is_empty() { None } else { Some(q.remove(0)) }
+            if q.is_empty() {
+                None
+            } else {
+                Some(q.remove(0))
+            }
         };
         match queued {
             Some(res) => res,
@@ -281,10 +286,14 @@ impl ArtifactFetcher for StubFetcher {
 fn discovered_release(version: &str, base_url: &str, manifest_url: &str) -> DiscoveredRelease {
     DiscoveredRelease {
         tag: format!("v{version}"),
-        version: version.to_string(),
+        version: SemVer::parse(version).expect("valid semver"),
+        prerelease: false,
         asset_base_url: base_url.to_string(),
+        release_url: format!("https://example.invalid/releases/tag/v{version}"),
+        manifest_asset_name: String::from("update-manifest-linux-x64.json"),
         manifest_url: manifest_url.to_string(),
-        source: DiscoverySource::GitHubReleasesApi,
+        from_etag_cache: false,
+        source: DiscoverySource::GitHubApi,
         index_sequence: None,
         manifest_sha256: None,
     }
@@ -696,7 +705,8 @@ fn security_error_is_fail_closed_and_invalidates_cache() {
         Some(&signing_key),
     );
     // 构造未签名的伪造清单触发验签失败
-    let tampered_manifest = build_manifest_json("2.0.0", "linux-x64", asset_url, &asset_bytes, None);
+    let tampered_manifest =
+        build_manifest_json("2.0.0", "linux-x64", asset_url, &asset_bytes, None);
 
     let fetcher = StubFetcher::new(Some(discovered_release(
         "2.0.0",
