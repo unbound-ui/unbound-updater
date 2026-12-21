@@ -4,16 +4,19 @@
 //! `SHA256SUMS.txt` 边界解析、路径穿越拦截、四种 `InstallLayout` 原子替换、
 //! 替换中途失败自动回滚以及历史 `.old` 备份文件清理。
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use unbound_updater_core::{
-    CHECKSUM_MANIFEST_NAME, ChecksumVerifier, ExternalUpdaterSpec, InstallLayout,
-    MemoryArchiveExtractor, MemoryReleaseSource, PlatformTarget, ReleaseAsset, ReleaseChannel,
-    ReleaseMetadata, SemVer, UpdateConfig, UpdateError, UpdaterEngine, VersionPolicy,
-    cleanup_old_backups, extract_tag_from_redirect_url, is_safe_relative_path, normalize_tag,
-    parse_sha256sums, sha256_hex,
+    CHANNEL_INDEX_FILENAME, CHANNEL_INDEX_SCHEMA_VERSION, CHECKSUM_MANIFEST_NAME, ChannelEntry,
+    ChannelIndex, ChannelPlatformAsset, ChecksumVerifier, ExternalUpdaterSpec, InstallLayout,
+    ManifestSignatureVerifier, MemoryArchiveExtractor, MemoryReleaseSource, PlatformTarget,
+    ReleaseAsset, ReleaseChannel, ReleaseMetadata, SemVer, UpdateConfig, UpdateError,
+    UpdateResult, UpdaterEngine, VersionPolicy, cleanup_old_backups,
+    extract_tag_from_redirect_url, is_safe_relative_path, normalize_tag,
+    parse_and_verify_channel_index, parse_github_releases_json, parse_sha256sums, sha256_hex,
 };
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -695,3 +698,296 @@ fn asset_verified_dual_channel_skips_draft_and_unready_platform_releases() {
     assert_eq!(stable_report.latest_tag, "v1.2.0");
     assert!(!stable_report.prerelease);
 }
+
+/// 确定性离线验签测试桩：以载荷 SHA-256 重复两次构成 128 位十六进制测试签名。
+struct Sha256TestVerifier;
+
+impl Sha256TestVerifier {
+    fn sign_hex(payload: &[u8]) -> String {
+        let digest = sha256_hex(payload);
+        format!("{digest}{digest}")
+    }
+}
+
+impl ManifestSignatureVerifier for Sha256TestVerifier {
+    fn verify(&self, canonical_payload: &[u8], signature_hex: &str) -> UpdateResult<()> {
+        let expected = Self::sign_hex(canonical_payload);
+        if signature_hex.trim().eq_ignore_ascii_case(&expected) {
+            Ok(())
+        } else {
+            Err(UpdateError::Signature(String::from("signature mismatch")))
+        }
+    }
+}
+
+fn sample_channel_index() -> ChannelIndex {
+    let mut stable_assets = BTreeMap::new();
+    stable_assets.insert(
+        String::from("linux-x64"),
+        ChannelPlatformAsset {
+            platform: String::from("linux-x64"),
+            manifest_url: String::from(
+                "https://github.com/unbound-ui/demo/releases/download/v1.2.0/update-manifest-linux-x64.json",
+            ),
+            manifest_sha256: Some(sha256_hex(b"stable-linux-manifest")),
+            manifest_size: Some(2048),
+            asset_base_url: Some(String::from(
+                "https://github.com/unbound-ui/demo/releases/download/v1.2.0",
+            )),
+        },
+    );
+
+    let mut preview_assets = BTreeMap::new();
+    preview_assets.insert(
+        String::from("windows-x64"),
+        ChannelPlatformAsset {
+            platform: String::from("windows-x64"),
+            manifest_url: String::from(
+                "https://github.com/unbound-ui/demo/releases/download/v1.3.0-rc.1/update-manifest-windows-x64.json",
+            ),
+            manifest_sha256: Some(sha256_hex(b"preview-win-manifest")),
+            manifest_size: Some(4096),
+            asset_base_url: Some(String::from(
+                "https://github.com/unbound-ui/demo/releases/download/v1.3.0-rc.1",
+            )),
+        },
+    );
+
+    let mut channels = BTreeMap::new();
+    channels.insert(
+        String::from("stable"),
+        ChannelEntry {
+            channel: ReleaseChannel::Stable,
+            tag: String::from("v1.2.0"),
+            version: String::from("1.2.0"),
+            prerelease: false,
+            published_at: Some(String::from("2026-12-01T00:00:00Z")),
+            release_url: Some(String::from(
+                "https://github.com/unbound-ui/demo/releases/tag/v1.2.0",
+            )),
+            assets: stable_assets,
+        },
+    );
+    channels.insert(
+        String::from("preview"),
+        ChannelEntry {
+            channel: ReleaseChannel::Preview,
+            tag: String::from("v1.3.0-rc.1"),
+            version: String::from("1.3.0-rc.1"),
+            prerelease: true,
+            published_at: Some(String::from("2026-12-10T00:00:00Z")),
+            release_url: Some(String::from(
+                "https://github.com/unbound-ui/demo/releases/tag/v1.3.0-rc.1",
+            )),
+            assets: preview_assets,
+        },
+    );
+
+    ChannelIndex {
+        schema_version: CHANNEL_INDEX_SCHEMA_VERSION,
+        repo: String::from("unbound-ui/demo"),
+        sequence: 42,
+        generated_at: String::from("2026-12-20T00:00:00Z"),
+        channels,
+        signature_ed25519_hex: None,
+    }
+}
+
+#[test]
+fn channel_index_roundtrips_and_verifies_canonical_signature() {
+    assert_eq!(CHANNEL_INDEX_FILENAME, "update-channels.json");
+    let mut index = sample_channel_index();
+    let payload = index.canonical_signing_bytes();
+    index.signature_ed25519_hex = Some(Sha256TestVerifier::sign_hex(&payload));
+
+    let json = index.to_json_pretty();
+    let verified =
+        parse_and_verify_channel_index(&json, &Sha256TestVerifier).expect("verify channel index");
+    assert_eq!(verified, index);
+    assert_eq!(verified.canonical_signing_bytes(), payload);
+    assert_eq!(verified.stable().expect("stable").tag, "v1.2.0");
+    assert_eq!(verified.preview().expect("preview").tag, "v1.3.0-rc.1");
+    assert!(
+        verified
+            .stable()
+            .expect("stable")
+            .find_platform_asset("linux-x64")
+            .is_some()
+    );
+    assert_eq!(
+        verified
+            .preview()
+            .expect("preview")
+            .semver()
+            .expect("preview semver")
+            .to_version_string(),
+        "1.3.0-rc.1"
+    );
+}
+
+#[test]
+fn channel_index_rejects_tampered_missing_and_invalid_fields() {
+    let mut index = sample_channel_index();
+    let sig = Sha256TestVerifier::sign_hex(&index.canonical_signing_bytes());
+    index.signature_ed25519_hex = Some(sig);
+
+    // 1. 篡改 sequence 字段后验签必须失败
+    let tampered_json = index.to_json_pretty().replace("42", "41");
+    assert!(matches!(
+        parse_and_verify_channel_index(&tampered_json, &Sha256TestVerifier),
+        Err(UpdateError::Signature(_))
+    ));
+
+    // 2. 缺失签名必须 Fail-Closed 拒绝
+    let unsigned_json = sample_channel_index().to_json_pretty();
+    assert!(matches!(
+        parse_and_verify_channel_index(&unsigned_json, &Sha256TestVerifier),
+        Err(UpdateError::Signature(_))
+    ));
+
+    // 3. 签名格式非法必须拒绝
+    let bad_sig_json = index
+        .to_json_pretty()
+        .replace(index.signature_ed25519_hex.as_deref().unwrap(), "not-hex");
+    assert!(matches!(
+        ChannelIndex::from_json(&bad_sig_json),
+        Err(UpdateError::Signature(_))
+    ));
+
+    // 4. HTML 与非 JSON 必须拒绝
+    assert!(matches!(
+        ChannelIndex::from_json("<!DOCTYPE html><html><body>blocked</body></html>"),
+        Err(UpdateError::InvalidManifest(_))
+    ));
+    assert!(matches!(
+        ChannelIndex::from_json("plain text gateway error"),
+        Err(UpdateError::InvalidManifest(_))
+    ));
+
+    // 5. 缺少必填字段（sequence / repo / generated_at / channels / manifest_url）必须拒绝
+    let missing_sequence = r#"{
+        "schema_version": 1,
+        "repo": "unbound-ui/demo",
+        "generated_at": "2026-12-20T00:00:00Z",
+        "channels": {}
+    }"#;
+    assert!(matches!(
+        ChannelIndex::from_json(missing_sequence),
+        Err(UpdateError::InvalidManifest(_))
+    ));
+
+    let missing_manifest_url = r#"{
+        "schema_version": 1,
+        "repo": "unbound-ui/demo",
+        "sequence": 1,
+        "generated_at": "2026-12-20T00:00:00Z",
+        "channels": {
+            "stable": {
+                "tag": "v1.0.0",
+                "version": "1.0.0",
+                "prerelease": false,
+                "assets": {
+                    "linux-x64": {}
+                }
+            }
+        }
+    }"#;
+    assert!(matches!(
+        ChannelIndex::from_json(missing_manifest_url),
+        Err(UpdateError::InvalidManifest(_))
+    ));
+
+    // 6. stable 通道不允许预发布版本
+    let prerelease_in_stable = r#"{
+        "schema_version": 1,
+        "repo": "unbound-ui/demo",
+        "sequence": 2,
+        "generated_at": "2026-12-20T00:00:00Z",
+        "channels": {
+            "stable": {
+                "tag": "v1.1.0-rc.1",
+                "version": "1.1.0-rc.1",
+                "prerelease": true,
+                "assets": {}
+            }
+        }
+    }"#;
+    assert!(matches!(
+        ChannelIndex::from_json(prerelease_in_stable),
+        Err(UpdateError::InvalidManifest(_))
+    ));
+
+    // 7. 未知 schema_version 与非法 SHA-256 摘要必须拒绝
+    let bad_schema = r#"{
+        "schema_version": 99,
+        "repo": "unbound-ui/demo",
+        "sequence": 1,
+        "generated_at": "2026-12-20T00:00:00Z",
+        "channels": {}
+    }"#;
+    assert!(matches!(
+        ChannelIndex::from_json(bad_schema),
+        Err(UpdateError::InvalidManifest(_))
+    ));
+
+    let bad_sha = r#"{
+        "schema_version": 1,
+        "repo": "unbound-ui/demo",
+        "sequence": 1,
+        "generated_at": "2026-12-20T00:00:00Z",
+        "channels": {
+            "stable": {
+                "tag": "v1.0.0",
+                "version": "1.0.0",
+                "prerelease": false,
+                "assets": {
+                    "linux-x64": {
+                        "manifest_url": "https://example.com/update-manifest-linux-x64.json",
+                        "manifest_sha256": "deadbeef"
+                    }
+                }
+            }
+        }
+    }"#;
+    assert!(matches!(
+        ChannelIndex::from_json(bad_sha),
+        Err(UpdateError::InvalidManifest(_))
+    ));
+}
+
+#[test]
+fn releases_json_parser_surfaces_explicit_errors_for_invalid_payloads() {
+    let valid = r#"[
+        {
+            "tag_name": "v1.0.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": []
+        }
+    ]"#;
+    let parsed = parse_github_releases_json("unbound-ui/demo", valid).expect("valid releases");
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].tag, "v1.0.0");
+
+    assert!(
+        parse_github_releases_json("unbound-ui/demo", "[]")
+            .expect("empty releases array")
+            .is_empty()
+    );
+    assert!(matches!(
+        parse_github_releases_json("unbound-ui/demo", "<html>error</html>"),
+        Err(UpdateError::InvalidManifest(_))
+    ));
+    assert!(matches!(
+        parse_github_releases_json("unbound-ui/demo", "not json"),
+        Err(UpdateError::InvalidManifest(_))
+    ));
+    assert!(matches!(
+        parse_github_releases_json(
+            "unbound-ui/demo",
+            r#"{"message":"API rate limit exceeded"}"#
+        ),
+        Err(UpdateError::InvalidManifest(_))
+    ));
+}
+

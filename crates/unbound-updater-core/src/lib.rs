@@ -27,6 +27,7 @@
 //! ```
 
 pub mod archive;
+pub mod channel_index;
 pub mod checksum;
 pub mod delta;
 pub mod engine;
@@ -41,6 +42,10 @@ pub mod version;
 pub use archive::{
     ArchiveExtractor, ArchiveFormat, MemoryArchiveExtractor, SystemArchiveExtractor,
     is_safe_relative_path, sanitize_relative_path,
+};
+pub use channel_index::{
+    CHANNEL_INDEX_FILENAME, CHANNEL_INDEX_SCHEMA_VERSION, ChannelEntry, ChannelIndex,
+    ChannelPlatformAsset, parse_and_verify_channel_index,
 };
 pub use checksum::{
     CHECKSUM_MANIFEST_NAME, ChecksumVerifier, parse_sha256sums, sha256_hex, verify_sha256,

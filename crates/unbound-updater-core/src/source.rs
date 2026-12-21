@@ -271,7 +271,7 @@ impl ReleaseSource for GitHubReleaseSource {
         let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=20");
         let bytes = self.download_bytes(&api_url)?;
         let text = String::from_utf8_lossy(&bytes);
-        Ok(parse_github_releases_json(repo, &text))
+        parse_github_releases_json(repo, &text)
     }
 
     fn fetch_latest_release(
@@ -331,10 +331,13 @@ impl ReleaseSource for GitHubReleaseSource {
 /// 仅提取每个顶层发布对象的直接字段 `tag_name`、`prerelease`、`draft` 与 `assets`
 /// （含每条资产的 `name`、`browser_download_url`、`size`），不依赖 `serde_json`，
 /// 且严格按 JSON 嵌套深度扫描，避免被 `body` Markdown 或嵌套 `author`/`uploader` 对象误匹配。
-#[must_use]
-pub fn parse_github_releases_json(repo: &str, json: &str) -> Vec<ReleaseMetadata> {
+///
+/// 若输入为空、HTML 劫持页、非 JSON 文本、API 错误对象（如限流 `{"message": "..."}`）
+/// 或结构损坏/截断的数组，返回显式 [`UpdateError::InvalidManifest`] 错误，绝不静默返回空列表。
+pub fn parse_github_releases_json(repo: &str, json: &str) -> UpdateResult<Vec<ReleaseMetadata>> {
+    let objects = parse_top_level_json_object_array(json)?;
     let mut results = Vec::new();
-    for obj in split_top_level_json_objects(json) {
+    for obj in objects {
         let mut tag_raw: Option<String> = None;
         let mut draft = false;
         let mut prerelease = false;
@@ -372,7 +375,89 @@ pub fn parse_github_releases_json(repo: &str, json: &str) -> Vec<ReleaseMetadata
             results.push(meta.with_assets(assets));
         }
     }
-    results
+    Ok(results)
+}
+
+/// 严格校验输入为顶层 JSON 对象数组（`[{...}, ...]` 或 `[]`），并返回每个顶层对象的原始切片。
+fn parse_top_level_json_object_array(json: &str) -> UpdateResult<Vec<&str>> {
+    let trimmed = json.trim();
+    if trimmed.is_empty() {
+        return Err(UpdateError::InvalidManifest(String::from(
+            "GitHub releases response is empty",
+        )));
+    }
+    if trimmed.starts_with('<') {
+        return Err(UpdateError::InvalidManifest(String::from(
+            "expected JSON array for GitHub releases, got HTML/markup",
+        )));
+    }
+    if trimmed.starts_with('{') {
+        if let Some((_, msg_slice)) = iter_top_level_object_fields(trimmed)
+            .into_iter()
+            .find(|(k, _)| k == "message")
+            && let Some(message) = parse_json_string_value(msg_slice)
+        {
+            return Err(UpdateError::InvalidManifest(format!(
+                "GitHub releases API returned error object: {message}"
+            )));
+        }
+        return Err(UpdateError::InvalidManifest(String::from(
+            "expected JSON array for GitHub releases, got JSON object",
+        )));
+    }
+
+    let bytes = trimmed.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return Err(UpdateError::InvalidManifest(String::from(
+            "expected JSON array for GitHub releases",
+        )));
+    }
+
+    let mut pos = skip_json_ws(bytes, 1);
+    let mut objects = Vec::new();
+    if bytes.get(pos) == Some(&b']') {
+        pos = skip_json_ws(bytes, pos + 1);
+        if pos != bytes.len() {
+            return Err(UpdateError::InvalidManifest(format!(
+                "unexpected trailing content after GitHub releases JSON array at byte {pos}"
+            )));
+        }
+        return Ok(objects);
+    }
+
+    loop {
+        if bytes.get(pos) != Some(&b'{') {
+            return Err(UpdateError::InvalidManifest(format!(
+                "expected release JSON object inside array at byte {pos}"
+            )));
+        }
+        let Some(obj_end) = scan_json_value_end(bytes, pos) else {
+            return Err(UpdateError::InvalidManifest(String::from(
+                "unterminated release JSON object in GitHub releases array",
+            )));
+        };
+        objects.push(&trimmed[pos..obj_end]);
+        pos = skip_json_ws(bytes, obj_end);
+        match bytes.get(pos) {
+            Some(b',') => {
+                pos = skip_json_ws(bytes, pos + 1);
+            }
+            Some(b']') => {
+                pos = skip_json_ws(bytes, pos + 1);
+                if pos != bytes.len() {
+                    return Err(UpdateError::InvalidManifest(format!(
+                        "unexpected trailing content after GitHub releases JSON array at byte {pos}"
+                    )));
+                }
+                return Ok(objects);
+            }
+            _ => {
+                return Err(UpdateError::InvalidManifest(format!(
+                    "expected ',' or ']' in GitHub releases JSON array at byte {pos}"
+                )));
+            }
+        }
+    }
 }
 
 /// 解析 GitHub Release 中的 `assets` JSON 数组，提取每条资产的 `name`、`browser_download_url` 与 `size`。
@@ -735,7 +820,7 @@ mod tests {
                 ]
             }
         ]"#;
-        let releases = parse_github_releases_json("pengjiaxusz/demo", json);
+        let releases = parse_github_releases_json("pengjiaxusz/demo", json).expect("parse releases");
         assert_eq!(releases.len(), 2);
 
         assert_eq!(releases[0].tag, "v0.3.0-rc.1");
@@ -757,5 +842,47 @@ mod tests {
             "update-manifest-windows-x64.json",
             "update-manifest-linux-x64.json",
         ]));
+    }
+
+    #[test]
+    fn parse_github_releases_json_rejects_invalid_and_hijacked_responses() {
+        assert!(
+            parse_github_releases_json("unbound-ui/demo", "[]")
+                .expect("empty array is valid")
+                .is_empty()
+        );
+        assert!(matches!(
+            parse_github_releases_json("unbound-ui/demo", "   "),
+            Err(UpdateError::InvalidManifest(_))
+        ));
+        assert!(matches!(
+            parse_github_releases_json(
+                "unbound-ui/demo",
+                "<!DOCTYPE html><html><body>Captive Portal</body></html>"
+            ),
+            Err(UpdateError::InvalidManifest(_))
+        ));
+        let rate_err = parse_github_releases_json(
+            "unbound-ui/demo",
+            r#"{"message":"API rate limit exceeded","documentation_url":"https://docs.github.com"}"#,
+        )
+        .expect_err("rate limit object must fail");
+        assert!(rate_err.to_string().contains("API rate limit exceeded"));
+        assert!(matches!(
+            parse_github_releases_json("unbound-ui/demo", "Bad Gateway"),
+            Err(UpdateError::InvalidManifest(_))
+        ));
+        assert!(matches!(
+            parse_github_releases_json("unbound-ui/demo", r#"[{"tag_name":"v1.0.0""#),
+            Err(UpdateError::InvalidManifest(_))
+        ));
+        assert!(matches!(
+            parse_github_releases_json("unbound-ui/demo", r#"["not-an-object"]"#),
+            Err(UpdateError::InvalidManifest(_))
+        ));
+        assert!(matches!(
+            parse_github_releases_json("unbound-ui/demo", "[] trailing"),
+            Err(UpdateError::InvalidManifest(_))
+        ));
     }
 }

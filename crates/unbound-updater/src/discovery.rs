@@ -269,7 +269,7 @@ pub fn discover_github_release_from_api_url(
                 "GitHub releases API response is not valid UTF-8: {err}"
             )))
         })?;
-        let parsed = parse_github_releases_json(repo, &text);
+        let parsed = parse_github_releases_json(repo, &text).map_err(UpdaterError::CoreUpdate)?;
         if let Some(etag) = resp.etag {
             cache.insert(api_url.to_string(), etag, parsed.clone());
         }
@@ -355,7 +355,8 @@ mod tests {
 
     #[test]
     fn preview_channel_skips_draft_and_handles_partial_platform_assets() {
-        let releases = parse_github_releases_json("unbound-ui/demo", sample_releases_json());
+        let releases = parse_github_releases_json("unbound-ui/demo", sample_releases_json())
+            .expect("parse sample releases");
 
         // Windows 资产已在 Preview v2.0.0-rc.1 就绪 -> 正常发现更新
         let win = select_ready_release_for_platform(
@@ -439,7 +440,8 @@ mod tests {
                 ]
             }
         ]"#;
-        let releases = parse_github_releases_json("unbound-ui/demo", json);
+        let releases =
+            parse_github_releases_json("unbound-ui/demo", json).expect("parse channel releases");
 
         // Stable 忽略 v2.1.0-beta.1，选中 v2.0.0
         let stable = select_ready_release_for_platform(
