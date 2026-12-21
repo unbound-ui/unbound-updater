@@ -157,18 +157,23 @@ impl ExternalUpdaterHandoff {
         args
     }
 
-    /// 以独立子进程方式拉起外部更新器，返回子进程 PID。
+    /// 以独立子进程方式拉起外部更新器，返回子进程 PID（Windows 下遇 `ERROR_ELEVATION_REQUIRED` 自动回退 `ShellExecuteExW("open")`）。
     pub fn spawn(&self) -> UpdateResult<u32> {
-        let child = Command::new(&self.updater_binary)
-            .args(&self.args)
-            .spawn()
-            .map_err(|err| {
-                UpdateError::ExternalUpdater(format!(
-                    "failed to spawn `{}`: {err}",
-                    self.updater_binary.display()
-                ))
-            })?;
-        Ok(child.id())
+        match Command::new(&self.updater_binary).args(&self.args).spawn() {
+            Ok(child) => Ok(child.id()),
+            Err(err) if crate::external_updater::is_windows_elevation_required(&err) => {
+                let pid = crate::external_updater::launch_executable(
+                    &self.updater_binary,
+                    &self.args,
+                    None,
+                )?;
+                Ok(pid.unwrap_or(0))
+            }
+            Err(err) => Err(UpdateError::ExternalUpdater(format!(
+                "failed to spawn `{}`: {err}",
+                self.updater_binary.display()
+            ))),
+        }
     }
 }
 

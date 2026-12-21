@@ -62,7 +62,7 @@ pub use external_updater::{
     ExternalUpdateMode, ExternalUpdaterArgs, ExternalUpdaterOptions, ExternalUpdaterReport,
     ExternalUpdaterRuntime, STAGED_MANIFEST_SCHEMA_VERSION, StagedReplacementEntry,
     StagedTransactionManifest, SystemExternalUpdaterRuntime, UNBOUND_INSTALLER_RECEIPT_FILENAME,
-    parse_staged_manifest,
+    format_windows_command_line, launch_executable, parse_staged_manifest,
 };
 pub use layout::{
     AtomicTransactionResult, CROSS_DEVICE_STAGING_DIR_NAME, DEFAULT_TX_LOCK_RETRY_COUNT,

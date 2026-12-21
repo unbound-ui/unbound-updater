@@ -15,7 +15,9 @@ use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+#[cfg(not(windows))]
+use std::process::Command;
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -434,16 +436,7 @@ impl ExternalUpdaterRuntime for SystemExternalUpdaterRuntime {
     }
 
     fn relaunch(&self, exe: &Path, working_dir: &Path) -> UpdateResult<Option<u32>> {
-        let child = Command::new(exe)
-            .current_dir(working_dir)
-            .spawn()
-            .map_err(|err| {
-                UpdateError::ExternalUpdater(format!(
-                    "failed to relaunch `{}`: {err}",
-                    exe.display()
-                ))
-            })?;
-        Ok(Some(child.id()))
+        launch_executable(exe, &[], Some(working_dir))
     }
 
     fn update_arp_display_version(
@@ -1238,6 +1231,196 @@ impl RunLogger {
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(file, "[{ts}] [{level}] [{stage}] {message}");
         }
+    }
+}
+
+/// 将参数列表按 Win32 `CommandLineToArgvW` 规则转义为 Windows 命令行参数串。
+///
+/// 正确处理空参数、空格/制表符、内嵌双引号以及引号前连续反斜杠与末尾反斜杠。
+#[must_use]
+pub fn format_windows_command_line(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+                return arg.clone();
+            }
+            let mut out = String::with_capacity(arg.len() + 2);
+            out.push('"');
+            let mut backslashes = 0usize;
+            for ch in arg.chars() {
+                match ch {
+                    '\\' => backslashes += 1,
+                    '"' => {
+                        for _ in 0..(backslashes * 2 + 1) {
+                            out.push('\\');
+                        }
+                        out.push('"');
+                        backslashes = 0;
+                    }
+                    _ => {
+                        for _ in 0..backslashes {
+                            out.push('\\');
+                        }
+                        backslashes = 0;
+                        out.push(ch);
+                    }
+                }
+            }
+            for _ in 0..(backslashes * 2) {
+                out.push('\\');
+            }
+            out.push('"');
+            out
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 判定 I/O 错误是否为 Windows `ERROR_ELEVATION_REQUIRED (740)`。
+#[must_use]
+pub(crate) fn is_windows_elevation_required(err: &io::Error) -> bool {
+    cfg!(windows) && err.raw_os_error() == Some(740)
+}
+
+/// 跨平台独立拉起目标可执行文件，返回可选子进程 PID。
+///
+/// - **Windows**：通过 `ShellExecuteExW` 以 `"open"` 动词启动，自动交由 Windows Shell
+///   处理目标清单中的 `requireAdministrator` UAC 提权并隔离 stdio 句柄，同时附加
+///   `SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI` 以避免弹窗阻塞并尽可能提取新进程 PID。
+/// - **非 Windows**：直接通过 [`Command::new`] 启动子进程并返回其 PID。
+pub fn launch_executable(
+    exe: &Path,
+    args: &[String],
+    working_dir: Option<&Path>,
+) -> UpdateResult<Option<u32>> {
+    #[cfg(windows)]
+    {
+        windows_shell_execute_open(exe, args, working_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new(exe);
+        cmd.args(args);
+        if let Some(dir) = working_dir {
+            cmd.current_dir(dir);
+        }
+        let child = cmd.spawn().map_err(|err| {
+            UpdateError::ExternalUpdater(format!("failed to relaunch `{}`: {err}", exe.display()))
+        })?;
+        Ok(Some(child.id()))
+    }
+}
+
+#[cfg(windows)]
+fn windows_shell_execute_open(
+    exe: &Path,
+    args: &[String],
+    working_dir: Option<&Path>,
+) -> UpdateResult<Option<u32>> {
+    use core::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    const SEE_MASK_FLAG_NO_UI: u32 = 0x0000_0400;
+    const SW_SHOWNORMAL: i32 = 1;
+
+    #[repr(C)]
+    struct ShellExecuteInfoW {
+        cb_size: u32,
+        f_mask: u32,
+        hwnd: *mut c_void,
+        lp_verb: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show: i32,
+        h_inst_app: *mut c_void,
+        lp_id_list: *mut c_void,
+        lp_class: *const u16,
+        hkey_class: *mut c_void,
+        dw_hot_key: u32,
+        h_icon_or_monitor: *mut c_void,
+        h_process: *mut c_void,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(core::mem::size_of::<ShellExecuteInfoW>() == 112);
+    #[cfg(target_pointer_width = "32")]
+    const _: () = assert!(core::mem::size_of::<ShellExecuteInfoW>() == 60);
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteExW(exec_info: *mut ShellExecuteInfoW) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetProcessId(process: *mut c_void) -> u32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    let verb_wide: Vec<u16> = std::ffi::OsStr::new("open")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let file_wide: Vec<u16> = exe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let params_wide: Option<Vec<u16>> = if args.is_empty() {
+        None
+    } else {
+        let formatted = format_windows_command_line(args);
+        Some(formatted.encode_utf16().chain(std::iter::once(0)).collect())
+    };
+    let dir_wide: Option<Vec<u16>> = working_dir.map(|dir| {
+        dir.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    });
+
+    let mut info = ShellExecuteInfoW {
+        cb_size: u32::try_from(core::mem::size_of::<ShellExecuteInfoW>()).unwrap_or(0),
+        f_mask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
+        hwnd: ptr::null_mut(),
+        lp_verb: verb_wide.as_ptr(),
+        lp_file: file_wide.as_ptr(),
+        lp_parameters: params_wide.as_ref().map_or(ptr::null(), Vec::as_ptr),
+        lp_directory: dir_wide.as_ref().map_or(ptr::null(), Vec::as_ptr),
+        n_show: SW_SHOWNORMAL,
+        h_inst_app: ptr::null_mut(),
+        lp_id_list: ptr::null_mut(),
+        lp_class: ptr::null(),
+        hkey_class: ptr::null_mut(),
+        dw_hot_key: 0,
+        h_icon_or_monitor: ptr::null_mut(),
+        h_process: ptr::null_mut(),
+    };
+
+    // 安全说明：所有宽字符串缓冲区均以 NUL 结尾并在 ShellExecuteExW 调用期间保持存活；
+    // 若返回有效进程句柄，读取 PID 后立即调用 CloseHandle 释放内核对象引用。
+    unsafe {
+        let ok = ShellExecuteExW(&mut info);
+        if ok == 0 {
+            let win32_err = GetLastError();
+            let hinst_code = info.h_inst_app as isize;
+            return Err(UpdateError::ExternalUpdater(format!(
+                "failed to relaunch `{}` via ShellExecuteExW(\"open\") (win32_error={win32_err}, hinst={hinst_code})",
+                exe.display()
+            )));
+        }
+        let pid = if info.h_process.is_null() {
+            None
+        } else {
+            let raw_pid = GetProcessId(info.h_process);
+            CloseHandle(info.h_process);
+            (raw_pid != 0).then_some(raw_pid)
+        };
+        Ok(pid)
     }
 }
 
