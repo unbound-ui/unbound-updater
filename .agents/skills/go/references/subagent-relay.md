@@ -3,8 +3,8 @@
 ## 1. 极薄主指挥官纪律
 
 上下文越长，模型越容易分心与退化。**主编排 Agent（Commander）**全程必须保持极薄上下文：
-- **主上下文只保留**：精简状态面板（当前档位/阶段、工单 DAG 状态、固定 Worker Pool 槽位表、Spec/检查点/交接文件/PR 的路径与 URL 指针）、纯指针派单（**只传目标 `SKILL.md` 路径与上下文指针**）、波次级聚合合并核验脚本、整波并发派发/回收、对 Griller 轮次的裁决作答，以及对 Planner 反向请示的批复。
-- **主上下文严禁**：直接通读大段源码（含为回答 Grill 读源码）、拉取冗长 CI 日志、在主上下文排查编译报错/改写测试/跑多轮远程构建测试循环、亲自编写业务代码、在主上下文直接撰写 `wayfinder:map`/Spec/工单、在派单提示词中转述/复述技能细则、逐个串行调用 `gh` 建单或合并、在主循环里多轮排错，或亲自下场手解 PR 合并冲突——全部重型、验证与规划建单工作一律委派给短生命周期全新上下文子 Agent。
+- **主上下文仅允许（严格动作白名单）**：① 精简状态面板（当前档位/阶段、工单 DAG 状态、活跃 Worker Pool 槽位表、`devbox` 的 `run_id`/`owner` 指针、Spec/检查点/交接文件/PR 的路径与 URL 指针）；② 整波并发纯指针派单、回复与回收（`invoke_subagent` / `send_message` / `conversations:read`，**只传目标 `SKILL.md` 路径与上下文指针**）；③ 读取精简检查点/回执/视觉真源 URL 指针文件、落盘外置检查点、对 `Griller` 轮次裁决作答以及批复 `Planner` 反向请示；④ 输出阶段 4 人话总结与二态哨兵。
+- **主上下文严禁（零亲自动手红线）**：直接读源码（无论长短，含为回答 `Griller` 读源码）、修改任何仓库文件、亲自执行任何 `git` / `gh` / `devbox` / `cargo` / `node` / 测试 / 静态检查 / 扫描脚本（哪怕是 A 档或极小顺手检查）、在主上下文直接撰写 `wayfinder:map`/Spec/工单、在派单提示词中复述技能细则、在主循环排错，或亲自下场手解 PR 合并冲突——全部仓库读写、git、PR/Issue 运维、热机租约、验证、规划与编码工作一律委派给有界上下文子 Agent。
 - **子 → 主汇报精炼度硬约束与固定 5 态回执协议（双向薄主控）**：
   - **硬长度红线（≤ 15 行）**：除**唯一两类结构化对话豁免**——① `Planner` 的单次合批反向请示（测试接缝 + Spec 7 节骨架 + 拟拆工单表）与 ② `Griller` 的对抗拷打轮次（每轮 3–5 题 + 源码实证 + 推荐选项）——外，所有子代理返回 Commander 的最终消息**严格不超过 15 行**（精简要点或紧凑表格）。
   - **详细产物外置指针**：`Scout`/`Researcher`、`Evaluator`、`QA Shard Inspector`、`Prototyper`、`Reviewer`、`Implementer`、`Merger`、`Fixer`、`Downstream Propagator` 的完整排查日志、评估报告、审查清单或 diff 分析一律落盘至 `~/.cache/autopilot/<run-slug>/`（Windows 为 `%LOCALAPPDATA%\autopilot\<run-slug>\`；跨回合持久化、零仓库污染）或 PR/Issue 评论，返回 Commander 的最终消息仅保留结构化回执与路径/URL 指针。
@@ -25,25 +25,28 @@
 
 | 角色 | 职责边界 | 隔离方式 |
 | :--- | :--- | :--- |
-| **Scout / Researcher（侦察/调研）** | 读取仓库规范、问题路径或一手官方文档，沉淀精简带引用的 Markdown 笔记 | 只读 / `~/.cache/autopilot/<run-slug>/` 笔记 |
+| **Scout / Researcher（侦察/调研）** | 读取仓库规范、问题路径、CI/拓扑或一手官方文档（按独立模块/维度/仓库并发派发 1–4 个），沉淀精简带引用的 Markdown 笔记 | 只读 / `~/.cache/autopilot/<run-slug>/` 笔记 |
 | **Griller（对抗拷打官）** | 首步自读 `grilling` / `grill-with-docs`，以严苛 Staff Engineer 视角每轮打包向 Commander 抛出 3–5 个最尖锐未决问题（严禁逐题单问），经 `send_message` 最多 2–3 轮收敛至 `GRILL_CONVERGED` 并产出《拷打裁决纪要》 | 只读全新上下文（严禁与 `Planner` 混用） |
 | **Evaluator（独立评估官）** | **条件触发**（仅当存在未决后续建议或 ADR 冲突时拉起）：评估建议及冲突 ADR 是否值得修订/替代，输出三向裁决（直接采纳实施 / 驳回舍弃 / 仅真正大规模或颠覆核心定位者留给人类参考） | 只读全新上下文 |
-| **QA Shard Inspector（QA 分片巡检员）** | 首步自读 `qa-accept`，在隔离 worktree/验证环境中执行 1 个串行 QA 批次（总计 3–5 批），回传结构化缺陷实证供主代理归集至唯一 `--draft` 草稿 `spec` | 独立 QA worktree / DAG |
+| **QA Shard Inspector（QA 分片巡检员）** | 首步自读 `qa-accept`，在隔离 worktree/验证环境中执行 1 个 QA 批次（总计 3–5 批；无硬件冲突的静态/逻辑/无头/独立云端批次并发执行，仅争抢共享物理显卡/本机 Dagu 批次串行），回传结构化缺陷实证 | 独立 QA worktree / DAG |
 | **Prototyper（原型/基准）** | 构建一次性 Spike 或性能基准对比多方案，输出量化结论 | 临时目录或 `prototype/<slug>` 分支 |
 | **Planner（规划）** | 首步自读 `wayfinder` / `to-spec` / `to-tickets`，向 Commander 发起**单次合批反向请示**（测试接缝 + Spec 7 节骨架含 Grill/Prototype 产出的负向实现决策子节 + 拟拆工单表），获批后以单次聚合脚本完成建单（`gh-issue-ops.mjs create-issue` 写前预检、原生挂链、`verify-spec`）并同步 `GLOSSARY.md` 与 ADR | 与 `Griller` 严格隔离的全新上下文 + GitHub Issue 操作 |
 | **Implementer（实现）** | 首步自读目标技能（`implement-spec`、`tdd`、`git-workflow`、`pr`），严格在无交集文件边界内完成 **1 张垂直切片工单**（或 1 张同边界合包工单 / A 档改动）；`git push` 前强制 `git fetch && git rebase` 至目标分支最新 tip。CI 失败日志拉取与根因诊断一律由当前子代理承担，仅向 Commander 回传精炼根因摘要；遇疑难或非确定性故障按指针自读 `diagnosing-bugs/SKILL.md`，若日志阅读饱和则按事中接力规则 3 落盘 `handoff` 换新再改写 | 独立 git worktree + 分支 |
-| **Merger（合并）** | **按需触发**（无冲突/快进合并优先由主代理聚合脚本执行）：解决多分支合并冲突、协调合并顺序并维护 Draft PR（单波合并后即退） | 集成分支 worktree |
-| **Reviewer（独立审查）** | 首步自读 `code-review`，对完整集成分支 diff 执行独立审查与架构健康度门禁；完整审查清单落盘 `~/.cache/autopilot/<run-slug>/` 或评论并回传 ≤ 15 行摘要回执 | 集成分支只读全新上下文 |
+| **Integrator / Ops（集成与运维）** | 代表 Commander 承担全部 git/PR/Issue/热机/拓扑批处理操作：批量 `gh-issue-ops.mjs` 状态流转与 A 档建单建分支、无冲突分支合拢、Draft/Ready PR 全生命周期、`devbox acquire/release` 热机租约管理、`git merge-tree` 冲突预判、`gh pr merge` + `MERGED` 二次核验 + 分支清理，以及 `discover-dependents.mjs` 与派前过滤 | 短生命周期全新上下文（单波/单门禁完成后即退） |
+| **Merger（冲突合并）** | **按需触发（冲突消解）**：解决多分支合并冲突、协调合并顺序并保持集成分支与 Draft PR 干净（单波合并后即退） | 集成分支 worktree |
+| **Verifier（远程验证）** | 在长持热机上统一执行编译、clippy/fmt（`devbox fmt-diff`）、`cargo metadata --locked` 与定向/全量远程测试（接收 Commander 透传的 `run_id` 与 `owner`，**严禁**中途 `devbox release`）；日志外置并回传 ≤ 15 行摘要 | 远程热机 / CI（同 PR 复用 ≤ 3 轮 `sync-exec`） |
+| **Visual Verifier（视觉验收）** | 待 UI 代码彻底冻结后执行 L3.5/L4 实机截录与 6 项视觉 QA 门禁，通过 `gh --attach` 上传 WebP/MP4，将裸 `user-attachments` URL 写入 `visual-evidence.md` 并委派 `visual-boards` 更新画廊 | 独立云端桌面热机 / 采图 worktree |
+| **Reviewer（独立审查）** | 首步自读 `code-review`，对集成分支 diff 执行独立审查与架构健康度门禁（中大型 PR 按维度并发派发 2–3 个只读 Reviewer，如架构/逻辑 vs 测试/门禁/UI 规范）；完整审查清单落盘并回传 ≤ 15 行回执 | 集成分支只读全新上下文 |
 | **Fixer（集中修复）** | 一次性清零 Reviewer 提出的全部问题；推送前强制 `git fetch && git rebase`。CI 失败日志拉取与根因诊断一律由当前子代理承担，仅向 Commander 回传精炼根因摘要；遇疑难或非确定性故障按指针自读 `diagnosing-bugs/SKILL.md`，若日志阅读饱和则按事中接力规则 3 落盘 `handoff` 换新再改写 | 集成分支 worktree |
 | **Downstream Propagator（下游传播）** | 负责 **1 个下游仓库** 的同步、破坏性适配、CI 验收与直合主分支（格式化修正统一执行 `devbox --run-id <ID> fmt-diff --workdir <repo>`，自动拉取并本地应用，勿手写 stdout 正则解析） | 严格 1 仓 1 全新上下文（严禁跨仓复用） |
 
 ## 3. 步数压缩、固定槽位池、跨技能槽位隔离与强制接力触发线
 
-严禁让单个子 Agent 硬撑到上下文臃肿失焦，严禁无节制新开子 Agent 触及会话上限，严禁跨技能混用上下文槽位污染判断，也严禁在串行杂务上浪费主代理步数。必须同时执行 **4 条步数压缩规则**、**跨技能槽位隔离纪律**、**二态检查点续跑**与**事中强制接力**：
+在保持每个子 Agent 有界上下文且 Commander 严格零亲自动手的前提下，**最大化每波安全并发度**。绝不允许为了省槽位而把可并行的工作压成串行或让 Commander 亲自下场干活；逼近单回合子代理软上限时，干净收口当前波次并走 `【自动续跑：...】` 换新回合继续满并发推进：
 
-- **聚合脚本优先铁律（Batching-First）**：
-  - `Planner` 获批后批量建 Spec + N 张工单/挂链/切状态/`verify-spec`，以及主代理整波合并 PR + 核验 `MERGED` + 关单，必须写成**单次聚合脚本（带 `set -e`）一步完成**，严禁逐个串行调用 `gh`。所有 `gh-issue-ops.mjs` 状态流转（`In progress` / `In review` / `Done`）统一由 Commander 批处理脚本负责，`Implementer` 仅专注代码与测试。
-  - 派发整波子代理与 `conversations:read` 读取整波结果强制在**同一回合并发**发出。
+- **并行优先 + 子代理侧聚合脚本**：
+  - 凡存在 ≥2 个独立的只读侦察/调研维度、文件无交集的 `Implementer`、多维 `Reviewer` 或同拓扑层 `Downstream Propagator`，必须**同回合并发全部派发**，并同回合并发 `conversations:read` 回收结果。
+  - `Planner` 获批后批量建 Spec + N 张工单/挂链/切状态/`verify-spec`，以及 `Integrator / Ops` 整波合并 PR + 核验 `MERGED` + 关单，必须在其各自子代理内写成**单次聚合脚本（带 `set -e`）一步完成**，严禁串行调 `gh`，更严禁在 Commander 主上下文执行。所有 `gh-issue-ops.mjs` 状态流转（`In progress` / `In review` / `Done`）统一由 `Integrator / Ops` / `Planner` 负责，`Implementer` 仅专注代码与测试。
 - **固定 4–5 槽位复用子代理池与跨技能槽位隔离**：
   - **跨技能槽位隔离铁律**：跨技能角色——尤其是 **`Griller` 与 `Planner`**——**严禁混用同一上下文槽位**。`Planner` 必须以全新上下文启动，防止前序对抗辩论上下文污染 Spec 与工单结构判断。
   - **默认短生命周期全新子代理与职责拆薄（杜绝百步上下文滚雪球）**：严禁把「改代码 + 多轮热机 `sync-exec` 编译/排错 + 冲突 rebase + PR 合并」全塞进同一个 100+ 步重型子代理。将**编码（`Implementer`）**、**热机验证（`Verifier`）**与**PR 变基/合并（`Merger`）**彻底拆开，默认 **1 张工单 / 1 轮验证 / 1 轮修复 = 1 个全新上下文**：
@@ -52,10 +55,10 @@
     - `Verifier`（热机验证）：**同 PR 多轮默认经 `send_message` 复用，单个全新上下文硬上限 ≤ 3 轮 `sync-exec` 往返**；超限未收敛即落盘精简失败摘要至 `~/.cache/autopilot/<run-slug>/` 并换新上下文接力；
     - `Fixer`：**同 PR 多轮审查/CI 修复与轻量 `rebase`/补测默认经 `send_message` 复用**（直至本 PR 合并或命中强制接力触发线后退休）；
     - `QA Shard Inspector`：连续完成 **≤ 2 个轻量 QA 分片批次**后退休（若单批触发深度排错或大日志则 `1/1` 即退）；
-    - 每波并发活跃槽位控制在 **4–5 个**（如 `Worker-1..4`），兼顾并发吞吐与低 Token 成本。
-    - **单回合子代理数软预警（8–9 个子代理）与下游波次边界规则**：主代理持续计数本回合累计拉起的子代理总数；一旦达到 **8–9 个**——或上游合入后本回合已派发 **>= 7 个子代理**且仍有 **>= 2 个下游仓库**待级联——立即停止开启新波次，先干净收口当前波次、外置检查点并输出 `【自动续跑：<步骤指纹>】`，让下游波次在新回合干净执行，避免撞上 10 个子代理硬上限。在 `<= 10` 子代理预算下，将跨仓只读侦察合并为 **1 个双仓 `Scout`**，并允许原 `Implementer` / `Downstream Propagator` 通过 `send_message` 直接承接本人 PR 的审查修复（把全新槽位优先留给 `Griller`、`Planner` 与 `Reviewer`）。
-    - **严禁跨任务/跨仓复用角色（每次全新上下文）**：`Scout`/`Researcher`、`Griller`、`Evaluator`、`Prototyper`、`Planner`、`Reviewer`、`Merger`（单波合并后即退），以及 **`Downstream Propagator`（严格 1 仓 1 全新上下文，杜绝公私仓上下文串台与隐私泄露）**。
-  - QA 分片严格控制在 **3–5 批**，同 crate / 同 `giant_file_locks` / 同类配置文件的小改动按 `to-tickets` 合包为 1 张工单。
+    - 每波常规并发槽位目标 **4–5 个**（如 `Worker-1..5`）——凡本波有 2–5 个独立任务，一律同回合并发全部派发，不人为拆成串行。
+    - **单回合子代理数软预警（8–9 个子代理）与波次边界交棒（绝不因此压低并发）**：主代理持续计数本回合累计拉起的子代理总数；一旦达到 **8–9 个**——或上游合入后本回合已派发 **>= 7 个子代理**且仍有 **>= 2 个下游仓库**待级联——**严禁**借口省槽位把并行压成串行或让 Commander 亲自顶上干活，而是立刻干净收口当前波次、外置检查点并输出 `【自动续跑：<步骤指纹>】`，让下一波在新回合满并发执行（避开 10 个子代理硬上限）。仅允许原 `Implementer` / `Downstream Propagator` 通过 `send_message` 承接本人 PR 的审查/变基修复（全新槽位留给 `Griller`、`Planner`、`Reviewer` 及所有独立并行任务）。
+    - **严禁跨任务/跨仓复用角色（每次全新上下文）**：`Scout`/`Researcher`、`Griller`、`Evaluator`、`Prototyper`、`Planner`、`Reviewer`、`Integrator / Ops`（单波/单门禁后即退）、`Merger`（单波合并后即退），以及 **`Downstream Propagator`（严格 1 仓 1 全新上下文，杜绝公私仓上下文串台与隐私泄露）**。
+  - QA 分片控制在 **3–5 批**（无硬件冲突的静态/逻辑/无头/独立云端批次并发执行，仅争抢共享物理显卡/本机 Dagu 批次串行）；仅当多处微改动触及**重叠文件**、同一 `giant_file_locks` 或同一配置文件时合包为 1 张工单，严禁把同一 crate 内文件无交集的独立模块粗粒度合包成串行大单。
 - **推送前强制 `rebase` 与主干漂移冲突回派**：
   - 每个实现/修复子代理在 `git push` 开 PR 前必须先执行 `git fetch && git rebase` 对齐目标分支最新 tip，从源头消除大部分合并漂移冲突。
   - 合并期间若 `main` 仍漂移导致后续 PR 冲突，主代理必须直接向对应修复/实现槽位发送 `send_message` 回溯消息执行变基、复验与推送；**严禁主代理在主上下文里拉代码手解冲突**。
@@ -73,7 +76,7 @@
   - **单测优先下沉至 L1/L2 子 crate**：增量实现阶段优先将单测下沉至 L1/L2 子 crate（`cargo nextest run -p <子crate>`），保持编译链接轻快，避开巨型根 crate 链接超时。
   - **子模块指针升级必跑宿主全量 lib 回归**：凡 PR 升级 git submodule 指针，`FinalVerify` 必跑宿主全量 `--lib` 回归测试（如 `cargo nextest run --lib`），拦截跨边界破坏。
   - **先 Review 后终检（严禁抢跑 FinalVerify）**：先由 2–7 分钟的只读 `Reviewer` 出结论、`Fixer` 一次性修完并 `rebase` 后，再启动唯一一次 `FinalVerify`，杜绝审查打回导致重型编译作废。
-  - **主代理全程长持热机租约（严禁测一次释放一次）**：进入集成 PR 统一测试阶段前，由 Commander 统一执行一次 `devbox acquire --owner <commander-owner> ...` 拿下热机，把 `run_id` 与 `owner` 记入状态面板并透传给 `Verifier`。**`Verifier` 在整个 `Verify ↔ Fix` 多轮循环期间严禁中途调用 `devbox release`**，确保同一台热机与温热 `target/` 缓存一直握在手里不被抢走；仅在终验全绿收尾、波次边界 `【自动续跑】` 交棒或用户主动 `handoff` 时，才由 Commander 统一 `devbox release` 归还（跨回合续跑再通过 `devbox acquire --prefer-run-id <ID>` 优先抢回原机）。
+  - **经 `Integrator / Ops` 全程长持热机租约（严禁测一次释放一次）**：进入集成 PR 统一测试阶段前，Commander 委派 **`Integrator / Ops`** 执行一次 `devbox acquire --owner <run-owner> ...` 拿下热机，将 `run_id` 与 `owner` 记入状态面板并透传给 `Verifier`。**`Verifier` 在整个 `Verify ↔ Fix` 多轮循环期间严禁中途调用 `devbox release`**，确保同一台热机与温热 `target/` 缓存一直握在手里不被抢走；仅在终验全绿收尾、波次边界 `【自动续跑】` 交棒或用户主动 `handoff` 时，再委派 **`Integrator / Ops`** 统一 `devbox release` 归还（跨回合续跑通过 `devbox acquire --prefer-run-id <ID>` 优先抢回原机）。
   - **`gh pr ready` 后 Check-Run 创建竞态防护**：在启用 GitHub Actions 的仓库执行 `gh pr ready` 后，先用 `gh run list --branch <branch>`（或预留 15 秒初始探测窗口）再判定 `no checks reported`，避免因 check-run 创建延迟而误判无检查（GitHub Actions 已禁用的私有仓直接跳过）。
   - **含子模块工作树安全清理**：清理临时工作树一律使用 `git worktree remove --force <path> || (rm -rf <path> && git worktree prune)`，避免工作树内存在已初始化子模块时移除失败。
   - **冲突变基后走极速复验通道直合**：因 `main` 漂移触发的纯变基同步，只跑 `cargo check --lib --bins` + 本 Spec 专属回归测试，推完立刻 `gh pr merge`，把二次撞车窗口压到最低。
