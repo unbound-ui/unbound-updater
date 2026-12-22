@@ -362,7 +362,7 @@ export function classifyIssue(issue, ctx) {
       ...base,
       bucket: "P2_stalled_wip",
       reason: "stalled_engineering_issue",
-      suggestedAction: "resume_or_close_via_autopilot",
+      suggestedAction: "resume_or_close_via_go",
     };
   }
 

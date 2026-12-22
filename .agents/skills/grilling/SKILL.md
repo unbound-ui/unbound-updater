@@ -30,7 +30,7 @@ description: >-
 
 当前沿为空时，会话结束：设计树上的每条分支都已遍历，没有任何内容被悄然假设。在用户确认双方已达成共识之前，不要擅自行动。
 
-## Autopilot 对抗式双代理模式（Griller Subagent ↔ Commander）
+## /go 对抗式双代理模式（Griller Subagent ↔ Commander）
 
 手动调用 `/grill-me` 时，上文面向人类逐轮追问的全部规则保持不变。当在 **`go`** 下以全新上下文 **Griller 子代理**身份被拉起时：
 1. **防步数膨胀批量轮次制（严禁逐题单问，最多 2–3 轮强制收敛）**：Griller **严禁逐题单问**。必须以严苛 Staff Engineer 视角自行查实代码与文档事实，每轮沿用 `❓ Q1 / ➡️` 格式打包抛出 **3–5 个核心未决分支问题**（每题自带代码实证与明确推荐选项）；主代理（Commander）**严禁为了回答 Grill 下场读大段源码**，必须直接基于全局上下文、已关闭的 Research/Prototype 实证与 ADR/GLOSSARY 约束逐条果断作答，通过 `send_message` 回传给同一 Griller，并在最多 **2–3 轮**内强制收敛至 `GRILL_CONVERGED`。

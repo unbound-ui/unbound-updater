@@ -21,7 +21,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 export const DEFAULT_CACHE_TTL_MS = 30 * 60 * 1000;
-export const DEFAULT_CACHE_DIR = join(homedir(), ".cache", "autopilot", "dependents-cache");
+export const DEFAULT_CACHE_DIR = join(homedir(), ".cache", "go", "dependents-cache");
 export const DEFAULT_SCAN_CONCURRENCY = 6;
 
 // ---------------------------------------------------------------------------
@@ -1275,7 +1275,7 @@ Options:
   --include-archived        Include archived repositories (excluded by default)
   --cache-ttl <duration>    Local discovery cache TTL (default: 30m; set 0 to disable)
   --no-cache                Disable local discovery cache
-  --cache-dir <path>        Override local cache directory (default: ~/.cache/autopilot/dependents-cache)
+  --cache-dir <path>        Override local cache directory (default: ~/.cache/go/dependents-cache)
   --json                    Output structured JSON
   --markdown                Output Markdown DAG Cascade Clearance Table (default)
   -h, --help                Show this help message
