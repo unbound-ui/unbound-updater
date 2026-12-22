@@ -1,4 +1,4 @@
-name: Ad-hoc 临时运行
+name: 临时命令运行
 
 # 薄调用壳：用于轻量远程 Ad-hoc / Prototype 临时执行，只读复用主干缓存且使用独立并发组。
 on:
