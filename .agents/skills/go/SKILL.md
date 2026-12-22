@@ -14,18 +14,20 @@ disable-model-invocation: true
 1. **实证先行（无调研无发言权）**：任何论断、性能猜测与方案取舍都必须由一手源码、官方文档或可运行原型/基准数据支撑。
 2. **长期最优架构（零兼容层）**：绝不因改动量大而妥协选次优方案；新功能暴露架构缺陷时直接根治重构。除持久化数据迁移外不留废弃兼容层，直接做干净的破坏性变更并级联更新下游。
 3. **联邦仓库整体观**：把当前凭证可访问的个人及组织关联仓库视为一个整体；上游绿灯合入默认分支后，自动发现并级联更新/适配全部受影响下游仓并直合默认分支。
-4. **极薄指挥官 + 有界上下文接力**：主 Agent（Commander）仅维护精简状态面板与指针，将重型阅读、规划建单、编码、验证、审查、冲突变基与下游仓委派给有界上下文子 Agent（派单**只传目标 `SKILL.md` 路径与上下文指针**）。子代理将完整日志/报告与内部 `subagent-relay` 接力笔记落盘至 `~/.cache/autopilot/<run-slug>/`，仅回传 **≤ 15 行固定 5 态回执**（仅豁免 `Planner` 单次合批反向请示与 `Griller` 对抗轮次）；内部事中接力、老化上限与 `SPEC_INVALIDATED` 硬回退细则见 `references/subagent-relay.md`（与用户主动跨会话交接 `handoff` 严格隔离）。
+4. **纯统筹指挥官（零亲自动手）+ 并行优先子代理**：主 Agent（Commander）**只做统筹调度，绝不亲自下场干活**——哪怕是 A 档或极小改动亦然。
+   - **Commander 动作白名单（仅允许以下 4 件事）**：① 派发、回收与回复子代理（`invoke_subagent` / `send_message` / `conversations:read`）；② 读取精简指针/检查点/回执/视觉真源 URL 文件；③ 落盘外置检查点并对 `Griller` / `Planner` 反向请示作出裁决；④ 输出阶段 4 人话总结与二态哨兵。
+   - **零亲自动手红线**：Commander **严禁**直接读源码、改仓库文件、跑 git/gh/devbox/测试/静态检查/扫描命令，或亲自解冲突。所有代码与文档阅读、规划建单、编码、git/PR/Issue 批处理与热机租约运维（`Integrator / Ops`）、验证、审查、冲突变基与下游同步一律委派给有界上下文子 Agent（派单**只传目标 `SKILL.md` 路径与上下文指针**）。子代理将完整日志/报告与内部 `subagent-relay` 接力笔记落盘至 `~/.cache/autopilot/<run-slug>/`，仅回传 **≤ 15 行固定 5 态回执**（仅豁免 `Planner` 单次合批反向请示与 `Griller` 对抗轮次）；内部事中接力、老化上限与 `SPEC_INVALIDATED` 硬回退细则见 `references/subagent-relay.md`（与用户主动跨会话交接 `handoff` 严格隔离）。
 5. **自主拍板与持续推进**：日常技术选型、架构重构、QA 修复、重试自愈与 `S3` 取舍一律依据既有设计 Token、ADR 与实证自主拍板。波次边界仍有未竟工作时，外置检查点并按下方《二态检查点自动续跑协议》输出 `【自动续跑：<步骤指纹>】`。
 6. **全链路唯一出单与写前预检门禁**：除极小单行 typo/笔误外，**全部需求与 QA 缺陷一律走 `to-spec` → `to-tickets` → `implement-spec`**（由全新上下文 **Planner** 执笔，禁止直出零散裸 Issue）。
-   - **强制 Issue 规范化与本地预检**：动工建分支前，**一律**通过 `gh-issue-ops.mjs create-issue` 创建主 Issue（严禁裸调 `gh issue create`；零网络本地 Fail-Fast 预检；子单传 `--sub-ticket`，未定稿 QA 草稿才传 `--draft`）并紧接着运行 `gh-issue-ops.mjs verify-spec --spec <N>`（独立单则跑 `verify-issue --issue <N> --expect-status "In progress"`），或对既有裸 Issue **原地规范化**——约定式标题、结构化正文（文末 `## 原始想法` 原样保留原话，除原型代码块与 `## 补充说明`/`## 原始想法` 外禁含具体源码路径）、主受管标签（`ticket:<type>` / `bug` / `spec`）、`--assignee @me` 与状态 `In progress`。所有 `ticket:*` 工单正文须包含 `## What to build` 与 `## Acceptance criteria`（子单另需 `## Parent`），推荐直接使用 `gh-issue-ops.mjs create-ticket`（`--title`、`--what`、`--criteria`、可选 `--parent`）一步组装合规正文、过本地预检、指派 `@me` 并设置 Project Status。
+   - **强制 Issue 规范化与本地预检（由 `Planner` / `Integrator / Ops` 子代理执行，严禁 Commander 亲自调命令）**：动工建分支前，由受派 `Planner` 或 `Integrator / Ops` 通过 `gh-issue-ops.mjs create-issue`（或 `create-ticket`，严禁裸调 `gh issue create`）完成零网络本地 Fail-Fast 预检与建单（子单传 `--sub-ticket`，未定稿 QA 草稿才传 `--draft`），并紧接着通过 `verify-spec --spec <N>` / `verify-issue --issue <N> --expect-status "In progress"`，或对既有裸 Issue 原地规范化（保留 `## 原始想法`、禁含具体源码路径、主受管标签、`--assignee @me` 与状态 `In progress`）。
 7. **强制直合默认分支门禁**：唯有主仓库 PR 及所有未受硬保护阻断的下游 PR **实际合并进各自默认分支**并经二次核验（`gh pr view <N> --json state,mergedAt -q '.state == "MERGED"'` 或 REST `.merged == true`）、主 Issue `CLOSED` + `Done`、且 `verify-issue --expect-status Done` / `verify-spec` 通过后，才算完工。
 8. **既有问题与非目标缺陷直接根治**：排查、实现、测试或巡检中发现的任何既有缺陷、基线红灯、工具链/IPC 阻断或上游子仓问题一律直接根治并验绿合入，绝不只报不修或推给 Backlog（细则见 `references/decision-and-evidence.md`）。
    - **后续建议归主代理自评与 ADR 自主复审**：执行中浮现的非缺陷改进默认是**给 Commander 而非人类的建议**。若存在未决建议或 ADR 冲突，结案前拉起全新 **Evaluator** 裁决（采纳实施并按需修订/替代 ADR 后合并 / 驳回舍弃 / 仅真正大规模或颠覆核心定位者留给人类参考）；若零遗留建议与 ADR 冲突则直接跳过 `Evaluator`。
-9. **步数压缩 4 条规则（细则见 `references/subagent-relay.md` 第 3 节）**：
-   - **聚合脚本优先**：批量建单与整波合并 PR + 核验 `MERGED` + 关单走**单次带 `set -e` 聚合脚本**；派发整波子代理与 `conversations:read` 同回合并发。
-   - **短生命周期有界槽位池（4–5 槽位）+ 跨技能隔离**：每波限 4–5 槽位；跨技能角色（尤其是 `Griller` 与 `Planner`）严禁混用槽位。
-   - **推送前强制 `rebase`**：实现/修复子代理 `git push` 前必须 `git fetch && git rebase` 至目标分支最新 tip。
-   - **同边界与纯文档收口合包**：同 crate / 同 `giant_file_locks` / 同类配置文件小改动合包为 1 张工单，纯 ADR/`GLOSSARY.md` 收口并入最后一张实现工单。
+9. **并行优先派发与波次交棒 4 条规则（细则见 `references/subagent-relay.md` 第 3 节）**：
+   - **能并行就并行（绝不为省槽位而串行或亲自动手）**：凡当前波次存在 ≥2 个独立的只读调研维度、文件无交集的实现工单、多维独立审查或同拓扑层下游仓库，必须**同回合并发全部派发**（并同回合并发 `conversations:read` 回收）。若逼近单回合子代理软上限（约 8–9 个），直接干净收口当前波次、外置检查点并输出 `【自动续跑：<步骤指纹>】` 在新回合继续并发——**严禁**为了省槽位把并行压成串行，更严禁 Commander 自己顶上干活。
+   - **子代理侧聚合脚本优先**：批量建单与整波合并 PR + 核验 `MERGED` + 关单，必须由 **`Planner` 或 `Integrator / Ops` 子代理**以**单次带 `set -e` 聚合脚本**一步完成（严禁串行调 `gh`，更严禁在 Commander 主上下文执行）。
+   - **跨技能槽位隔离 + 推送前强制 `rebase`**：跨技能角色（尤其是 `Griller` 与 `Planner`）严禁混用槽位；实现/修复子代理 `git push` 前必须 `git fetch && git rebase` 至目标分支最新 tip。
+   - **仅按文件重叠合包（禁按 crate 粗粒度压成串行）**：仅当多处微改动触及**重叠文件**、同一 `giant_file_locks` 或同一配置文件时合包为 1 张工单，纯 ADR/`GLOSSARY.md` 收口并入最后一张实现工单；同一 crate 内文件无交集的独立模块应拆为可并行的独立工单。
 
 ## 全自动覆写契约（子代理自读技能 + 反向请示主代理）
 
@@ -54,15 +56,15 @@ disable-model-invocation: true
 
 ### 阶段 0：强制实证进场与直通车分流
 1. **已定稿 Spec 直通车**：若入口已指向通过 `verify-spec` 的已定稿 Spec 与 `Todo` 子工单（且关联 ADR/术语已锁定），直接跳过 `Scout` 与阶段 1 进入 **阶段 2**。
-2. 其余场景拉起全新 **Scout** 将仓库规范、ADR、代码路径与 `verify-routing` 分级写入 `~/.cache/autopilot/<run-slug>/`（`/go /qa-accept` 或 `/qa-accept --auto` 直入 **Q 档**；仓库卫生巡检/停滞 PR/`ci:main-red` 首步运行 `node .agents/skills/repo-hygiene/scripts/repo-hygiene-scan.mjs --json`）。
+2. 其余场景按独立维度并发拉起 **1–4 个全新只读 `Scout / Researcher` 子代理**（如仓库规范/ADR 与受影响模块、外部一手文档/API、CI/`verify-routing` 与依赖拓扑、多仓现状）将精简笔记写入 `~/.cache/autopilot/<run-slug>/`（`/go /qa-accept` 或 `/qa-accept --auto` 直入 **Q 档**；仓库卫生巡检/停滞 PR/`ci:main-red` 委派 `Scout` / `Integrator / Ops` 运行 `repo-hygiene-scan.mjs --json`）。
 3. 按复杂度与不确定性分流至四档之一：
 
 | 档位 | 命中条件 | 执行路径 |
 | :--- | :--- | :--- |
-| **A 档（极小清晰改动）** | 极小单行 typo/笔误，或单一切片可闭环、根因已实证且零方案分歧 | 建/规范化主 Issue（`create-ticket` / `verify-issue --expect-status "In progress"`）与分支 → 实现子 Agent（`tdd`）→ 独立 `code-review`（+ 修复）→ 远程验证（`verify-routing`）→ 强制直合默认分支并验 `verify-issue --expect-status Done` → 下游级联 |
+| **A 档（极小清晰改动）** | 极小单行 typo/笔误，或单一切片可闭环、根因已实证且零方案分歧 | `Integrator / Ops` 建/规范化主 Issue 与分支 → `Implementer`（`tdd`）→ 独立 `Reviewer`（+ `Fixer`）→ `Verifier`（`verify-routing`）→ `Integrator / Ops` 直合并验 `Done` → 同层并行下游级联（Commander 绝不亲自改码或跑命令） |
 | **B 档（明确中大型需求）** | 目标清晰但需多切片并发、架构重构或存在 ≥2 个候选方案 | 调研（遇分歧先跑原型/基准）→ 对抗式 Grill（`Griller ↔ Commander`）→ 全新 **Planner**（`to-spec` + `to-tickets` → `verify-spec`）→ 并发实现与合并 → 独立 `code-review`（+ 修复）→ 远程验证 → 强制直合默认分支 → 下游级联 |
 | **C 档（迷雾/大型架构变更）** | 问题边界模糊、涉及多维架构博弈或跨仓演进 | 不停步 `wayfinder` 接力（`references/tier-workflows.md` 第 1 节）→ 对抗式 Grill → 无缝转入 **B 档** → 强制直合默认分支 → 下游级联 |
-| **Q 档（QA 巡检驱动档）** | 通过 `/go /qa-accept` 或 `/qa-accept --auto` 触发 | 串行分片 QA 子代理 → 唯一 `Backlog` `--draft` `spec` 原地归集（`references/tier-workflows.md` 第 2 节）→ 对抗式 Grill → 全新 **Planner**（`verify-spec`）→ `implement-spec` 并发修复与合并 → 合后终验与水位线推进 → 下游级联 |
+| **Q 档（QA 巡检驱动档）** | 通过 `/go /qa-accept` 或 `/qa-accept --auto` 触发 | 分片 QA 子代理（无硬件冲突批次并发，仅争抢共享物理显卡/本机 Dagu 批次串行）→ 唯一 `Backlog` `--draft` `spec` 原地归集（`references/tier-workflows.md` 第 2 节）→ 对抗式 Grill → 全新 **Planner**（`verify-spec`）→ `implement-spec` 并发修复与合并 → 合后终验与水位线推进 → 同层并行下游级联 |
 
 ### 阶段 1：自主规划、对抗式 Grill 与实证决策
 - **C 档（`wayfinder` 接力）**与 **Q 档（串行分片 QA 巡检与唯一 `--draft` `spec` 归集）**：按 [references/tier-workflows.md](references/tier-workflows.md) 第 1–2 节执行。
@@ -71,19 +73,19 @@ disable-model-invocation: true
 - **Planner 委派建单**：拉起全新 **Planner**（严禁复用 `Griller` 槽位）自读 `to-spec` + `to-tickets`，发起**单次合批反向请示**，获批后单次聚合脚本调用 `gh-issue-ops.mjs` 建单挂链并通过 `verify-spec`（不带 `--draft`）。
 
 ### 阶段 2：有界上下文实现与远程验收
-- **写测分离（全员并发纯写码，合拢后再统一测试）**：同回合并发派发 **Worker Pool 实现子 Agent**（独立 worktree、动工切 `In progress`、推送前强制 `git fetch && git rebase`），并同回合并发 `conversations:read` 收齐结果。多子代理并发写码期，`Implementer` **严禁各自申请热机或跑编译/测试**（仅做本地写码与零编译静态检查，杜绝 N 路并发抢机测试带来的高开销与卡顿）；无冲突分支由主代理聚合脚本直接合拢至集成分支（有冲突再派 **Merger**），首次合并后即开 Draft PR（关联关闭父 Spec 与全部子工单，改动命中 `ui_paths` 时在初始 PR 正文即附视觉证据或 `[skip-visual: <理由>]`），并经 `send_message` 复用空闲同角色槽位。
-- **集中 `Verify ↔ Fix` 循环与热机全程长持**：全部并发工单合拢至集成分支后，由 Commander 统一 `devbox acquire --owner <commander-owner> ...` 拿下 **1 台热机并全程持续持有租约**（把 `run_id` 与 `owner` 透传给 `Verifier`，**严禁 `Verifier` 每测完一轮就 `release`**）。主代理派发专职 **Verifier** 统一编译与测试：测出问题 → 落盘精简失败摘要 → 派发/经 `send_message` 复用 **Fixer** 集中修复 → 再经 `send_message` 复用 **Verifier** 复测，如此循环直至 100% 绿灯（遵循单回合 10 子代理上限及 `Verifier` ≤ 3 轮、`Fixer` 同错 ≤ 2 轮换新接力护栏）；仅在终验全绿收尾、波次边界 `【自动续跑】` 交棒或用户主动 `handoff` 时，才由 Commander 统一 `devbox release` 归还热机。
-- **主干漂移回派、`SPEC_INVALIDATED` 回退与强制接力**：主干漂移冲突一律经 `send_message` 回派原实现/修复槽位变基（严禁主代理手解冲突）；既有问题直接根治、`SPEC_INVALIDATED` 计划级硬回退（2 次防抖动上限）与事中强制接力/老化上限按 `references/decision-and-evidence.md` 与 `references/subagent-relay.md` 执行。
-- 全部工单合入后将 Spec 与工单切为 `In review`，由独立 **Reviewer**（`code-review`）+ **Fixer** 清零问题，并经统一 **Verifier** 按 `verify-routing` 完成远程验收（已配 Dagu 时走 Windows + WSL2 Linux，仅硬分支保护时补云端 CI；否则走热机池 / 公开仓 Actions CI 或私有仓 `ci-worker`）。
+- **写测分离（全员并发纯写码 + 委派集成运维）**：对全部就绪前沿工单同回合并发派发 **Worker Pool `Implementer` 子 Agent**（独立 worktree、推送前强制 `git fetch && git rebase`），并同回合并发 `conversations:read` 收齐结果。多子代理并发写码期，`Implementer` **严禁各自申请热机或跑编译/测试**（仅做本地写码与零编译静态检查）。所有批量 `gh-issue-ops.mjs` 状态流转（`In progress` / `In review` / `Done`）、无冲突分支合拢至集成分支与首次合并后开 Draft PR（关联关闭父 Spec 与全部子工单，改动命中 `ui_paths` 时在初始 PR 正文即附视觉证据或 `[skip-visual: <理由>]`）一律委派给 **`Integrator / Ops`** 子代理（遇合并冲突时派发 **`Merger`**）。
+- **集中 `Verify ↔ Fix` 循环与热机全程长持**：全部并发工单合拢至集成分支后，由 **`Integrator / Ops`** 统一执行 `devbox acquire --owner <run-owner> ...` 拿下 **1 台热机并把 `run_id` 与 `owner` 回传 Commander 状态面板**（全程持续持有租约，**严禁 `Verifier` 每测完一轮就 `release`**）。Commander 派发专职 **`Verifier`** 统一编译与测试：测出问题 → 落盘精简失败摘要 → 派发/经 `send_message` 复用 **`Fixer`** 集中修复 → 再经 `send_message` 复用 **`Verifier`** 复测，如此循环直至 100% 绿灯（遵循 `Verifier` ≤ 3 轮、`Fixer` 同错 ≤ 2 轮换新接力护栏；逼近单回合子代理软上限时外置检查点并输出 `【自动续跑：...】`）；仅在终验全绿收尾、波次边界 `【自动续跑】` 交棒或用户主动 `handoff` 时，再委派 **`Integrator / Ops`** 执行 `devbox release` 归还热机。
+- **主干漂移回派、`SPEC_INVALIDATED` 回退与强制接力**：主干漂移冲突一律经 `send_message` 回派原实现/修复槽位变基（严禁主代理手解冲突）；既有问题直接根治（由在途执行子代理或新派 `Fixer`/`Implementer` 落实，严禁 Commander 亲自动手）、`SPEC_INVALIDATED` 计划级硬回退（2 次防抖动上限）与事中强制接力/老化上限按 `references/decision-and-evidence.md` 与 `references/subagent-relay.md` 执行。
+- 全部工单合入后由 **`Integrator / Ops`** 将 Spec 与工单切为 `In review`，派发独立 **`Reviewer`**（`code-review`；中大型 diff 可按维度并发派发 2–3 个只读 Reviewer，如架构/逻辑审查与测试/门禁/UI 规范审查）+ **`Fixer`** 清零问题，再经统一 **`Verifier`** 按 `verify-routing` 完成远程验收（已配 Dagu 时走 Windows + WSL2 Linux，仅硬分支保护时补云端 CI；否则走热机池 / 公开仓 Actions CI 或私有仓 `ci-worker`）。
 
 ### 阶段 3：强制直合默认分支、合后终验与联邦下游级联
-- **主仓库硬性合入门禁**：
-  1. 命中 `.github/visual-manifest.toml` `ui_paths` 的 PR 必须**待 UI 代码彻底冻结**（无在途 UI `Fixer` 改动）后再派发 `Visual Verifier`，确保视觉证据严格对应最终合入的 HEAD SHA；在非 Draft PR 上确认 `gate.yml` 视觉门禁绿灯；视觉收口时一律直接读取磁盘 `visual-evidence.md` 文件或原始 `visual-attach` CLI stdout 中的裸 `user-attachments` URL 作为唯一真源（严禁从子代理自然语言回执复制 URL，防止平台改写链接）；UI 父 `spec` 关单前发布 4 段式《视觉收口简报》并委派 `visual-boards` 更新画廊（压缩参数与简报模板见 [references/tier-workflows.md](references/tier-workflows.md) 第 3 节）。
-  2. 凡变更涉及 `Cargo.toml`、`*/Cargo.toml` 或 `submodules/*` 的 Rust 仓库 PR，合并前必须在热机通过 `cargo metadata --locked --format-version 1 >/dev/null`（或 `devbox lock-sync --check`）校验，杜绝 `Cargo.lock` 失步合入主干导致发版失败。
-  3. 凡 PR 执行了 `git rebase origin/<default_branch>` 且上游存在新提交，合并前必须在热机上重新验证受影响测试子集。确认通过后转为 Ready for Review 并按仓库线性策略（优先 `rebase`/`squash`）执行合并（多 PR 波次走带 `set -e` 的单次聚合脚本）。
-  4. **合后核验与分支清理防呆**：必须先确认 `gh pr view <N> --json state,mergedAt -q '.state == "MERGED"'`（或 REST `.merged == true`），再关闭主 Issue 与切 `Done`，顺手执行 `node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs cleanup-merged-branches --pr <N>` 清理已合并子工单远端分支，并确认 `verify-issue --issue <N> --expect-status Done`（或 `verify-spec --spec <N>`）通过。
-- **Q 档合后终验**：全部修复 PR 合并后执行合后终验，100% 绿灯后再推进 QA 水位线（`references/tier-workflows.md` 第 2 节）。
-- **联邦下游级联**：涉及 `pengj-templates` 或任意上游库/子仓时，先运行 `node .agents/skills/go/scripts/discover-dependents.mjs --upstream <owner/repo> --markdown`，按拓扑序逐仓拉起 1 个全新子代理完成适配、验收与合并（`references/cross-repo-topology.md`），确认全部受影响活跃仓均已 `MERGED`。
+- **主仓库硬性合入门禁（由 `Visual Verifier` / `Verifier` / `Integrator / Ops` 子代理执行，严禁 Commander 亲自跑命令）**：
+  1. 命中 `.github/visual-manifest.toml` `ui_paths` 的 PR 必须**待 UI 代码彻底冻结**（无在途 UI `Fixer` 改动）后再派发 `Visual Verifier`，确保视觉证据严格对应最终合入的 HEAD SHA；在非 Draft PR 上确认 `gate.yml` 视觉门禁绿灯；视觉收口时由 `Integrator / Ops`（或 Commander 仅读指针文件）直接从磁盘 `visual-evidence.md` 文件或原始 `visual-attach` CLI stdout 读取裸 `user-attachments` URL 作为唯一真源（严禁从子代理自然语言回执复制 URL）；UI 父 `spec` 关单前发布 4 段式《视觉收口简报》并委派 `visual-boards` 更新画廊（压缩参数与简报模板见 [references/tier-workflows.md](references/tier-workflows.md) 第 3 节）。
+  2. 凡变更涉及 `Cargo.toml`、`*/Cargo.toml` 或 `submodules/*` 的 Rust 仓库 PR，合并前由 `Verifier` 在热机通过 `cargo metadata --locked --format-version 1 >/dev/null`（或 `devbox lock-sync --check`）校验，杜绝 `Cargo.lock` 失步合入主干导致发版失败。
+  3. 凡 PR 执行了 `git rebase origin/<default_branch>` 且上游存在新提交，合并前由 `Verifier` 在热机上重新验证受影响测试子集。确认通过后由 **`Integrator / Ops`** 转为 Ready for Review 并按仓库线性策略（优先 `rebase`/`squash`）执行合并（多 PR 波次走带 `set -e` 的单次聚合脚本）。
+  4. **合后核验与分支清理防呆**：由 **`Integrator / Ops`** 先确认 `gh pr view <N> --json state,mergedAt -q '.state == "MERGED"'`（或 REST `.merged == true`），再关闭主 Issue 与切 `Done`，执行 `gh-issue-ops.mjs cleanup-merged-branches --pr <N>` 清理已合并子工单远端分支，并确认 `verify-issue --issue <N> --expect-status Done`（或 `verify-spec --spec <N>`）通过。
+- **Q 档合后终验**：委派 `QA Shard Inspector` / `Verifier` 执行合后终验，100% 绿灯后再由 `Integrator / Ops` 推进 QA 水位线（`references/tier-workflows.md` 第 2 节）。
+- **联邦下游级联（同拓扑层并发）**：涉及 `pengj-templates` 或任意上游库/子仓时，先委派 **`Integrator / Ops`** 运行 `node .agents/skills/go/scripts/discover-dependents.mjs --upstream <owner/repo> --markdown` 与派前过滤；随后 Commander 按拓扑层**同回合并发拉起同一层所有受影响下游仓各自独立的全新 `Downstream Propagator` 子代理**（`references/cross-repo-topology.md`），逐层推进（逼近单回合子代理软上限时走 `【自动续跑：...】` 换新回合继续并发），直至全部受影响活跃仓均已 `MERGED`。
 
 ### 阶段 4：面向人的交付总结（说人话，禁工程流水账）与哨兵收口
 写给稍后回看会话的真人看，而不是写工程审计日志。读者不用翻回最初的提示词、不用点开 GitHub，10 秒内就必须一眼看懂**到底做好了什么功能、修好了什么实际问题**：

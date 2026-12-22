@@ -17,8 +17,8 @@
 进入 **Q 档**（`/go /qa-accept` 或 `/qa-accept --auto`）时：
 
 1. 严格执行 `qa-accept` 的 5 段式编排骨架与物理显卡实机零破坏安全红线（隔离 worktree、共享 `CARGO_TARGET_DIR` + `bque` 排队、Windows 共享 target 禁 `sccache`、物理显卡实机 GPU 与云端桌面热机 Lavapipe 自动切换）。
-2. 将验收范围切分为 **3–5 个串行批次**，逐批派发有界 **QA 分片子 Agent** 执行，主上下文保持极薄。
-3. **唯一草稿 Spec 原地归集（禁零散裸 Issue）**：首次发现缺陷时建立**唯一 1 份 `Backlog` 草稿 `spec` Issue**（`gh-issue-ops.mjs create-issue --draft`，`spec(<scope>): ...`），后续每批发现的缺陷与日志/截图证据原地追加至该草稿 `spec`（归集期用 `verify-issue --draft` 校验）。
+2. 将验收范围切分为 **3–5 个批次**派发给有界 **QA 分片子 Agent**，主上下文保持极薄：**无硬件争抢的批次（静态/逻辑/无头或独立云端热机）同回合并发执行**，仅争抢同一台物理显卡或本机 Dagu 节点的重型批次串行排队。
+3. **唯一草稿 Spec 原地归集（禁零散裸 Issue，委派 `Integrator / Ops` / `Planner` 执行）**：首次发现缺陷时委派 `Integrator / Ops`（或 `Planner`）建立**唯一 1 份 `Backlog` 草稿 `spec` Issue**（`gh-issue-ops.mjs create-issue --draft`，`spec(<scope>): ...`），后续每批发现的缺陷与日志/截图证据原地追加至该草稿 `spec`（归集期用 `verify-issue --draft` 校验）——严禁在 Commander 主上下文直接调 `gh`。
 4. 全部批次巡检完成后，对归集完成的草稿 `spec` 执行**对抗式双代理 Grill**，锁死根因聚类、无冲突文件边界与验收门禁，随后派发全新 **Planner**（严禁复用 `Griller` 槽位）经单次合批反向请示完成 `to-spec` 定稿与 `to-tickets` 拆单（不带 `--draft` 通过 `verify-spec`）。
 5. **合后终验与水位线推进**：全部修复 PR 合并进默认分支后，执行合后终验（优先通过 `send_message` 复用已完成槽位以节约会话额度），清理临时 worktree/DAG，确认 100% 绿灯后再推进 QA 水位线。
 
