@@ -796,3 +796,339 @@ fn manifest_sha256_mismatch_fails_closed_without_full_package_fallback() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn github_api_discovery_uses_mirror_when_origin_fails_and_respects_direct_only() {
+    let releases_json = r#"[{
+        "tag_name": "v2.5.0",
+        "draft": false,
+        "prerelease": false,
+        "html_url": "https://github.com/unbound-ui/demo-app/releases/tag/v2.5.0",
+        "assets": [{
+            "name": "update-manifest-linux-x64.json",
+            "browser_download_url": "https://github.com/unbound-ui/demo-app/releases/download/v2.5.0/update-manifest-linux-x64.json"
+        }]
+    }]"#;
+    let mirror_url = spawn_single_response_server(
+        "200 OK",
+        "application/json",
+        String::from(releases_json),
+        Duration::ZERO,
+        None,
+    );
+    let mirror_origin = mirror_url
+        .rsplit_once('/')
+        .map(|(prefix, _)| prefix.to_string())
+        .unwrap();
+
+    // 模拟不可达 origin（立即返回 503），启用镜像时应通过镜像成功发现新版本
+    let origin_503 = spawn_single_response_server(
+        "503 Service Unavailable",
+        "text/plain",
+        String::from("down"),
+        Duration::ZERO,
+        None,
+    );
+
+    let mut profile = SharedNetworkProfile::default();
+    profile.proxy.mode = unbound_updater::ProxyMode::Direct;
+    profile.mirror_rules = vec![unbound_updater::UrlMirrorRule {
+        id: String::from("test-api-mirror"),
+        name: String::from("Test API Mirror"),
+        enabled: true,
+        mode: unbound_updater::MirrorRuleMode::HostReplace,
+        match_patterns: vec![String::from("127.0.0.1")],
+        target: mirror_origin.clone(),
+        priority: 10,
+        bypass_proxy: true,
+        fallback_to_origin: true,
+        last_latency_ms: None,
+        builtin: false,
+    }];
+    let client = MirrorHttpClient::new(profile.clone(), "unbound-test/1.0").expect("client");
+    let cache = ReleaseDiscoveryCache::new();
+
+    let discovered = discover_github_release_from_api_url(
+        &client,
+        &origin_503,
+        "unbound-ui/demo-app",
+        ReleaseChannel::Stable,
+        "linux-x64",
+        Some("2.0.0"),
+        &cache,
+        None,
+    )
+    .expect("mirror fallback for GitHub API must succeed")
+    .expect("v2.5.0 should be discovered");
+    assert_eq!(discovered.tag, "v2.5.0");
+    assert_eq!(discovered.source, DiscoverySource::GitHubApi);
+
+    // DirectOnly 模式下不得走镜像，必须直连并暴露 origin 503 错误
+    let origin_503_direct = spawn_single_response_server(
+        "503 Service Unavailable",
+        "text/plain",
+        String::from("down"),
+        Duration::ZERO,
+        None,
+    );
+    profile.mirror_routing_mode = unbound_updater::MirrorRoutingMode::DirectOnly;
+    let direct_client = MirrorHttpClient::new(profile, "unbound-test/1.0").expect("direct client");
+    let direct_cache = ReleaseDiscoveryCache::new();
+    let err = discover_github_release_from_api_url(
+        &direct_client,
+        &origin_503_direct,
+        "unbound-ui/demo-app",
+        ReleaseChannel::Stable,
+        "linux-x64",
+        Some("2.0.0"),
+        &direct_cache,
+        None,
+    )
+    .expect_err("DirectOnly must bypass mirrors and return origin failure");
+    assert!(err.is_network_related());
+}
+
+#[test]
+fn unsigned_stable_discovery_succeeds_via_latest_manifest_when_api_fails() {
+    let manifest = UpdateManifest {
+        schema_version: 1,
+        version: String::from("2.6.0"),
+        channel: String::from("stable"),
+        platform: String::from("linux-x64"),
+        published_at: String::from("2026-12-23T00:00:00Z"),
+        full_package: None,
+        components: Vec::new(),
+        files: vec![ManifestFile {
+            path: String::from("app.bin"),
+            sha256: "a".repeat(64),
+            size: 1024,
+            executable: true,
+            component: String::from("app"),
+            archive_url: String::from("http://127.0.0.1/app.pjlz"),
+            archive_sha256: "b".repeat(64),
+            archive_size: 512,
+            compression: String::from("lz"),
+        }],
+        deltas: Vec::new(),
+        removed_files: Vec::new(),
+        signature_ed25519_hex: None,
+    };
+    let latest_url = spawn_single_response_server(
+        "200 OK",
+        "application/json",
+        manifest.to_json_pretty(),
+        Duration::ZERO,
+        None,
+    );
+    let api_503 = spawn_single_response_server(
+        "503 Service Unavailable",
+        "text/plain",
+        String::from("api unavailable"),
+        Duration::ZERO,
+        None,
+    );
+
+    let client = test_client();
+    let cache = ReleaseDiscoveryCache::new();
+    let mut opts = MultiSourceDiscoveryOptions::new(
+        "unbound-ui/demo-app",
+        ReleaseChannel::Stable,
+        "linux-x64",
+        Some(String::from("2.0.0")),
+    );
+    opts.latest_manifest_url_override = Some(latest_url.clone());
+    opts.api_url_override = Some(api_503);
+    opts.signature_verifier = None;
+
+    let discovered = discover_release_multi_source_with_cache(&client, &opts, &cache)
+        .expect("unsigned stable discovery must succeed via latest manifest when API fails")
+        .expect("v2.6.0 should be discovered");
+    assert_eq!(discovered.source, DiscoverySource::LatestPlatformManifest);
+    assert_eq!(discovered.tag, "v2.6.0");
+    assert_eq!(discovered.manifest_url, latest_url);
+}
+
+#[test]
+fn stable_discovery_races_latest_manifest_and_api_concurrently() {
+    let manifest = UpdateManifest {
+        schema_version: 1,
+        version: String::from("2.7.0"),
+        channel: String::from("stable"),
+        platform: String::from("linux-x64"),
+        published_at: String::from("2026-12-23T00:00:00Z"),
+        full_package: None,
+        components: Vec::new(),
+        files: vec![ManifestFile {
+            path: String::from("app.bin"),
+            sha256: "a".repeat(64),
+            size: 1024,
+            executable: true,
+            component: String::from("app"),
+            archive_url: String::from("http://127.0.0.1/app.pjlz"),
+            archive_sha256: "b".repeat(64),
+            archive_size: 512,
+            compression: String::from("lz"),
+        }],
+        deltas: Vec::new(),
+        removed_files: Vec::new(),
+        signature_ed25519_hex: None,
+    };
+
+    // 场景 A：API 慢响应 2s，latest manifest 立即返回 -> 竞速应在 <800ms 内由 latest manifest 胜出
+    let fast_latest = spawn_single_response_server(
+        "200 OK",
+        "application/json",
+        manifest.to_json_pretty(),
+        Duration::ZERO,
+        None,
+    );
+    let slow_api = spawn_single_response_server(
+        "200 OK",
+        "application/json",
+        String::from("[]"),
+        Duration::from_secs(2),
+        None,
+    );
+    let client = test_client();
+    let cache = ReleaseDiscoveryCache::new();
+    let mut opts = MultiSourceDiscoveryOptions::new(
+        "unbound-ui/demo-app",
+        ReleaseChannel::Stable,
+        "linux-x64",
+        Some(String::from("2.0.0")),
+    );
+    opts.latest_manifest_url_override = Some(fast_latest);
+    opts.api_url_override = Some(slow_api);
+    let started = Instant::now();
+    let res = discover_release_multi_source_with_cache(&client, &opts, &cache)
+        .expect("race should succeed via fast latest manifest")
+        .expect("update found");
+    let elapsed = started.elapsed();
+    assert_eq!(res.source, DiscoverySource::LatestPlatformManifest);
+    assert_eq!(res.tag, "v2.7.0");
+    assert!(
+        elapsed < Duration::from_millis(800),
+        "latest manifest should win race without waiting for 2s slow API, took {elapsed:?}"
+    );
+
+    // 场景 B：latest manifest 慢响应 2s，API 立即返回 -> 竞速应在 <800ms 内由 API 胜出
+    let slow_latest = spawn_single_response_server(
+        "200 OK",
+        "application/json",
+        manifest.to_json_pretty(),
+        Duration::from_secs(2),
+        None,
+    );
+    let releases_json = r#"[{
+        "tag_name": "v2.8.0",
+        "draft": false,
+        "prerelease": false,
+        "html_url": "https://github.com/unbound-ui/demo-app/releases/tag/v2.8.0",
+        "assets": [{
+            "name": "update-manifest-linux-x64.json",
+            "browser_download_url": "https://github.com/unbound-ui/demo-app/releases/download/v2.8.0/update-manifest-linux-x64.json"
+        }]
+    }]"#;
+    let fast_api = spawn_single_response_server(
+        "200 OK",
+        "application/json",
+        String::from(releases_json),
+        Duration::ZERO,
+        None,
+    );
+    let mut opts_b = MultiSourceDiscoveryOptions::new(
+        "unbound-ui/demo-app",
+        ReleaseChannel::Stable,
+        "linux-x64",
+        Some(String::from("2.0.0")),
+    );
+    opts_b.latest_manifest_url_override = Some(slow_latest);
+    opts_b.api_url_override = Some(fast_api);
+    let started_b = Instant::now();
+    let res_b = discover_release_multi_source_with_cache(&client, &opts_b, &cache)
+        .expect("race should succeed via fast API")
+        .expect("update found");
+    let elapsed_b = started_b.elapsed();
+    assert_eq!(res_b.source, DiscoverySource::GitHubApi);
+    assert_eq!(res_b.tag, "v2.8.0");
+    assert!(
+        elapsed_b < Duration::from_millis(800),
+        "API should win race without waiting for 2s slow latest manifest, took {elapsed_b:?}"
+    );
+}
+
+#[test]
+fn signed_stable_discovery_rejects_unsigned_latest_manifest_fail_closed() {
+    let signing_key = SigningKey::from_bytes(&[0xbbu8; 32]);
+    let pub_hex = encode_hex_lower(&signing_key.verifying_key().to_bytes());
+    let verifier = Arc::new(
+        Ed25519ManifestVerifier::from_public_key_hex(Some(&pub_hex)).expect("valid verifier"),
+    );
+
+    let unsigned_manifest = UpdateManifest {
+        schema_version: 1,
+        version: String::from("3.1.0"),
+        channel: String::from("stable"),
+        platform: String::from("linux-x64"),
+        published_at: String::from("2026-12-23T00:00:00Z"),
+        full_package: None,
+        components: Vec::new(),
+        files: vec![ManifestFile {
+            path: String::from("app.bin"),
+            sha256: "a".repeat(64),
+            size: 1024,
+            executable: true,
+            component: String::from("app"),
+            archive_url: String::from("http://127.0.0.1/app.pjlz"),
+            archive_sha256: "b".repeat(64),
+            archive_size: 512,
+            compression: String::from("lz"),
+        }],
+        deltas: Vec::new(),
+        removed_files: Vec::new(),
+        signature_ed25519_hex: None,
+    };
+
+    let index_404 = spawn_single_response_server(
+        "404 Not Found",
+        "text/plain",
+        String::from("Not Found"),
+        Duration::ZERO,
+        None,
+    );
+    let unsigned_latest_url = spawn_single_response_server(
+        "200 OK",
+        "application/json",
+        unsigned_manifest.to_json_pretty(),
+        Duration::ZERO,
+        None,
+    );
+    let api_503 = spawn_single_response_server(
+        "503 Service Unavailable",
+        "text/plain",
+        String::from("down"),
+        Duration::ZERO,
+        None,
+    );
+
+    let client = test_client();
+    let cache = ReleaseDiscoveryCache::new();
+    let mut opts = MultiSourceDiscoveryOptions::new(
+        "unbound-ui/demo-app",
+        ReleaseChannel::Stable,
+        "linux-x64",
+        Some(String::from("2.0.0")),
+    );
+    opts.default_channel_index_url_override = Some(index_404);
+    opts.latest_manifest_url_override = Some(unsigned_latest_url);
+    opts.api_url_override = Some(api_503);
+    opts.signature_verifier = Some(verifier);
+
+    let err = discover_release_multi_source_with_cache(&client, &opts, &cache)
+        .expect_err("signed stable discovery must reject unsigned latest manifest");
+    assert!(
+        matches!(err, UpdaterError::CoreUpdate(UpdateError::Signature(_)))
+            || err.is_network_related(),
+        "expected signature or fallback error, got: {err:?}"
+    );
+}
