@@ -48,6 +48,9 @@ These are the failure modes of LLM-written interfaces specifically. They matter 
 | 31 | **Inverted semantic color polarity & stale outcome copy** | Healthy states use warning yellow/red or conflict states fall back to neutral grey; empty/no-conflict dialogs retain warning icons, copy, or primary labels (e.g., "Ignore & launch") | `§5.2.3 §2.1` | Bind color strictly to semantic polarity (healthy ≠ warning/danger; conflict ≠ neutral); switch icon, copy, and primary button label dynamically for zero-conflict/empty outcomes |
 | 32 | **Shifting sibling tab anchors, colliding row tracks & raw units** | Switching peer tabs reverses tab bar and page title order; checkbox/title/badge/action share one track causing overlap or hard clipping; zero title–subtitle gap; raw bytes/ms; mismatched preview examples; orphan grid tail rows | `§3.6 §4.3 §6.5` | Lock skeleton anchor order across sibling tabs; assign separate non-overlapping row tracks with minimum title–subtitle spacing; format bytes as KB/MB/GB and long ms as seconds; keep same-page previews consistent and balance grid/swatch columns |
 | 33 | **Unfolded low-frequency helpers & alert/button sprawl** | Bulk-paste/raw-text import defaults to expanded; consecutive similar alert banners stack unmerged; ≥4 peer "add" buttons clutter a row | `§2.4 §8.4` | Collapse bulk-paste/raw-text import by default; merge consecutive similar alerts into one collapsible summary; consolidate ≥4 sibling "add" buttons into a dropdown menu |
+| 34 | **Insert-only / disable-only trap (Broken CRUD symmetry)** | Users can insert/create items (presets, rules, entries) and toggle them off, but cannot edit or delete them—leaving junk items forever without an explicit immutability rule | `§9.1` | Audit full CRUD + Toggle + Reset lifecycle for every user-manageable entity; separate protected built-ins (disable/reset/copy) from user items (full edit & delete) |
+| 35 | **Irreversible destructive click or dead-end modal** | Clicking Delete/Reset wipes data immediately with no Undo or confirmation, or an edit flow lacks a clean lossless Cancel/`Esc` exit | `§9.2` | Provide Undo (preferred) or explicit confirmation naming the target; edit isolated drafts with lossless Cancel/`Esc` rollback |
+| 36 | **Silent edit discard & uncalibrated friction** | Switching tabs or closing a panel silently drops unsaved input; destructive buttons sit flush against primary actions with equal visual weight | `§9.3 §9.6` | Clarify instant-apply vs. dirty save state; guard unsaved changes; keep frequent positive flows 1–2 steps while spatially separating rare destructive actions |
 
 **The pattern behind the pattern:** almost every entry is a *local* decision that is individually defensible and wrong in aggregate. Generation is local; design is global. That is the structural reason a generate-only flow needs the audit pass described in `SKILL.md` → *Composing with design generators*.
 
@@ -56,6 +59,17 @@ These are the failure modes of LLM-written interfaces specifically. They matter 
 ## Part 2 — Symptom → diagnosis
 
 Start from the complaint.
+
+### "It feels awkward / broken / illogical to use"
+
+| Check | Rule |
+|---|---|
+| Can the user create/insert an item without being able to edit or delete it? | `§9.1` |
+| Does Cancel/`Esc` fail to roll back, or does Delete wipe data with no Undo/confirm? | `§9.2` |
+| Did an action give no feedback, or silently drop unsaved edits on navigation? | `§9.3` |
+| Does a switch, button, or blur handler behave differently from user expectations? | `§9.4` |
+| Are disabled buttons unexplained, or invalid inputs only caught after full submission? | `§9.5` |
+| Is a frequent task buried in clicks, or a destructive button flush next to Save/Add? | `§9.6` |
 
 ### "It looks busy / noisy / cluttered"
 
