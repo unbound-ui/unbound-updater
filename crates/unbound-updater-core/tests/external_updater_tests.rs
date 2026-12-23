@@ -1483,17 +1483,41 @@ fn format_windows_command_line_handles_spaces_quotes_and_trailing_backslashes() 
     );
 }
 
+fn wait_for_marker_line(marker: &std::path::Path, timeout: std::time::Duration) -> String {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Ok(content) = fs::read_to_string(marker) {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for non-empty marker file: {}",
+            marker.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_relaunch_via_shell_execute_passes_working_dir_and_reports_missing_exe() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let tmp = TempDir::new("win-relaunch-shell");
     let work_dir = tmp.path().join("work dir");
     fs::create_dir_all(&work_dir).unwrap();
     let marker = tmp.path().join("cwd-marker.txt");
+    let marker_tmp = tmp.path().join("cwd-marker.txt.tmp");
     let script = tmp.path().join("probe-relaunch.cmd");
-    let script_body = format!("@echo off\r\necho %CD%>\"{}\"\r\n", marker.display());
+    let script_body = format!(
+        "@echo off\r\necho %CD%>\"{}\"\r\nmove /y \"{}\" \"{}\" >nul\r\n",
+        marker_tmp.display(),
+        marker_tmp.display(),
+        marker.display()
+    );
     fs::write(&script, script_body.as_bytes()).unwrap();
 
     let runtime = unbound_updater_core::SystemExternalUpdaterRuntime;
@@ -1505,14 +1529,7 @@ fn windows_relaunch_via_shell_execute_passes_working_dir_and_reports_missing_exe
         "returned pid must be non-zero when present"
     );
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !marker.exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let observed_cwd = fs::read_to_string(&marker)
-        .expect("probe script should write working directory marker")
-        .trim()
-        .to_owned();
+    let observed_cwd = wait_for_marker_line(&marker, Duration::from_secs(10));
     assert_eq!(
         observed_cwd.to_ascii_lowercase(),
         work_dir.to_string_lossy().to_ascii_lowercase()
@@ -1532,28 +1549,27 @@ fn windows_relaunch_via_shell_execute_passes_working_dir_and_reports_missing_exe
 #[cfg(windows)]
 #[test]
 fn windows_launch_executable_passes_args_with_spaces_and_trailing_backslashes() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let tmp = TempDir::new("win-launch-args");
     let work_dir = tmp.path().join("cwd");
     fs::create_dir_all(&work_dir).unwrap();
     let marker = tmp.path().join("args-marker.txt");
+    let marker_tmp = tmp.path().join("args-marker.txt.tmp");
     let script = tmp.path().join("probe-args.cmd");
-    let script_body = format!("@echo off\r\necho %~1^|%~2>\"{}\"\r\n", marker.display());
+    let script_body = format!(
+        "@echo off\r\necho %~1^|%~2>\"{}\"\r\nmove /y \"{}\" \"{}\" >nul\r\n",
+        marker_tmp.display(),
+        marker_tmp.display(),
+        marker.display()
+    );
     fs::write(&script, script_body.as_bytes()).unwrap();
 
     let args = vec![s("hello world"), s(r"C:\Temp Dir\sub")];
     unbound_updater_core::launch_executable(&script, &args, Some(&work_dir))
         .expect("launch_executable should pass arguments cleanly");
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !marker.exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let observed = fs::read_to_string(&marker)
-        .expect("probe script should write args marker")
-        .trim()
-        .to_owned();
+    let observed = wait_for_marker_line(&marker, Duration::from_secs(10));
     assert_eq!(observed, r"hello world|C:\Temp Dir\sub");
 }
 
@@ -1561,7 +1577,7 @@ fn windows_launch_executable_passes_args_with_spaces_and_trailing_backslashes() 
 #[test]
 fn unix_relaunch_sets_working_dir_and_reports_missing_exe() {
     use std::os::unix::fs::PermissionsExt;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let tmp = TempDir::new("unix-relaunch");
     let work_dir = tmp.path().join("work dir");
@@ -1580,14 +1596,7 @@ fn unix_relaunch_sets_working_dir_and_reports_missing_exe() {
         .expect("unix relaunch should spawn probe script");
     assert!(pid.is_some_and(|id| id > 0));
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !marker.exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    let observed = fs::read_to_string(&marker)
-        .expect("probe script should write working directory")
-        .trim()
-        .to_owned();
+    let observed = wait_for_marker_line(&marker, Duration::from_secs(5));
     assert_eq!(
         fs::canonicalize(&observed).unwrap(),
         fs::canonicalize(&work_dir).unwrap()
