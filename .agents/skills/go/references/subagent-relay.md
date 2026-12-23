@@ -38,6 +38,8 @@
 | **Visual Verifier（视觉验收）** | 待 UI 代码彻底冻结后执行 L3.5/L4 实机截录与 6 项视觉 QA 门禁，通过 `gh --attach` 上传 WebP/MP4，将裸 `user-attachments` URL 写入 `visual-evidence.md` 并委派 `visual-boards` 更新画廊 | 独立云端桌面热机 / 采图 worktree |
 | **Reviewer（独立审查）** | 首步自读 `code-review`，对集成分支 diff 执行独立审查与架构健康度门禁（中大型 PR 按维度并发派发 2–3 个只读 Reviewer，如架构/逻辑 vs 测试/门禁/UI 规范）；完整审查清单落盘并回传 ≤ 15 行回执 | 集成分支只读全新上下文 |
 | **Fixer（集中修复）** | 一次性清零 Reviewer 提出的全部问题；推送前强制 `git fetch && git rebase`。CI 失败日志拉取与根因诊断一律由当前子代理承担，仅向 Commander 回传精炼根因摘要；遇疑难或非确定性故障按指针自读 `diagnosing-bugs/SKILL.md`，若日志阅读饱和则按事中接力规则 3 落盘 `handoff` 换新再改写 | 集成分支 worktree |
+| **Intent Extractor / UX Critic / Feasibility Mapper / Parity QA（净室 UI 重构专员）** | 自读 `ui-refactor`，各自独立承担净室需求提炼、Playwright 交互评审、三态控件映射（含异步 `ui-gap` 留单）或实机保真 QA | 严格每阶段/每轮全新上下文（严禁复用） |
+| **Skill Evolver（上游技能进化专员）** | 自读 `ui-skill-evolver`，接收 `≤ 10` 行经验包，按第一性原理更新上游真源/静态门禁并热同步当前活跃下游仓，仅回传 `≤ 5` 行回执 | 独立全新上下文（与主工作区彻底隔离） |
 | **Downstream Propagator（下游传播）** | 负责 **1 个下游仓库** 的同步、破坏性适配、CI 验收与直合主分支（格式化修正统一执行 `devbox --run-id <ID> fmt-diff --workdir <repo>`，自动拉取并本地应用，勿手写 stdout 正则解析） | 严格 1 仓 1 全新上下文（严禁跨仓复用） |
 
 ## 3. 步数压缩、固定槽位池、跨技能槽位隔离与强制接力触发线
@@ -57,7 +59,7 @@
     - `QA Shard Inspector`：连续完成 **≤ 2 个轻量 QA 分片批次**后退休（若单批触发深度排错或大日志则 `1/1` 即退）；
     - 每波常规并发槽位目标 **4–5 个**（如 `Worker-1..5`）——凡本波有 2–5 个独立任务，一律同回合并发全部派发，不人为拆成串行。
     - **单回合子代理数软预警（8–9 个子代理）与波次边界交棒（绝不因此压低并发）**：主代理持续计数本回合累计拉起的子代理总数；一旦达到 **8–9 个**——或上游合入后本回合已派发 **>= 7 个子代理**且仍有 **>= 2 个下游仓库**待级联——**严禁**借口省槽位把并行压成串行或让 Commander 亲自顶上干活，而是立刻干净收口当前波次、外置检查点并输出 `【自动续跑：<步骤指纹>】`，让下一波在新回合满并发执行（避开 10 个子代理硬上限）。仅允许原 `Implementer` / `Downstream Propagator` 通过 `send_message` 承接本人 PR 的审查/变基修复（全新槽位留给 `Griller`、`Planner`、`Reviewer` 及所有独立并行任务）。
-    - **严禁跨任务/跨仓复用角色（每次全新上下文）**：`Scout`/`Researcher`、`Griller`、`Evaluator`、`Prototyper`、`Planner`、`Reviewer`、`Integrator / Ops`（单波/单门禁后即退）、`Merger`（单波合并后即退），以及 **`Downstream Propagator`（严格 1 仓 1 全新上下文，杜绝公私仓上下文串台与隐私泄露）**。
+    - **严禁跨任务/跨仓复用角色（每次全新上下文）**：`Scout`/`Researcher`、`Griller`、`Evaluator`、`Prototyper`、`Intent Extractor`、`UX Critic`、`Feasibility Mapper`、`Parity QA`、`Skill Evolver`、`Planner`、`Reviewer`、`Integrator / Ops`（单波/单门禁后即退）、`Merger`（单波合并后即退），以及 **`Downstream Propagator`（严格 1 仓 1 全新上下文，杜绝公私仓上下文串台与隐私泄露）**。
   - QA 分片控制在 **3–5 批**（无硬件冲突的静态/逻辑/无头/独立云端批次并发执行，仅争抢共享物理显卡/本机 Dagu 批次串行）；仅当多处微改动触及**重叠文件**、同一 `giant_file_locks` 或同一配置文件时合包为 1 张工单，严禁把同一 crate 内文件无交集的独立模块粗粒度合包成串行大单。
 - **推送前强制 `rebase` 与主干漂移冲突回派**：
   - 每个实现/修复子代理在 `git push` 开 PR 前必须先执行 `git fetch && git rebase` 对齐目标分支最新 tip，从源头消除大部分合并漂移冲突。
