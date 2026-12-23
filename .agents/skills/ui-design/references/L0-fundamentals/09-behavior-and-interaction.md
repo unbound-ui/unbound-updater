@@ -29,7 +29,8 @@ Every user-manageable entity (presets, rules, entries, tags, profiles, filters, 
 - **Zero State Traps**: No screen, step, or empty state may trap the user without a clear next action or way back.
 
 ### `§9.3` Visibility of System Status & Single-Channel Feedback
-- **Perceptible Outcome**: Every user action MUST produce immediate, unambiguous feedback (in-place state change, loading indicator with preserved layout width, or single-channel status/toast on async completion).
+- **Perceptible Outcome**: Every user action MUST produce immediate, unambiguous feedback (in-place state change, loading indicator with preserved layout width, or single-channel status/toast on async completion). Never pair an inline validation/clamp alert with a duplicate same-copy toast; on runtime language (i18n) switch, immediately re-translate or clear active transient notices to prevent stale-locale text.
+- **Single Source of Truth on Screen**: Any capacity, count, or status readout displayed across multiple regions on the same screen (e.g., preflight card, option list, summary total) MUST derive from one shared state source—never duplicated/hardcoded independently where values can contradict each other.
 - **Dirty vs. Saved Clarity**: Make it unmistakable whether changes apply immediately (instant-apply) or require explicit saving (Save/Cancel bar with dirty indicator). Never silently discard unsaved edits on tab switch, dialog close, or navigation.
 
 ### `§9.4` Conceptual Model & Control Semantic Fidelity
@@ -41,7 +42,7 @@ Every user-manageable entity (presets, rules, entries, tags, profiles, filters, 
 ### `§9.5` Error Prevention & Self-Healing Boundaries
 - **Prevent Before Punishing**: Constrain invalid inputs early (inline validation, range bounds, duplicate checks) rather than letting users fill an entire form only to fail on submit.
 - **Explain Disabled States**: When a primary or expected action is disabled, make the reason discoverable (helper text or tooltip)—never leave users guessing why a button is dead.
-- **Resilient Edge Handling**: Empty strings, duplicate names, rapid double-clicks, and failed async requests must degrade gracefully with actionable recovery (retry / keep user input intact).
+- **Resilient Edge Handling**: Empty strings, duplicate names, rapid double-clicks, validation rejections (e.g., invalid or unsafe input), and failed async requests must degrade gracefully with actionable recovery—always preserve raw user input intact on error re-renders for direct edit and retry, never resetting fields to default or initial values. Error/blocking screens expose **one** primary recovery action; secondary alternatives stay secondary/subtle.
 
 ### `§9.6` Friction Calibration (`B = MAP`)
 - **Low Friction for Frequent Positive Flows**: Keep 80%-frequency actions 1–2 steps away with sensible defaults, inline editing, and keyboard shortcuts.

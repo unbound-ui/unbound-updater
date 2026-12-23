@@ -25,3 +25,4 @@ description: >-
 4. **跳过打磨。** 不写测试、不写超出“能跑起来”之外的错误处理、不做多余抽象。重点是快速学到结论。
 5. **把状态摊在明面上。** 逻辑原型每次动作后、UI 原型每次切换变体时，都打印或渲染出完整的相关状态，让用户直观看到什么变了。
 6. **完成后妥善沉淀。** 把验证出的决策吸收进正式代码，然后将原型本身作为**一手来源**保存下来：提交到一个脱离 main 的一次性分支，并在实现工单上留下指向该分支的上下文指针。把结论（最终拍板的方案以及它回答的问题）也记录在工单或提交里。main 分支只保留已验证的决策。
+7. **可选在线公开预览（与私有原稿严格隔离）。** 当单文件 HTML 原型需要在 GitHub Issue 里提供可直接点击打开的网页链接时，通过 GitHub Contents API 或 `git clone --depth=1` 将导出副本发布至 `pengjiaxusz/static-previews` 的 `main` 分支匿名路径 `p/<YYYYMMDD>-<12位随机hex>/index.html`（直达链接 `https://pengjiaxusz.github.io/static-previews/p/<YYYYMMDD>-<12位随机hex>/index.html`），提交信息统一写 `chore: publish <YYYYMMDD>-<12位随机hex>`（超过 30 天自动清理并压平历史，除非目录内有 `.keep`）。**隔离红线**：留在本地或私有仓库里的原型原稿**不脱敏**（保留真实业务术语与数据以便准确评审）；**仅对从私有仓库导出推送至 `static-previews` 的副本做强制脱敏**——把所有项目名、组织名、路径、源码符号/API、Issue 编号与真实数据替换为通用/无意义占位词（如 `App Shell`、`Panel A`、`Item 01`、`Lorem ipsum`）与中性 `<title>UI Preview</title>`。公开仓库本身发布预览无需替换业务文案。

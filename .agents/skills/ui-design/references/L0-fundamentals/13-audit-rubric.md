@@ -57,7 +57,7 @@ Rendered as a table, most severe first:
 - Off-system values: arbitrary utilities, odd pixel numbers, one-off colors. `§1.5 §3.2 §4.1`
 - More than three text colors or more than two font weights. `§2.2.a §2.2.b`
 - Grey text on a colored background, or white-at-reduced-opacity text. `§2.3 §2.3.a`
-- More than one primary-looking action on a page. `§2.8`
+- More than one primary-looking action on a page (including competing recovery CTAs on error/blocking screens). `§2.8`
 - Inconsistent border radius across components. `§1.4.3`
 - Shadows written per component instead of drawn from the elevation set. `§6.2.1`
 - Depth cues inconsistent with light-from-above. `§6.1.1`
@@ -69,11 +69,13 @@ Rendered as a table, most severe first:
 - Peer actions in the same toolbar or button group mix outlined/filled and borderless plain-text styles without a hierarchy difference.
 - User-facing primary copy is inconsistent in language or missing localization (hard-coded foreign-language strings).
 - High-count homogeneous sub-lists (e.g. rules, mirrors, records) default to fully expanded and crowd the initial viewport.
-- Adjacent rows in the same container mix presence and absence of leading icons, producing staggered left-alignment baselines.
+- Adjacent rows in the same container mix presence/absence of leading icons or place variable-length leading status/action badges without a fixed column width or dedicated grid track, producing staggered primary-label left baselines. `§3.6`
 - Create vs. edit flows fail to distinguish dialog title and initial state, or protected/built-in items lack read-only or "Save as copy" guidance. `§2.1 §8.4`
 - Switching sibling tabs reverses the tab bar and page title order, or row tracks (checkbox / title / badge / action) collide or hard-clip without minimum title–subtitle spacing. `§3.6 §6.5`
 - Raw technical units shown in primary UI (unformatted bytes or long ms instead of KB/MB/GB and seconds), mismatched same-page preview examples, or orphan trailing rows in swatch/grid layouts. `§4.3 §3.6`
 - Low-frequency bulk-paste/raw-text import defaults to expanded, consecutive similar alert banners are unmerged, or ≥4 peer "add" buttons are not collapsed into a dropdown menu. `§2.4 §8.4`
+- On narrow viewports (`≤ 520px`), a top or collapsed summary bar / step header exceeds **20% of viewport height**, squeezing main content or pushing core actions below the fold. `§3.3.1 §3.5`
+- Same-screen regions (e.g., preflight card, option list, summary total) display contradictory capacity or status values because they are hardcoded or derived from separate sources instead of one shared state. `§9.3`
 
 ### P2 — polish
 
@@ -120,7 +122,7 @@ Run in lens order. Every item cites the rule to reference in a finding; full rul
 2. **Reversibility & Escape:** Does `Cancel` / `Esc` roll back cleanly via an isolated draft? Do destructive actions provide Undo or explicit confirmation? `9.2`
 3. **Status & No Silent Loss:** Does every action produce immediate feedback, and are unsaved changes protected from silent discard? `9.3`
 4. **Control Honesty:** Do switches, buttons, inputs, and Enter/Esc/Blur semantics match user conceptual models consistently across sibling views? `9.4`
-5. **Error Prevention:** Are invalid, empty, or duplicate inputs caught early with clear recovery, and are disabled controls explained? `9.5`
+5. **Error Prevention:** Are invalid, empty, or duplicate inputs caught early with clear recovery (preserving raw user input on rejection rather than resetting to defaults), and are disabled controls explained? `9.5`
 6. **Friction Calibration:** Are frequent positive flows low-friction while rare destructive actions are safely separated and guarded? `9.6`
 
 ### Hierarchy — `02-hierarchy.md`
