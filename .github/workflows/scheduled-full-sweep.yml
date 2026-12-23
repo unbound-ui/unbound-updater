@@ -29,4 +29,9 @@ jobs:
       default_branch: main
       submodules: false
       force: ${{ inputs.force || false }}
-    secrets: inherit
+    secrets:
+      SCCACHE_BUCKET: ${{ secrets.SCCACHE_BUCKET }}
+      SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_ENDPOINT }}
+      SCCACHE_REGION: ${{ secrets.SCCACHE_REGION }}
+      SCCACHE_RW_ACCESS_KEY_ID: ${{ secrets.SCCACHE_RW_ACCESS_KEY_ID }}
+      SCCACHE_RW_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_RW_SECRET_ACCESS_KEY }}
