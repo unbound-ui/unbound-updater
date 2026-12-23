@@ -383,6 +383,27 @@ impl SharedNetworkProfile {
             &mut self.seeded_builtin_ids,
             &builtins,
         );
+        // 存量内置 GitHub 镜像规则幂等补齐 `api.github.com` 匹配主机（不覆盖用户自定义修改）
+        for rule in &mut self.mirror_rules {
+            if !rule.is_builtin_github_mirror() {
+                continue;
+            }
+            let Some(template) = builtins.iter().find(|b| b.id == rule.id) else {
+                continue;
+            };
+            let template_has_api = template
+                .match_patterns
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case("api.github.com"));
+            let rule_has_api = rule
+                .match_patterns
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case("api.github.com"));
+            if template_has_api && !rule_has_api {
+                rule.match_patterns.push(String::from("api.github.com"));
+                changed = true;
+            }
+        }
         if !self.builtin_mirrors_seeded {
             self.builtin_mirrors_seeded = true;
             changed = true;
@@ -1466,5 +1487,71 @@ builtin = true
             .unwrap();
         assert_eq!(found.mode, MirrorRuleMode::PathTemplate);
         assert_eq!(found.target, "https://rsproxy.cn{path}?{query}");
+    }
+
+    #[test]
+    fn migrate_if_needed_supplements_api_github_host_for_existing_builtins_without_touching_custom_rules()
+     {
+        let mut profile = SharedNetworkProfile::default();
+        // 模拟存量 v4 档案：内置 GitHub 镜像尚未包含 `api.github.com`，且包含一条禁用内置规则与一条自定义规则
+        for rule in &mut profile.mirror_rules {
+            rule.match_patterns
+                .retain(|pattern| !pattern.eq_ignore_ascii_case("api.github.com"));
+        }
+        if let Some(first_builtin) = profile
+            .mirror_rules
+            .iter_mut()
+            .find(|r| r.is_builtin_github_mirror())
+        {
+            first_builtin.enabled = false;
+        }
+        profile.mirror_rules.push(UrlMirrorRule {
+            id: String::from("custom-gh-only"),
+            name: String::from("Custom GH Only"),
+            enabled: true,
+            mode: MirrorRuleMode::PrefixWrap,
+            match_patterns: vec![String::from("github.com")],
+            target: String::from("https://mirror.example.com/"),
+            priority: 1,
+            bypass_proxy: true,
+            fallback_to_origin: true,
+            last_latency_ms: None,
+            builtin: false,
+        });
+
+        assert!(
+            profile.migrate_if_needed(),
+            "missing api.github.com on built-in rules should trigger idempotent migration"
+        );
+        // 内置规则均应补齐 api.github.com，且用户禁用状态保持不变
+        let mut saw_disabled = false;
+        for rule in profile
+            .mirror_rules
+            .iter()
+            .filter(|r| r.is_builtin_github_mirror())
+        {
+            assert!(
+                rule.match_patterns
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case("api.github.com")),
+                "built-in rule {} should include api.github.com after migration",
+                rule.id
+            );
+            if !rule.enabled {
+                saw_disabled = true;
+            }
+        }
+        assert!(saw_disabled, "user disabled state must be preserved");
+
+        // 自定义规则不得被改写
+        let custom = profile
+            .mirror_rules
+            .iter()
+            .find(|r| r.id == "custom-gh-only")
+            .unwrap();
+        assert_eq!(custom.match_patterns, vec![String::from("github.com")]);
+
+        // 二次调用必须幂等返回 false
+        assert!(!profile.migrate_if_needed());
     }
 }

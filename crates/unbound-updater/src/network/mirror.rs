@@ -20,9 +20,10 @@ use url::Url;
 /// 内置 GitHub 公开镜像规则 ID 统一前缀。
 pub const BUILTIN_GITHUB_MIRROR_ID_PREFIX: &str = "builtin-github-";
 
-/// 内置 GitHub 公开镜像严格允许匹配的主机白名单（全量：含 Releases 与 Raw）。
+/// 内置 GitHub 公开镜像严格允许匹配的主机白名单（全量：含 Releases、API 与 Raw）。
 pub const BUILTIN_GITHUB_MATCH_HOSTS: &[&str] = &[
     "github.com",
+    "api.github.com",
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
     "raw.githubusercontent.com",
@@ -31,6 +32,7 @@ pub const BUILTIN_GITHUB_MATCH_HOSTS: &[&str] = &[
 /// 内置 GitHub Release/Archive 专用镜像白名单（不含 `raw.githubusercontent.com`，用于如腾讯云 EdgeOne 等不反代 raw 域名的节点）。
 pub const BUILTIN_GITHUB_RELEASE_MATCH_HOSTS: &[&str] = &[
     "github.com",
+    "api.github.com",
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
 ];
@@ -2093,9 +2095,11 @@ mod tests {
                 .all(|r| r.priority < ghfast.priority)
         );
 
-        // Release/Archive 主机应命中全部 7 条内置镜像，raw.githubusercontent.com 应排除 EdgeOne（命中 6 条）
+        // Release/Archive 与 GitHub Releases API 主机应命中全部 7 条内置镜像，
+        // raw.githubusercontent.com 应排除 EdgeOne（命中 6 条）
         let release_urls = [
             "https://github.com/org/repo/releases/download/v1.0.0/app.zip?sig=1",
+            "https://api.github.com/repos/org/repo/releases?per_page=20",
             "https://objects.githubusercontent.com/github-production-release-asset/123?X-Amz-Signature=abc",
             "https://release-assets.githubusercontent.com/assets/456?token=xyz",
         ];
@@ -2133,7 +2137,7 @@ mod tests {
         // 非白名单域名与非 HTTPS 原始链接严禁命中内置镜像
         let rejected_urls = [
             "http://github.com/org/repo/releases/download/v1.0.0/app.zip",
-            "https://api.github.com/repos/org/repo/releases/latest",
+            "http://api.github.com/repos/org/repo/releases/latest",
             "https://evil-github.com/org/repo/app.zip",
             "https://github.com.evil.example/org/repo/app.zip",
             "https://example.com/app.zip",

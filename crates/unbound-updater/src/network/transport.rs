@@ -79,6 +79,9 @@ pub const DEFAULT_LOW_SPEED_WINDOW_SECS: u64 = 5;
 /// 单次按需并发竞速最多参与的候选总数（含直连原站）。
 const MAX_RACE_CANDIDATES: usize = 6;
 
+/// 发现类 GET 请求单波并发竞速的最大候选数（确保直连原站与多镜像并发竞争、任一成功即刻返回）。
+const MAX_DISCOVERY_RACE_CONCURRENCY: usize = 4;
+
 /// 获取进程级共享按需竞速缓存（供 `DefaultUpdaterBackend` 在检查更新与下载阶段复用 6 小时测速结果）。
 #[must_use]
 pub fn shared_mirror_race_cache() -> Arc<Mutex<MirrorRaceCache>> {
@@ -314,6 +317,8 @@ pub struct MirrorRequestOptions {
     pub timeout_override: Option<Duration>,
     /// 期望响应载荷类型（启用内容劫持哨兵校验）。
     pub expected_content: ExpectedContentKind,
+    /// 是否对多候选（镜像池 + 原站）启用并发竞速，首个成功响应即刻返回并取消其余在途请求。
+    pub race_candidates: bool,
     /// 可选取消令牌。
     pub cancel_flag: Option<Arc<AtomicBool>>,
     /// 可选暂停令牌（触发时立即中断下载并保留 `.part` 断点文件）。
@@ -330,6 +335,7 @@ impl Default for MirrorRequestOptions {
             max_redirects: DEFAULT_MAX_REDIRECTS,
             timeout_override: None,
             expected_content: ExpectedContentKind::Any,
+            race_candidates: false,
             cancel_flag: None,
             pause_flag: None,
             retry_counter: None,
@@ -347,15 +353,23 @@ impl MirrorRequestOptions {
         }
     }
 
-    /// 构造面向发现与轻量元数据请求的选项（启用镜像池、收紧超时并开启内容劫持哨兵）。
+    /// 构造面向发现与轻量元数据请求的选项（启用镜像池、多候选并发竞速、收紧超时并开启内容劫持哨兵）。
     #[must_use]
     pub fn discovery_read_only(expected_content: ExpectedContentKind) -> Self {
         Self {
             allow_mirror: true,
             timeout_override: Some(Duration::from_secs(DEFAULT_DISCOVERY_TIMEOUT_SECS)),
             expected_content,
+            race_candidates: true,
             ..Self::default()
         }
+    }
+
+    /// 设置是否对多候选启用并发竞速（首个成功即刻返回）。
+    #[must_use]
+    pub const fn with_race_candidates(mut self, race_candidates: bool) -> Self {
+        self.race_candidates = race_candidates;
+        self
     }
 
     /// 设置单次请求超时覆写。
@@ -3293,7 +3307,8 @@ impl MirrorHttpClient {
         }
     }
 
-    /// 统一 GET 请求执行器：采用与断点续传对称的“外层有序候选队列 + 内层单候选重定向链”模型。
+    /// 统一 GET 请求执行器：采用与断点续传对称的“外层有序候选队列 + 内层单候选重定向链”模型；
+    /// 当开启 `race_candidates` 且存在多个候选时，分波并发竞速镜像与原站，首个成功响应立即胜出。
     fn execute_get(
         &self,
         origin_url: &Url,
@@ -3301,6 +3316,9 @@ impl MirrorHttpClient {
         on_chunk: &mut Option<DownloadChunkCallback<'_>>,
     ) -> UpdaterResult<HttpDownloadResponse> {
         let candidates = self.build_ordered_candidates(origin_url, options.allow_mirror);
+        if options.race_candidates && candidates.len() > 1 && on_chunk.is_none() {
+            return self.execute_get_raced(origin_url, options, candidates);
+        }
         let mut last_err: Option<UpdaterError> = None;
         let mut failure_traces: Vec<String> = Vec::new();
 
@@ -3332,6 +3350,166 @@ impl MirrorHttpClient {
                     return Err(attach_failure_traces(err, &failure_traces));
                 }
             }
+        }
+
+        let fallback_err = last_err.unwrap_or_else(|| {
+            UpdaterError::network("all mirror candidates and origin request failed", None)
+        });
+        Err(attach_failure_traces(fallback_err, &failure_traces))
+    }
+
+    /// 面向发现与轻量元数据请求的并发候选竞速执行器：
+    /// 首波同时纳入最高优先级候选与直连原站（最多 `MAX_DISCOVERY_RACE_CONCURRENCY` 路），
+    /// 任一候选返回合法响应立即胜出并取消同波其余慢源，全部失败后再进入下一波直至穷尽。
+    fn execute_get_raced(
+        &self,
+        origin_url: &Url,
+        options: &MirrorRequestOptions,
+        all_candidates: Vec<TransportCandidate>,
+    ) -> UpdaterResult<HttpDownloadResponse> {
+        // 严格遵守 `allow_fallback == false` 截断语义
+        let mut eligible = Vec::with_capacity(all_candidates.len());
+        for cand in all_candidates {
+            let stop_after = !cand.allow_fallback;
+            eligible.push(cand);
+            if stop_after {
+                break;
+            }
+        }
+        if eligible.len() <= 1 {
+            let mut no_chunk = None;
+            let mut single_opts = options.clone();
+            single_opts.race_candidates = false;
+            return self.execute_get(origin_url, &single_opts, &mut no_chunk);
+        }
+
+        // 重排为波次友好顺序：首波必含首选候选与直连原站（若在列表中），实现镜像与官网同场竞速
+        let mut ordered_for_waves: Vec<TransportCandidate> = Vec::with_capacity(eligible.len());
+        let mut used = vec![false; eligible.len()];
+        ordered_for_waves.push(eligible[0].clone());
+        used[0] = true;
+        if let Some(origin_idx) = eligible
+            .iter()
+            .enumerate()
+            .position(|(idx, cand)| !used[idx] && cand.rule_id.is_none())
+        {
+            ordered_for_waves.push(eligible[origin_idx].clone());
+            used[origin_idx] = true;
+        }
+        for (idx, cand) in eligible.into_iter().enumerate() {
+            if !used[idx] {
+                ordered_for_waves.push(cand);
+            }
+        }
+
+        let mut last_err: Option<UpdaterError> = None;
+        let mut failure_traces: Vec<String> = Vec::new();
+        let poll_interval = Duration::from_millis(50);
+
+        for wave in ordered_for_waves.chunks(MAX_DISCOVERY_RACE_CONCURRENCY) {
+            check_control_flags(
+                options.cancel_flag.as_deref(),
+                options.pause_flag.as_deref(),
+            )?;
+
+            let wave_cancel = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = std::sync::mpsc::channel::<(
+                usize,
+                Result<HttpDownloadResponse, GetCandidateError>,
+            )>();
+
+            for (idx, cand) in wave.iter().enumerate() {
+                let tx_clone = tx.clone();
+                let client_clone = self.clone();
+                let origin_clone = origin_url.clone();
+                let cand_clone = cand.clone();
+                let mut opts_clone = options.clone();
+                opts_clone.cancel_flag = Some(Arc::clone(&wave_cancel));
+                let external_cancel = options.cancel_flag.clone();
+                let external_pause = options.pause_flag.clone();
+                let wave_cancel_clone = Arc::clone(&wave_cancel);
+
+                // 使用 detached 线程并发探测，避免某个挂起候选阻塞已胜出的响应返回
+                std::thread::spawn(move || {
+                    if wave_cancel_clone.load(Ordering::Relaxed) {
+                        let _ = tx_clone.send((
+                            idx,
+                            Err(GetCandidateError::Control(Box::new(
+                                UpdaterError::Cancelled,
+                            ))),
+                        ));
+                        return;
+                    }
+                    if let Err(ctrl) =
+                        check_control_flags(external_cancel.as_deref(), external_pause.as_deref())
+                    {
+                        let _ =
+                            tx_clone.send((idx, Err(GetCandidateError::Control(Box::new(ctrl)))));
+                        return;
+                    }
+                    let mut no_chunk = None;
+                    let outcome = client_clone.try_get_candidate_once(
+                        &origin_clone,
+                        &cand_clone,
+                        &opts_clone,
+                        &mut no_chunk,
+                    );
+                    let _ = tx_clone.send((idx, outcome));
+                });
+            }
+            drop(tx);
+
+            let mut received = 0usize;
+            while received < wave.len() {
+                if let Err(ctrl) = check_control_flags(
+                    options.cancel_flag.as_deref(),
+                    options.pause_flag.as_deref(),
+                ) {
+                    wave_cancel.store(true, Ordering::Release);
+                    return Err(ctrl);
+                }
+
+                let recv_res = if options.cancel_flag.is_some() || options.pause_flag.is_some() {
+                    rx.recv_timeout(poll_interval)
+                } else {
+                    rx.recv()
+                        .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected)
+                };
+
+                match recv_res {
+                    Ok((idx, Ok(resp))) => {
+                        wave_cancel.store(true, Ordering::Release);
+                        self.record_mirror_success(wave[idx].rule_id.as_deref());
+                        return Ok(resp);
+                    }
+                    Ok((_, Err(GetCandidateError::Control(ctrl_err)))) => {
+                        received += 1;
+                        if check_control_flags(
+                            options.cancel_flag.as_deref(),
+                            options.pause_flag.as_deref(),
+                        )
+                        .is_err()
+                        {
+                            wave_cancel.store(true, Ordering::Release);
+                            return Err(*ctrl_err);
+                        }
+                    }
+                    Ok((idx, Err(GetCandidateError::Failed { err, hop, endpoint }))) => {
+                        received += 1;
+                        let err = *err;
+                        if !err.is_not_found() {
+                            self.record_mirror_failure(wave[idx].rule_id.as_deref());
+                        }
+                        failure_traces.push(format_candidate_failure_trace(
+                            &wave[idx], hop, &endpoint, &err,
+                        ));
+                        last_err = Some(err);
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            wave_cancel.store(true, Ordering::Release);
         }
 
         let fallback_err = last_err.unwrap_or_else(|| {
@@ -4151,6 +4329,7 @@ enum ProbeChainOutcome {
     FallbackToRangeGet,
 }
 
+#[derive(Clone)]
 struct TransportCandidate {
     target_url: Url,
     rule_id: Option<String>,
@@ -7109,5 +7288,131 @@ Connection: close
                     .contains("unbound-updater/0.1.0"),
             "unexpected wire User-Agent: {observed_ua}"
         );
+    }
+
+    #[test]
+    fn execute_get_raced_returns_fast_mirror_when_origin_stalls_and_falls_back_to_origin_when_mirror_fails()
+     {
+        // 场景 1：origin 卡顿 2s，快速镜像立即返回 200 -> 竞速应在 <600ms 内直接胜出
+        let slow_origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_origin_addr = slow_origin.local_addr().unwrap();
+        let _slow_handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = slow_origin.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                thread::sleep(Duration::from_secs(2));
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"from\":\"origin\"}",
+                );
+            }
+        });
+
+        let fast_mirror = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fast_mirror_addr = fast_mirror.local_addr().unwrap();
+        let fast_handle = thread::spawn(move || {
+            let (mut stream, _) = fast_mirror.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"from":"mirror"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        });
+
+        let mut profile = SharedNetworkProfile::default();
+        profile.proxy.mode = ProxyMode::Direct;
+        profile.mirror_rules = vec![UrlMirrorRule {
+            id: String::from("test-fast-mirror"),
+            name: String::from("Test Fast Mirror"),
+            enabled: true,
+            mode: MirrorRuleMode::HostReplace,
+            match_patterns: vec![String::from("127.0.0.1")],
+            target: format!("http://{fast_mirror_addr}"),
+            priority: 10,
+            bypass_proxy: true,
+            fallback_to_origin: true,
+            last_latency_ms: None,
+            builtin: false,
+        }];
+        let client = MirrorHttpClient::new(profile, "UnboundTest/1.0").unwrap();
+        let opts = MirrorRequestOptions::discovery_read_only(ExpectedContentKind::Json);
+        assert!(opts.race_candidates);
+
+        let started = Instant::now();
+        let resp = client
+            .get_bytes(
+                &format!("http://{slow_origin_addr}/releases.json"),
+                &opts,
+                None,
+            )
+            .expect("fast mirror should win race immediately");
+        let elapsed = started.elapsed();
+        assert_eq!(resp.bytes, br#"{"from":"mirror"}"#);
+        assert_eq!(resp.active_mirror_name.as_deref(), Some("Test Fast Mirror"));
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "raced GET should not wait for 2s slow origin, took {elapsed:?}"
+        );
+        fast_handle.join().unwrap();
+
+        // 场景 2：镜像返回 503，而 origin 正常返回 200 -> 竞速中 origin 立即胜出
+        let ok_origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ok_origin_addr = ok_origin.local_addr().unwrap();
+        let ok_origin_handle = thread::spawn(move || {
+            let (mut stream, _) = ok_origin.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"from":"origin"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        });
+
+        let broken_mirror = TcpListener::bind("127.0.0.1:0").unwrap();
+        let broken_mirror_addr = broken_mirror.local_addr().unwrap();
+        let _broken_handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = broken_mirror.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 3\r\nConnection: close\r\n\r\nerr",
+                );
+            }
+        });
+
+        let mut profile2 = SharedNetworkProfile::default();
+        profile2.proxy.mode = ProxyMode::Direct;
+        profile2.mirror_rules = vec![UrlMirrorRule {
+            id: String::from("test-broken-mirror"),
+            name: String::from("Test Broken Mirror"),
+            enabled: true,
+            mode: MirrorRuleMode::HostReplace,
+            match_patterns: vec![String::from("127.0.0.1")],
+            target: format!("http://{broken_mirror_addr}"),
+            priority: 10,
+            bypass_proxy: true,
+            fallback_to_origin: true,
+            last_latency_ms: None,
+            builtin: false,
+        }];
+        let client2 = MirrorHttpClient::new(profile2, "UnboundTest/1.0").unwrap();
+        let resp2 = client2
+            .get_bytes(
+                &format!("http://{ok_origin_addr}/releases.json"),
+                &opts,
+                None,
+            )
+            .expect("origin should win race when mirror returns 503");
+        assert_eq!(resp2.bytes, br#"{"from":"origin"}"#);
+        assert_eq!(resp2.active_mirror_name, None);
+        ok_origin_handle.join().unwrap();
     }
 }

@@ -5,12 +5,13 @@
 //!    `https://github.com/{repo}/releases/download/channel-index/update-channels.json`，
 //!    自动走镜像池 + 直连，强制 Ed25519 验签）：首条合法结果到达后在短聚合窗口内按最高
 //!    `sequence` / `SemVer` 择优，并通过本地持久化高水位线（按 `repo` 隔离）拒绝回放降级；
-//! 2. **`Stable` 通道无 API 兜底**：经镜像池拉取
-//!    `https://github.com/{repo}/releases/latest/download/update-manifest-{platform}.json`
-//!    并强制 Ed25519 验签；
-//! 3. **GitHub Releases REST API 最终兜底**：直连或用户代理查询
-//!    `https://api.github.com/repos/{repo}/releases?per_page=20`（严禁走下载镜像，带 `ETag` 缓存
-//!    且异常/HTML/非法响应绝不写入缓存）。
+//! 2. **`Stable` 通道最新平台清单与 GitHub Releases API 并发竞速**：
+//!    - 途径 2：经镜像池 + 原站并发竞速拉取
+//!      `https://github.com/{repo}/releases/latest/download/update-manifest-{platform}.json`
+//!      （配置验签器时强制 Ed25519 验签）；
+//!    - 途径 3：经镜像池 + 原站并发竞速查询
+//!      `https://api.github.com/repos/{repo}/releases?per_page=20`（带 `ETag` 缓存且异常/HTML/非法响应绝不写入缓存）；
+//!    - 两条路径并发执行，首个返回合法结果的途径立即胜出并取消慢路径，避免直连单点故障阻塞检查更新。
 //!
 //! 404 精确语义：仅在已确认目标版本存在但当前平台清单尚未就绪（发版窗口期）时静默返回
 //! `Ok(None)`；发现端点本身 404 或全部发现源均失败时返回结构化错误（区分 404 / 403·429 限流 /
@@ -95,9 +96,9 @@ pub fn github_latest_platform_manifest_url(repo: &str, target_platform: &str) ->
 pub enum DiscoverySource {
     /// 签名的统一静态通道索引（`update-channels.json`）。
     ChannelIndex,
-    /// `Stable` 通道无 API 兜底：经镜像池拉取的最新平台签名清单。
+    /// `Stable` 通道无 API 路径：经镜像池与直连并发拉取的最新平台清单（有验签器时严格 Fail-Closed 验签）。
     LatestPlatformManifest,
-    /// GitHub Releases REST API（直连 + ETag）。
+    /// GitHub Releases REST API（镜像池 + 直连并发竞速 + ETag 缓存）。
     #[default]
     GitHubApi,
 }
@@ -521,33 +522,37 @@ pub fn discover_release_multi_source_with_cache(
         }
     }
 
-    // 途径 2：Stable 通道无 API 兜底（经镜像池拉取最新平台签名清单）
-    if options.channel == ReleaseChannel::Stable
-        && let Some(ref verifier) = options.signature_verifier
-    {
-        let latest_url = options
-            .latest_manifest_url_override
-            .clone()
-            .unwrap_or_else(|| github_latest_platform_manifest_url(repo, &options.target_platform));
-        match fetch_and_verify_latest_platform_manifest(
-            client,
-            &latest_url,
-            repo,
-            &options.target_platform,
-            options.current_version.as_deref(),
-            verifier.as_ref(),
-            options.cancel_flag.clone(),
-        ) {
-            Ok(result) => return Ok(result),
-            Err(err) => errors.push(err),
-        }
-    }
-
-    // 途径 3：GitHub Releases REST API（直连 + ETag 最终兜底）
+    // 途径 2 & 3：Stable 通道并发竞速「最新平台清单（镜像+原站）」与「GitHub Releases API（镜像+原站）」，
+    // 任一途径返回合法结果即刻胜出并取消慢路径；Preview 通道直接走支持镜像池的 Releases API。
     let api_url = options
         .api_url_override
         .clone()
         .unwrap_or_else(|| github_releases_api_url(repo));
+
+    if options.channel == ReleaseChannel::Stable {
+        let latest_url = options
+            .latest_manifest_url_override
+            .clone()
+            .unwrap_or_else(|| github_latest_platform_manifest_url(repo, &options.target_platform));
+        match race_stable_manifest_and_api(
+            client,
+            repo,
+            &options.target_platform,
+            options.current_version.as_deref(),
+            &latest_url,
+            &api_url,
+            options.signature_verifier.clone(),
+            api_cache,
+            options.cancel_flag.as_ref(),
+        ) {
+            Ok(result) => return Ok(result),
+            Err(race_errors) => {
+                errors.extend(race_errors);
+                return Err(select_highest_priority_discovery_error(errors));
+            }
+        }
+    }
+
     match discover_github_release_from_api_url(
         client,
         &api_url,
@@ -566,10 +571,11 @@ pub fn discover_release_multi_source_with_cache(
     }
 }
 
-/// 通过 [`MirrorHttpClient`] 查询 GitHub Releases API（使用进程级 `ETag` 缓存）并筛选资产就绪的最高版本。
+/// 通过 [`MirrorHttpClient`] 查询 GitHub Releases API（支持镜像池与原站并发竞速 + 进程级 `ETag` 缓存）
+/// 并筛选资产就绪的最高版本。
 ///
-/// `api.github.com` 严格禁用下载镜像重写（`allow_mirror = false`），仅走直连或用户代理；
-/// 拿到目标 Tag 后返回的 `asset_base_url`（`https://github.com/{repo}/releases/download/{tag}`）
+/// 遵循全局镜像路由策略（`DirectOnly` 仅直连原站；`Auto` / `MirrorFirst` 允许镜像池与原站并发竞速，
+/// 镜像跳自动剥离认证头并开启 JSON 劫持哨兵）；拿到目标 Tag 后返回的 `asset_base_url`
 /// 可无缝复用下游镜像加速与断点续传链路。
 pub fn discover_github_release(
     client: &MirrorHttpClient,
@@ -610,9 +616,8 @@ pub fn discover_github_release_from_api_url(
     cache: &ReleaseDiscoveryCache,
     cancel_flag: Option<Arc<AtomicBool>>,
 ) -> UpdaterResult<Option<DiscoveredRelease>> {
-    // 严格禁止对 GitHub API 启用 github.com 下载镜像重写，并启用短超时与 JSON 内容哨兵
+    // 启用镜像池并发竞速、短超时与 JSON 内容哨兵（DirectOnly 模式由传输层自动尊重并仅直连原站）
     let mut opts = MirrorRequestOptions::discovery_read_only(ExpectedContentKind::Json);
-    opts.allow_mirror = false;
     opts.cancel_flag = cancel_flag;
     opts.headers.insert(
         ACCEPT,
@@ -874,13 +879,222 @@ fn resolve_discovered_from_channel_index(
     }))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal concurrent race coordinator between latest platform manifest and GitHub releases API"
+)]
+fn race_stable_manifest_and_api(
+    client: &MirrorHttpClient,
+    repo: &str,
+    target_platform: &str,
+    current_version: Option<&str>,
+    latest_manifest_url: &str,
+    api_url: &str,
+    verifier: Option<Arc<dyn ManifestSignatureVerifier + Send + Sync>>,
+    api_cache: &ReleaseDiscoveryCache,
+    external_cancel: Option<&Arc<AtomicBool>>,
+) -> Result<Option<DiscoveredRelease>, Vec<UpdaterError>> {
+    enum RaceOutcome {
+        Manifest(UpdaterResult<Option<DiscoveredRelease>>),
+        Api {
+            result: UpdaterResult<Option<DiscoveredRelease>>,
+            cache_update: Option<(String, Vec<ReleaseMetadata>)>,
+        },
+    }
+
+    let race_cancel = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel::<RaceOutcome>();
+
+    // 途径 2：Stable 最新平台清单（经镜像池 + 原站并发竞速）
+    {
+        let tx_m = tx.clone();
+        let client_m = client.clone();
+        let url_m = latest_manifest_url.to_string();
+        let repo_m = repo.to_string();
+        let plat_m = target_platform.to_string();
+        let ver_m = current_version.map(ToOwned::to_owned);
+        let cancel_m = Arc::clone(&race_cancel);
+        std::thread::spawn(move || {
+            let res = fetch_and_verify_latest_platform_manifest(
+                &client_m,
+                &url_m,
+                &repo_m,
+                &plat_m,
+                ver_m.as_deref(),
+                verifier
+                    .as_deref()
+                    .map(|v| v as &dyn ManifestSignatureVerifier),
+                Some(cancel_m),
+            );
+            let _ = tx_m.send(RaceOutcome::Manifest(res));
+        });
+    }
+
+    // 途径 3：GitHub Releases REST API（经镜像池 + 原站并发竞速 + ETag 缓存）
+    {
+        let tx_a = tx.clone();
+        let client_a = client.clone();
+        let api_url_a = api_url.to_string();
+        let repo_a = repo.to_string();
+        let plat_a = target_platform.to_string();
+        let ver_a = current_version.map(ToOwned::to_owned);
+        let cached_a = api_cache.get(api_url);
+        let cancel_a = Arc::clone(&race_cancel);
+        std::thread::spawn(move || {
+            let (result, cache_update) = fetch_github_releases_api_with_snapshot(
+                &client_a,
+                &api_url_a,
+                &repo_a,
+                ReleaseChannel::Stable,
+                &plat_a,
+                ver_a.as_deref(),
+                cached_a,
+                Some(cancel_a),
+            );
+            let _ = tx_a.send(RaceOutcome::Api {
+                result,
+                cache_update,
+            });
+        });
+    }
+    drop(tx);
+
+    let poll_interval = Duration::from_millis(50);
+    let mut errors = Vec::new();
+    let mut received = 0usize;
+    while received < 2 {
+        if external_cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            race_cancel.store(true, Ordering::Release);
+            errors.push(UpdaterError::Cancelled);
+            return Err(errors);
+        }
+        let recv_res = if external_cancel.is_some() {
+            rx.recv_timeout(poll_interval)
+        } else {
+            rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        };
+        match recv_res {
+            Ok(RaceOutcome::Manifest(Ok(found))) => {
+                race_cancel.store(true, Ordering::Release);
+                return Ok(found);
+            }
+            Ok(RaceOutcome::Manifest(Err(err))) => {
+                received += 1;
+                errors.push(err);
+            }
+            Ok(RaceOutcome::Api {
+                result: Ok(found),
+                cache_update,
+            }) => {
+                race_cancel.store(true, Ordering::Release);
+                if let Some((etag, releases)) = cache_update {
+                    api_cache.insert(api_url.to_string(), etag, releases);
+                }
+                return Ok(found);
+            }
+            Ok(RaceOutcome::Api {
+                result: Err(err), ..
+            }) => {
+                received += 1;
+                errors.push(err);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    race_cancel.store(true, Ordering::Release);
+    Err(errors)
+}
+
+type ApiEtagSnapshot = (String, Vec<ReleaseMetadata>);
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "detached thread helper carrying owned ETag snapshot for concurrent discovery race"
+)]
+fn fetch_github_releases_api_with_snapshot(
+    client: &MirrorHttpClient,
+    api_url: &str,
+    repo: &str,
+    channel: ReleaseChannel,
+    target_platform: &str,
+    current_version: Option<&str>,
+    cached: Option<CachedReleasesEntry>,
+    cancel_flag: Option<Arc<AtomicBool>>,
+) -> (
+    UpdaterResult<Option<DiscoveredRelease>>,
+    Option<ApiEtagSnapshot>,
+) {
+    let mut opts = MirrorRequestOptions::discovery_read_only(ExpectedContentKind::Json);
+    opts.cancel_flag = cancel_flag;
+    opts.headers.insert(
+        ACCEPT,
+        HeaderValue::from_static("application/vnd.github+json"),
+    );
+    opts.headers.insert(
+        HeaderName::from_static("x-github-api-version"),
+        HeaderValue::from_static("2022-11-28"),
+    );
+    if let Some(ref entry) = cached
+        && let Ok(val) = HeaderValue::from_str(&entry.etag)
+    {
+        opts.headers.insert(IF_NONE_MATCH, val);
+    }
+
+    let resp = match client.get_bytes(api_url, &opts, None) {
+        Ok(resp) => resp,
+        Err(err) => return (Err(err), None),
+    };
+
+    let (releases, from_etag_cache, cache_update) = if resp.status_code == 304 {
+        let Some(entry) = cached else {
+            return (Ok(None), None);
+        };
+        (entry.releases, true, None)
+    } else {
+        let text = match String::from_utf8(resp.bytes) {
+            Ok(text) => text,
+            Err(err) => {
+                return (
+                    Err(UpdaterError::CoreUpdate(UpdateError::InvalidManifest(
+                        format!("GitHub releases API response is not valid UTF-8: {err}"),
+                    ))),
+                    None,
+                );
+            }
+        };
+        let parsed = match parse_github_releases_json(repo, &text) {
+            Ok(parsed) => parsed,
+            Err(err) => return (Err(UpdaterError::CoreUpdate(err)), None),
+        };
+        let update = resp.etag.map(|etag| (etag, parsed.clone()));
+        (parsed, false, update)
+    };
+
+    let mut discovered = match select_ready_release_for_platform(
+        repo,
+        &releases,
+        channel,
+        target_platform,
+        current_version,
+    ) {
+        Ok(d) => d,
+        Err(err) => return (Err(err), cache_update),
+    };
+    if let Some(ref mut item) = discovered {
+        item.from_etag_cache = from_etag_cache;
+    }
+    (Ok(discovered), cache_update)
+}
+
 fn fetch_and_verify_latest_platform_manifest(
     client: &MirrorHttpClient,
     latest_manifest_url: &str,
     repo: &str,
     target_platform: &str,
     current_version: Option<&str>,
-    verifier: &dyn ManifestSignatureVerifier,
+    verifier: Option<&dyn ManifestSignatureVerifier>,
     cancel_flag: Option<Arc<AtomicBool>>,
 ) -> UpdaterResult<Option<DiscoveredRelease>> {
     let mut opts = MirrorRequestOptions::discovery_read_only(ExpectedContentKind::Json);
@@ -893,7 +1107,9 @@ fn fetch_and_verify_latest_platform_manifest(
     })?;
     let manifest = UpdateManifest::from_json(&text)?;
     manifest.validate()?;
-    manifest.verify_signature(verifier)?;
+    if let Some(verifier) = verifier {
+        manifest.verify_signature(verifier)?;
+    }
 
     let target_semver = SemVer::parse(&manifest.version)?;
     if target_semver.is_prerelease() || manifest.channel.eq_ignore_ascii_case("preview") {
