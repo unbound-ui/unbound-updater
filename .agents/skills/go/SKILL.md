@@ -2,7 +2,6 @@
 name: go
 description: >-
   全自动端到端工程托管编排器：只需抛出痛点、目标或 `/qa-accept` 指令，自动完成实证调研、串行分片 QA 巡检（Q 档）、对抗式双代理 Grill（Griller ↔ Go Commander）、不停步 Wayfinder 寻路接力（C 档）、原型/基准验证、长期最优架构拍板、由 Planner 子代理自读技能并发起单次合批反向请示的 `to-spec`/`to-tickets` 规划、带步数压缩与二态检查点续跑协议的有界上下文子 Agent / Remote Worker 并发实现、既有与非目标问题直接根治、独立审查、远程 CI 验收、强制直合默认分支、全账号关联仓库级联同步适配，以及面向人、说人话的交付总结。
-
 disable-model-invocation: true
 ---
 
@@ -113,4 +112,3 @@ disable-model-invocation: true
    - **禁写**内部流水线例行动作（如“独立只读审查员 VERDICT: APPROVE”“Squash 合并”“verify-spec 返回 ok: true”“已释放热机、清理 worktree 并停止进程”）。全部正常时最多一句“测试与视觉验收均已通过”带过；仅在**失败、降级或需人工介入**时才展开说明。
 4. **主 PR 与主 Issue 链接**：末尾简洁列出已合并的主 PR 与已关闭的主 Issue（附 ` ```text ` 纯文本 URL 代码块防链接改写；不列子工单与中间分支）。
 5. **二态哨兵收口**：核对全部完工条件，在最后一行独占输出唯一裸哨兵（`【自动托管完成】` 或 `【自动续跑：<步骤指纹>】`）。
-

@@ -527,6 +527,49 @@ export function classifyBranch(branch, ctx) {
   };
 }
 
+export function classifyMilestone(milestone, ctx) {
+  const nowMs = ctx.nowMs ?? Date.now();
+  const staleHours = ctx.config?.staleHours ?? DEFAULT_STALE_HOURS;
+  const ageHours = Number(computeAgeHours(milestone.updatedAt, nowMs).toFixed(2));
+  const openIssues = Number(milestone.openIssues ?? 0);
+  const closedIssues = Number(milestone.closedIssues ?? 0);
+
+  const base = {
+    kind: "milestone",
+    number: milestone.number,
+    title: milestone.title || "",
+    url: milestone.url || "",
+    openIssues,
+    closedIssues,
+    updatedAt: milestone.updatedAt || "",
+    ageHours,
+  };
+
+  if (openIssues === 0 && closedIssues > 0) {
+    if (ageHours < staleHours) {
+      return {
+        ...base,
+        bucket: "active",
+        reason: "within_stale_window",
+        suggestedAction: "none",
+      };
+    }
+    return {
+      ...base,
+      bucket: "P1_auto_clean",
+      reason: "milestone_all_issues_closed",
+      suggestedAction: "close_milestone",
+    };
+  }
+
+  return {
+    ...base,
+    bucket: "active",
+    reason: openIssues > 0 ? "milestone_has_open_issues" : "milestone_empty_new",
+    suggestedAction: "none",
+  };
+}
+
 export function scanRepoData(rawRepoData, options = {}) {
   const nowMs = options.nowMs ?? Date.now();
   const config = mergeHygieneConfig(options, rawRepoData.hygieneConfig || {});
@@ -552,6 +595,10 @@ export function scanRepoData(rawRepoData, options = {}) {
   }
   for (const branch of rawRepoData.branches || []) {
     const classified = classifyBranch(branch, ctx);
+    buckets[classified.bucket].push(classified);
+  }
+  for (const milestone of rawRepoData.milestones || []) {
+    const classified = classifyMilestone(milestone, ctx);
     buckets[classified.bucket].push(classified);
   }
 
@@ -600,6 +647,10 @@ export function formatMarkdownReport(reports) {
         if (item.kind === "branch") {
           lines.push(
             `- Branch \`${item.name}\` (${item.ageHours}h, ahead=${item.aheadBy ?? "?"}) — ${item.reason} -> \`${item.suggestedAction}\``
+          );
+        } else if (item.kind === "milestone") {
+          lines.push(
+            `- Milestone #${item.number}: ${item.title} (open=0, closed=${item.closedIssues}, ${item.ageHours}h) — ${item.reason} -> \`${item.suggestedAction}\``
           );
         } else {
           lines.push(
@@ -783,6 +834,16 @@ query RepoHygieneSnapshot($owner: String!, $name: String!) {
         }
       }
     }
+    milestones(states: [OPEN], first: 50, orderBy: { field: UPDATED_AT, direction: DESC }) {
+      nodes {
+        number
+        title
+        url
+        updatedAt
+        openIssues: issues(states: [OPEN]) { totalCount }
+        closedIssues: issues(states: [CLOSED]) { totalCount }
+      }
+    }
     refs(refPrefix: "refs/heads/", first: 100) {
       nodes {
         name
@@ -933,6 +994,15 @@ export async function fetchRepoData(repo, token, cliOptions = {}) {
     }
   }
 
+  const milestones = (r.milestones?.nodes || []).map((node) => ({
+    number: node.number,
+    title: node.title || "",
+    url: node.url || "",
+    updatedAt: node.updatedAt || "",
+    openIssues: node.openIssues?.totalCount ?? 0,
+    closedIssues: node.closedIssues?.totalCount ?? 0,
+  }));
+
   return {
     repo,
     defaultBranch,
@@ -940,6 +1010,7 @@ export async function fetchRepoData(repo, token, cliOptions = {}) {
     issues,
     prs,
     branches: rawBranches,
+    milestones,
   };
 }
 

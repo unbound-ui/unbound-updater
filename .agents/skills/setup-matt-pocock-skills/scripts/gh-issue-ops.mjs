@@ -489,6 +489,175 @@ export function validateIssueRecord(issue, options = {}) {
   };
 }
 
+export function normalizeMilestone(milestone) {
+  if (!milestone) {
+    return null;
+  }
+  if (typeof milestone === "number" && Number.isInteger(milestone) && milestone > 0) {
+    return { number: milestone, title: null };
+  }
+  if (typeof milestone === "string" && milestone.trim()) {
+    const trimmed = milestone.trim();
+    const asNum = Number(trimmed);
+    if (Number.isInteger(asNum) && asNum > 0) {
+      return { number: asNum, title: null };
+    }
+    return { number: null, title: trimmed };
+  }
+  if (typeof milestone === "object") {
+    const num = Number(milestone.number);
+    const title = typeof milestone.title === "string" && milestone.title.trim() ? milestone.title.trim() : null;
+    if (Number.isInteger(num) && num > 0) {
+      return { number: num, title };
+    }
+    if (title) {
+      return { number: null, title };
+    }
+  }
+  return null;
+}
+
+export function matchMilestoneRef(milestones = [], ref) {
+  if (ref === null || ref === undefined) {
+    return null;
+  }
+  const raw = String(ref).trim();
+  if (!raw || raw.toLowerCase() === "none" || raw.toLowerCase() === "null") {
+    return null;
+  }
+  if (/^\d+$/.test(raw)) {
+    const num = Number(raw);
+    const byNum = milestones.find((m) => Number(m?.number) === num);
+    if (byNum) {
+      return byNum;
+    }
+  }
+  const lower = raw.toLowerCase();
+  return milestones.find((m) => String(m?.title || "").trim().toLowerCase() === lower) || null;
+}
+
+export function resolveEffectiveMilestoneNumber({
+  explicitMilestone = null,
+  parentMilestone = null,
+  noInheritMilestone = false,
+} = {}) {
+  if (explicitMilestone !== null && explicitMilestone !== undefined) {
+    const num = Number(explicitMilestone);
+    return Number.isInteger(num) && num > 0 ? num : null;
+  }
+  if (!noInheritMilestone) {
+    const normParent = normalizeMilestone(parentMilestone);
+    if (normParent && Number.isInteger(normParent.number) && normParent.number > 0) {
+      return normParent.number;
+    }
+  }
+  return null;
+}
+
+export function computeFrontier(issues = [], { scope = null } = {}) {
+  const realIssues = (issues || []).filter((item) => item && !item.pull_request);
+  const containers = [];
+  const ready = [];
+  const blocked = [];
+  const waitingHuman = [];
+  let openTotal = 0;
+  let closedTotal = 0;
+  let leafOpen = 0;
+  let leafClosed = 0;
+
+  for (const item of realIssues) {
+    const labels = (item.labels || [])
+      .map((l) => (typeof l === "string" ? l : l?.name))
+      .filter(Boolean);
+    const lowerLabels = labels.map((l) => l.toLowerCase());
+    const state = String(item.state || "open").toLowerCase();
+    const isOpen = state === "open";
+    const subTotal = item.sub_issues_summary?.total ?? 0;
+    const isContainer =
+      (lowerLabels.includes("wayfinder:map") || lowerLabels.includes("spec")) && subTotal > 0;
+
+    if (isOpen) {
+      openTotal += 1;
+      if (!isContainer) leafOpen += 1;
+    } else {
+      closedTotal += 1;
+      if (!isContainer) leafClosed += 1;
+      continue;
+    }
+
+    const blockedByOpen =
+      item.issue_dependencies_summary?.blocked_by ?? item.blocked_by_open ?? 0;
+    const blockedByTotal =
+      item.issue_dependencies_summary?.total_blocked_by ?? item.blocked_by_total ?? 0;
+    const assignees = (item.assignees || [])
+      .map((a) => (typeof a === "string" ? a : a?.login))
+      .filter(Boolean);
+    const entry = {
+      number: item.number,
+      title: item.title || "",
+      url: item.html_url || item.url || "",
+      labels,
+      assignees,
+      milestone: normalizeMilestone(item.milestone),
+      blocked_by_open: blockedByOpen,
+      blocked_by_total: blockedByTotal,
+      ...(subTotal > 0
+        ? {
+            sub_issues: {
+              total: subTotal,
+              completed: item.sub_issues_summary?.completed ?? 0,
+              percent_completed: item.sub_issues_summary?.percent_completed ?? 0,
+            },
+          }
+        : {}),
+    };
+
+    if (isContainer) {
+      containers.push(entry);
+    } else if (blockedByOpen > 0) {
+      blocked.push(entry);
+    } else if (lowerLabels.includes("ready-for-human") || lowerLabels.includes("needs-info")) {
+      waitingHuman.push(entry);
+    } else {
+      ready.push(entry);
+    }
+  }
+
+  const byNum = (a, b) => (a.number || 0) - (b.number || 0);
+  containers.sort(byNum);
+  ready.sort(byNum);
+  blocked.sort(byNum);
+  waitingHuman.sort(byNum);
+
+  const total = openTotal + closedTotal;
+  const leafTotal = leafOpen + leafClosed;
+  return {
+    scope,
+    progress: {
+      total,
+      open: openTotal,
+      closed: closedTotal,
+      percent_completed: total > 0 ? Math.round((closedTotal / total) * 100) : 0,
+    },
+    leaf_progress: {
+      total: leafTotal,
+      open: leafOpen,
+      closed: leafClosed,
+      percent_completed: leafTotal > 0 ? Math.round((leafClosed / leafTotal) * 100) : 0,
+    },
+    counts: {
+      ready: ready.length,
+      blocked: blocked.length,
+      waiting_human: waitingHuman.length,
+      containers: containers.length,
+    },
+    ready,
+    blocked,
+    waiting_human: waitingHuman,
+    containers,
+  };
+}
+
 export function validateSpecBundle(spec, subIssues = [], options = {}) {
   const isDraft = Boolean(options.draft);
   const specStatus =
@@ -520,6 +689,7 @@ export function validateSpecBundle(spec, subIssues = [], options = {}) {
     specCheck.ok = false;
   }
 
+  const specMilestone = normalizeMilestone(spec?.milestone);
   let allOk = specCheck.ok;
   const tickets = [];
   for (const t of subIssues) {
@@ -532,6 +702,7 @@ export function validateSpecBundle(spec, subIssues = [], options = {}) {
     const tAssignees = (t?.assignees || [])
       .map((a) => (typeof a === "string" ? a.trim() : a?.login?.trim()))
       .filter(Boolean);
+    const tMilestone = normalizeMilestone(t?.milestone);
     const tCheck = validateIssueRecord(
       {
         number: t?.number,
@@ -546,6 +717,14 @@ export function validateSpecBundle(spec, subIssues = [], options = {}) {
         expectedSubTicketTotal: subIssues.length,
       }
     );
+    if (specMilestone && !tMilestone) {
+      const msLabel = specMilestone.title || String(specMilestone.number);
+      const issueHint = t?.number ? ` --issue ${t.number}` : " --issue <N>";
+      tCheck.violations.push(
+        `Sub-ticket is missing a Milestone while parent spec #${spec?.number ?? "?"} has Milestone "${msLabel}" (run: node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs set-milestone${issueHint} --milestone "${msLabel}")`
+      );
+      tCheck.ok = false;
+    }
     if (!tCheck.ok) {
       allOk = false;
     }
@@ -555,6 +734,7 @@ export function validateSpecBundle(spec, subIssues = [], options = {}) {
       state: t?.state,
       status: tStatus || null,
       assignees: tAssignees,
+      milestone: tMilestone,
       labels: (t?.labels || []).map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean),
       blocked_by_open: t?.issue_dependencies_summary?.blocked_by || 0,
       blocked_by_total: t?.issue_dependencies_summary?.total_blocked_by || 0,
@@ -571,6 +751,7 @@ export function validateSpecBundle(spec, subIssues = [], options = {}) {
       state: spec?.state,
       status: specStatus || null,
       assignees: specAssignees,
+      milestone: specMilestone,
       labels: (spec?.labels || []).map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean),
       sub_issues_total: spec?.sub_issues_summary?.total ?? subIssues.length,
       ok: specCheck.ok,
@@ -729,7 +910,14 @@ export function buildCreateTicketInput(flags, { readBodyFile = (p) => readFileSy
     typeof flags.status === "string" && flags.status.trim() ? flags.status.trim() : "In progress";
   const subTicket = Boolean(flags["sub-ticket"]);
   const allowPrivateRef = Boolean(flags["allow-private-ref"]);
+  const milestone =
+    typeof flags.milestone === "string" && flags.milestone.trim() ? flags.milestone.trim() : null;
+  const noInheritMilestone = Boolean(flags["no-inherit-milestone"]);
   const repo = typeof flags.repo === "string" && flags.repo.trim() ? flags.repo.trim() : null;
+  let parentNum = null;
+  if (parent !== null && parent !== undefined && String(parent).trim() !== "") {
+    parentNum = Number(String(parent).trim().replace(/^#/, ""));
+  }
 
   return {
     title,
@@ -739,6 +927,9 @@ export function buildCreateTicketInput(flags, { readBodyFile = (p) => readFileSy
     status,
     subTicket,
     allowPrivateRef,
+    parent: parentNum,
+    milestone,
+    noInheritMilestone,
     repo,
   };
 }
@@ -1031,6 +1222,8 @@ const BOOLEAN_FLAGS = new Set([
   "sub-ticket",
   "prune-defaults",
   "allow-private-ref",
+  "no-inherit-milestone",
+  "clear",
   "help",
 ]);
 
@@ -1077,6 +1270,9 @@ export const ALLOWED_FLAGS_BY_COMMAND = {
     "label",
     "assignee",
     "status",
+    "parent",
+    "milestone",
+    "no-inherit-milestone",
     "draft",
     "sub-ticket",
     "allow-private-ref",
@@ -1090,6 +1286,8 @@ export const ALLOWED_FLAGS_BY_COMMAND = {
     "body-file",
     "criteria",
     "parent",
+    "milestone",
+    "no-inherit-milestone",
     "labels",
     "label",
     "assignee",
@@ -1100,12 +1298,16 @@ export const ALLOWED_FLAGS_BY_COMMAND = {
     "help",
   ]),
   "close-issue": new Set(["issue", "issues", "status", "repo", "help"]),
-  "link-sub-issue": new Set(["parent", "child", "repo", "help"]),
+  "link-sub-issue": new Set(["parent", "child", "no-inherit-milestone", "repo", "help"]),
   "link-blocked-by": new Set(["child", "blocker", "repo", "help"]),
   "assign-issue": new Set(["issue", "issues", "assignee", "repo", "help"]),
   "set-status": new Set(["issue", "issues", "status", "repo", "help"]),
   "verify-issue": new Set(["issue", "expect-status", "draft", "repo", "help"]),
   "verify-spec": new Set(["spec", "issue", "draft", "repo", "help"]),
+  "ensure-milestone": new Set(["title", "description", "due-on", "state", "repo", "help"]),
+  "set-milestone": new Set(["issue", "issues", "milestone", "clear", "repo", "help"]),
+  "close-milestone": new Set(["milestone", "title", "number", "repo", "help"]),
+  frontier: new Set(["map", "spec", "milestone", "json", "repo", "help"]),
   "next-adr": new Set(["dir", "repo", "json", "help"]),
   "cleanup-merged-branches": new Set(["pr", "repo", "dry-run", "help"]),
 };
@@ -1153,6 +1355,10 @@ export const COMMAND_TYPO_HINTS = {
   assign: "assign-issue",
   status: "set-status",
   verify: "verify-issue",
+  "create-milestone": "ensure-milestone",
+  milestone: "ensure-milestone",
+  "assign-milestone": "set-milestone",
+  ready: "frontier",
 };
 
 export function formatUnknownCommandError(cmd) {
@@ -1346,6 +1552,228 @@ async function ensureLabelsOnIssue(repo, issueNum, labelList) {
   console.log(JSON.stringify({ repo, issue: issueNum, labels_added: labelList }, null, 2));
 }
 
+async function listRepoMilestones(repo, state = "all") {
+  return (await apiRest("GET", `repos/${repo}/milestones?state=${state}&per_page=100`, null, { paginate: true })) || [];
+}
+
+async function resolveRepoMilestone(repo, ref, { state = "all" } = {}) {
+  const milestones = await listRepoMilestones(repo, state);
+  const matched = matchMilestoneRef(milestones, ref);
+  if (!matched) {
+    const available = milestones.map((m) => `#${m.number} "${m.title}" (${m.state})`).join(", ") || "none";
+    throw new Error(`Milestone "${ref}" not found in ${repo}. Available: ${available}`);
+  }
+  return matched;
+}
+
+function summarizeMilestone(m) {
+  if (!m) return null;
+  return {
+    number: m.number,
+    title: m.title,
+    state: m.state,
+    description: m.description ?? "",
+    due_on: m.due_on ?? null,
+    open_issues: m.open_issues ?? 0,
+    closed_issues: m.closed_issues ?? 0,
+    html_url: m.html_url || "",
+  };
+}
+
+async function ensureMilestone(repo, { title, description = null, dueOn = null, state = null }) {
+  const trimmedTitle = String(title || "").trim();
+  if (!trimmedTitle) {
+    throw new Error("Missing required flag --title");
+  }
+  const existingList = await listRepoMilestones(repo, "all");
+  const existing = existingList.find(
+    (m) => String(m.title || "").trim().toLowerCase() === trimmedTitle.toLowerCase()
+  );
+
+  if (!existing) {
+    const payload = { title: trimmedTitle };
+    if (description !== null) payload.description = description;
+    if (dueOn) payload.due_on = dueOn;
+    if (state) payload.state = state;
+    const created = await apiRest("POST", `repos/${repo}/milestones`, payload);
+    console.log(
+      JSON.stringify(
+        {
+          repo,
+          action: "created",
+          milestone: summarizeMilestone(created),
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  const patch = {};
+  if (description !== null && (existing.description || "") !== description) {
+    patch.description = description;
+  }
+  if (dueOn && existing.due_on !== dueOn) {
+    patch.due_on = dueOn;
+  }
+  if (state && existing.state !== state) {
+    patch.state = state;
+  }
+  if (Object.keys(patch).length > 0) {
+    const updated = await apiRest("PATCH", `repos/${repo}/milestones/${existing.number}`, patch);
+    console.log(
+      JSON.stringify(
+        {
+          repo,
+          action: "updated",
+          milestone: summarizeMilestone(updated),
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  console.log(
+    JSON.stringify(
+      {
+        repo,
+        action: "unchanged",
+        milestone: summarizeMilestone(existing),
+      },
+      null,
+      2
+    )
+  );
+}
+
+async function setMilestone(repo, issueNums, milestoneRef, { clear = false } = {}) {
+  let targetMilestone = null;
+  let targetNumber = null;
+  const shouldClear =
+    clear ||
+    milestoneRef === null ||
+    milestoneRef === undefined ||
+    ["none", "null"].includes(String(milestoneRef).trim().toLowerCase());
+
+  if (!shouldClear) {
+    targetMilestone = await resolveRepoMilestone(repo, milestoneRef, { state: "all" });
+    targetNumber = targetMilestone.number;
+  }
+
+  const updated = [];
+  for (const num of issueNums) {
+    const res = await apiRest("PATCH", `repos/${repo}/issues/${num}`, {
+      milestone: targetNumber,
+    });
+    const actualNum = res?.milestone?.number ?? null;
+    if (actualNum !== targetNumber) {
+      throw new Error(
+        `Verification failed: issue #${num} milestone is ${actualNum ?? "null"}, expected ${targetNumber ?? "null"}`
+      );
+    }
+    updated.push({
+      issue: num,
+      milestone: res?.milestone ? { number: res.milestone.number, title: res.milestone.title } : null,
+    });
+  }
+
+  console.log(
+    JSON.stringify(
+      {
+        repo,
+        milestone: targetMilestone ? { number: targetMilestone.number, title: targetMilestone.title } : null,
+        updated,
+      },
+      null,
+      2
+    )
+  );
+}
+
+async function closeMilestone(repo, ref) {
+  const existing = await resolveRepoMilestone(repo, ref, { state: "all" });
+  if (existing.state === "closed") {
+    console.log(
+      JSON.stringify(
+        {
+          repo,
+          action: "already_closed",
+          milestone: summarizeMilestone(existing),
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+  const closed = await apiRest("PATCH", `repos/${repo}/milestones/${existing.number}`, {
+    state: "closed",
+  });
+  console.log(
+    JSON.stringify(
+      {
+        repo,
+        action: "closed",
+        milestone: summarizeMilestone(closed),
+      },
+      null,
+      2
+    )
+  );
+}
+
+async function frontierCommand(repo, { mapNum = null, specNum = null, milestoneRef = null } = {}) {
+  const parentNum = mapNum ?? specNum;
+  if (!parentNum && !milestoneRef) {
+    throw new Error("Missing scope: pass --milestone <title|N>, --map <N>, or --spec <N>");
+  }
+
+  let scope = null;
+  let issues = [];
+
+  if (parentNum) {
+    const parent = await apiRest("GET", `repos/${repo}/issues/${parentNum}`);
+    const subs =
+      (await apiRest("GET", `repos/${repo}/issues/${parentNum}/sub_issues?per_page=100`, null, {
+        paginate: true,
+      })) || [];
+    issues = subs;
+    scope = {
+      kind: mapNum ? "map" : "spec",
+      parent: {
+        number: parent.number,
+        title: parent.title,
+        state: parent.state,
+        milestone: normalizeMilestone(parent.milestone),
+      },
+    };
+    if (milestoneRef) {
+      const ms = await resolveRepoMilestone(repo, milestoneRef, { state: "all" });
+      issues = issues.filter((item) => item?.milestone?.number === ms.number);
+      scope.milestone = { number: ms.number, title: ms.title };
+    }
+  } else {
+    const ms = await resolveRepoMilestone(repo, milestoneRef, { state: "all" });
+    issues =
+      (await apiRest(
+        "GET",
+        `repos/${repo}/issues?milestone=${ms.number}&state=all&per_page=100`,
+        null,
+        { paginate: true }
+      )) || [];
+    scope = {
+      kind: "milestone",
+      milestone: summarizeMilestone(ms),
+    };
+  }
+
+  const result = computeFrontier(issues, { scope });
+  console.log(JSON.stringify({ repo, ...result }, null, 2));
+}
+
 async function createIssue(
   repo,
   {
@@ -1354,6 +1782,9 @@ async function createIssue(
     labels = [],
     assignee = null,
     status = null,
+    parent = null,
+    milestone = null,
+    noInheritMilestone = false,
     draft = false,
     subTicket = false,
     allowPrivateRef = false,
@@ -1405,6 +1836,27 @@ async function createIssue(
   if (assignee) {
     payload.assignees = [await resolveAssigneeLogin(assignee)];
   }
+  let explicitMilestoneNum = null;
+  let parentMilestone = null;
+  let inheritedFromParent = null;
+  if (milestone) {
+    const ms = await resolveRepoMilestone(repo, milestone, { state: "all" });
+    explicitMilestoneNum = ms.number;
+  } else if (parent && !noInheritMilestone) {
+    const parentIssue = await apiRest("GET", `repos/${repo}/issues/${parent}`);
+    parentMilestone = parentIssue?.milestone || null;
+  }
+  const effectiveMilestoneNum = resolveEffectiveMilestoneNumber({
+    explicitMilestone: explicitMilestoneNum,
+    parentMilestone,
+    noInheritMilestone,
+  });
+  if (effectiveMilestoneNum !== null) {
+    payload.milestone = effectiveMilestoneNum;
+    if (explicitMilestoneNum === null && parent) {
+      inheritedFromParent = parent;
+    }
+  }
   const created = await apiRest("POST", `repos/${repo}/issues`, payload);
   let finalStatus = null;
   if (status) {
@@ -1420,6 +1872,10 @@ async function createIssue(
         title: created.title,
         labels: (created.labels || []).map((l) => l.name),
         assignees: (created.assignees || []).map((a) => a.login),
+        milestone: created.milestone
+          ? { number: created.milestone.number, title: created.milestone.title }
+          : null,
+        ...(inheritedFromParent !== null ? { inherited_milestone_from_parent: inheritedFromParent } : {}),
         status: finalStatus,
       },
       null,
@@ -1441,29 +1897,52 @@ async function closeIssue(repo, issueNums, targetStatus = null) {
   console.log(JSON.stringify({ repo, closed, status_updates: statusUpdates }, null, 2));
 }
 
-async function linkSubIssue(repo, parentNum, childNum) {
+async function linkSubIssue(repo, parentNum, childNum, { noInheritMilestone = false } = {}) {
   const child = await apiRest("GET", `repos/${repo}/issues/${childNum}`);
   if (!child || !child.id) {
     throw new Error(`Could not resolve numeric database id for issue #${childNum}`);
   }
   const expectedParentSuffix = `/issues/${parentNum}`;
+  let status = "linked_and_verified";
   if (child.parent_issue_url && child.parent_issue_url.endsWith(expectedParentSuffix)) {
-    console.log(JSON.stringify({ repo, parent: parentNum, child: childNum, status: "already_linked" }));
-    return;
+    status = "already_linked";
+  } else {
+    await apiRest("POST", `repos/${repo}/issues/${parentNum}/sub_issues`, {
+      sub_issue_id: child.id,
+    });
+
+    // Read-back verification (never silently degrade).
+    const verified = await apiRest("GET", `repos/${repo}/issues/${childNum}`);
+    if (!verified.parent_issue_url || !verified.parent_issue_url.endsWith(expectedParentSuffix)) {
+      throw new Error(
+        `Verification failed: issue #${childNum} parent_issue_url is ${verified.parent_issue_url || "null"}, expected #${parentNum}`
+      );
+    }
   }
 
-  await apiRest("POST", `repos/${repo}/issues/${parentNum}/sub_issues`, {
-    sub_issue_id: child.id,
-  });
-
-  // Read-back verification (never silently degrade).
-  const verified = await apiRest("GET", `repos/${repo}/issues/${childNum}`);
-  if (!verified.parent_issue_url || !verified.parent_issue_url.endsWith(expectedParentSuffix)) {
-    throw new Error(
-      `Verification failed: issue #${childNum} parent_issue_url is ${verified.parent_issue_url || "null"}, expected #${parentNum}`
-    );
+  let milestoneInherited = null;
+  if (!noInheritMilestone && !child.milestone) {
+    const parent = await apiRest("GET", `repos/${repo}/issues/${parentNum}`);
+    if (parent?.milestone?.number) {
+      await apiRest("PATCH", `repos/${repo}/issues/${childNum}`, {
+        milestone: parent.milestone.number,
+      });
+      milestoneInherited = {
+        number: parent.milestone.number,
+        title: parent.milestone.title,
+      };
+    }
   }
-  console.log(JSON.stringify({ repo, parent: parentNum, child: childNum, status: "linked_and_verified" }));
+
+  console.log(
+    JSON.stringify({
+      repo,
+      parent: parentNum,
+      child: childNum,
+      status,
+      ...(milestoneInherited ? { milestone_inherited: milestoneInherited } : {}),
+    })
+  );
 }
 
 async function linkBlockedBy(repo, childNum, blockerNums) {
@@ -1579,6 +2058,7 @@ async function verifyIssue(repo, issueNum, expectStatus, { draft = false } = {})
       state: issue.state,
       status,
       assignees,
+      milestone: normalizeMilestone(issue.milestone),
       labels: (issue.labels || []).map((l) => l.name),
     },
     violations: check.violations,
@@ -1872,15 +2352,19 @@ async function main() {
         "Commands:",
         "  sync-labels      [--repo owner/repo] [--prune-defaults] [--lang zh|en]",
         "  ensure-labels    --issue <N> --labels <a,b> [--repo owner/repo]",
-        "  create-issue     --title <title> (--body <body> | --body-file <path>) [--labels <a,b>] [--assignee <@me|user>] [--status <Status>] [--draft] [--sub-ticket] [--allow-private-ref] [--repo owner/repo]",
-        "  create-ticket    --title <title> (--what <text> | --body <body> | --body-file <path>) --criteria <text> [--parent <N>] [--labels <a,b>] [--assignee <@me|user>] [--status <Status>] [--sub-ticket] [--allow-private-ref] [--repo owner/repo]",
+        "  create-issue     --title <title> (--body <body> | --body-file <path>) [--labels <a,b>] [--assignee <@me|user>] [--status <Status>] [--parent <N>] [--milestone <title|N>] [--no-inherit-milestone] [--draft] [--sub-ticket] [--allow-private-ref] [--repo owner/repo]",
+        "  create-ticket    --title <title> (--what <text> | --body <body> | --body-file <path>) --criteria <text> [--parent <N>] [--milestone <title|N>] [--no-inherit-milestone] [--labels <a,b>] [--assignee <@me|user>] [--status <Status>] [--sub-ticket] [--allow-private-ref] [--repo owner/repo]",
         "  close-issue      --issue <N1,N2> [--status Done] [--repo owner/repo]",
-        "  link-sub-issue   --parent <N> --child <M> [--repo owner/repo]",
+        "  link-sub-issue   --parent <N> --child <M> [--no-inherit-milestone] [--repo owner/repo]",
         "  link-blocked-by  --child <M> --blocker <B1,B2> [--repo owner/repo]",
         "  assign-issue     --issue <N1,N2> [--assignee @me] [--repo owner/repo]",
         "  set-status       --issue|--issues <N1,N2> --status <Backlog|Todo|In progress|In review|Done> [--repo owner/repo]",
         "  verify-issue     --issue <N> [--expect-status <Status>] [--draft] [--repo owner/repo]",
         "  verify-spec      --spec|--issue <N> [--draft] [--repo owner/repo]",
+        "  ensure-milestone --title <title> [--description <text>] [--due-on <ISO8601>] [--state open|closed] [--repo owner/repo]",
+        "  set-milestone    --issue|--issues <N1,N2> (--milestone <title|N|none> | --clear) [--repo owner/repo]",
+        "  close-milestone  (--milestone|--title|--number) <title|N> [--repo owner/repo]",
+        "  frontier         (--milestone <title|N> | --map <N> | --spec <N>) [--json] [--repo owner/repo]",
         "  next-adr         [--dir docs/adr] [--repo owner/repo] [--json]",
         "  cleanup-merged-branches --pr <N> [--repo owner/repo] [--dry-run]",
       ].join("\n")
@@ -1914,6 +2398,17 @@ async function main() {
     const draft = Boolean(flags.draft);
     const subTicket = Boolean(flags["sub-ticket"]);
     const allowPrivateRef = Boolean(flags["allow-private-ref"]);
+    const milestone =
+      typeof flags.milestone === "string" && flags.milestone.trim() ? flags.milestone.trim() : null;
+    const noInheritMilestone = Boolean(flags["no-inherit-milestone"]);
+    let parent = null;
+    if (flags.parent !== undefined && flags.parent !== null && String(flags.parent).trim() !== "") {
+      const parsedParent = Number(String(flags.parent).trim().replace(/^#/, ""));
+      if (!Number.isInteger(parsedParent) || parsedParent <= 0) {
+        throw new Error(`Invalid --parent issue number: ${flags.parent}`);
+      }
+      parent = parsedParent;
+    }
 
     if (!title.trim()) {
       throw new Error("Missing required flag --title");
@@ -1956,6 +2451,9 @@ async function main() {
       labels,
       assignee,
       status,
+      parent,
+      milestone,
+      noInheritMilestone,
       draft,
       subTicket,
       allowPrivateRef,
@@ -2000,6 +2498,9 @@ async function main() {
       labels: input.labels,
       assignee: input.assignee,
       status: input.status,
+      parent: input.parent,
+      milestone: input.milestone,
+      noInheritMilestone: input.noInheritMilestone,
       draft: false,
       subTicket: input.subTicket,
       allowPrivateRef: input.allowPrivateRef,
@@ -2031,7 +2532,9 @@ async function main() {
     case "link-sub-issue": {
       const [parentNum] = parseNumberList(flags.parent, "parent");
       const [childNum] = parseNumberList(flags.child, "child");
-      await linkSubIssue(repo, parentNum, childNum);
+      await linkSubIssue(repo, parentNum, childNum, {
+        noInheritMilestone: Boolean(flags["no-inherit-milestone"]),
+      });
       break;
     }
     case "link-blocked-by": {
@@ -2062,6 +2565,40 @@ async function main() {
     case "verify-spec": {
       const [specNum] = parseNumberList(resolveSpecIdFlag(flags), "spec");
       await verifySpec(repo, specNum, { draft: Boolean(flags.draft) });
+      break;
+    }
+    case "ensure-milestone": {
+      const title = typeof flags.title === "string" ? flags.title : "";
+      const description = typeof flags.description === "string" ? flags.description : null;
+      const dueOn = typeof flags["due-on"] === "string" && flags["due-on"].trim() ? flags["due-on"].trim() : null;
+      const state = typeof flags.state === "string" && flags.state.trim() ? flags.state.trim() : null;
+      await ensureMilestone(repo, { title, description, dueOn, state });
+      break;
+    }
+    case "set-milestone": {
+      const issues = parseNumberList(resolveIssueIdsFlag(flags), "issue");
+      const clear = Boolean(flags.clear);
+      const milestoneRef = typeof flags.milestone === "string" ? flags.milestone : null;
+      if (!clear && (!milestoneRef || !milestoneRef.trim())) {
+        throw new Error("Missing required flag --milestone (or pass --clear)");
+      }
+      await setMilestone(repo, issues, milestoneRef, { clear });
+      break;
+    }
+    case "close-milestone": {
+      const ref = flags.milestone ?? flags.title ?? flags.number;
+      if (!ref || !String(ref).trim()) {
+        throw new Error("Missing required flag --milestone (or --title / --number)");
+      }
+      await closeMilestone(repo, String(ref));
+      break;
+    }
+    case "frontier": {
+      const mapNum = flags.map ? parseNumberList(flags.map, "map")[0] : null;
+      const specNum = flags.spec ? parseNumberList(flags.spec, "spec")[0] : null;
+      const milestoneRef =
+        typeof flags.milestone === "string" && flags.milestone.trim() ? flags.milestone.trim() : null;
+      await frontierCommand(repo, { mapNum, specNum, milestoneRef });
       break;
     }
     case "next-adr": {
