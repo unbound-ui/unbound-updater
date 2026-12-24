@@ -41,14 +41,15 @@ pub mod version;
 
 pub use archive::{
     ArchiveExtractor, ArchiveFormat, MemoryArchiveExtractor, SystemArchiveExtractor,
-    is_safe_relative_path, sanitize_relative_path,
+    is_safe_relative_path, sanitize_relative_path, validate_extracted_tree,
 };
 pub use channel_index::{
     CHANNEL_INDEX_FILENAME, CHANNEL_INDEX_SCHEMA_VERSION, ChannelEntry, ChannelIndex,
     ChannelPlatformAsset, parse_and_verify_channel_index,
 };
 pub use checksum::{
-    CHECKSUM_MANIFEST_NAME, ChecksumVerifier, parse_sha256sums, sha256_hex, verify_sha256,
+    CHECKSUM_MANIFEST_NAME, ChecksumVerifier, Sha256Hasher, parse_sha256sums, sha256_file,
+    sha256_file_and_len, sha256_hex, sha256_reader, verify_sha256,
 };
 pub use delta::{
     DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_PATCH_THRESHOLD, DELTA_ALGORITHM_V1, apply_delta,

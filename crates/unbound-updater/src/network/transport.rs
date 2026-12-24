@@ -28,7 +28,7 @@ use reqwest::header::{
 };
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
-use unbound_updater_core::{UpdateError, sha256_hex};
+use unbound_updater_core::{UpdateError, sha256_file_and_len};
 use url::Url;
 
 use crate::error::{UpdaterError, UpdaterResult};
@@ -4991,9 +4991,7 @@ fn part_file_len(part_path: &Path) -> u64 {
 }
 
 fn compute_file_sha256_and_len(path: &Path) -> UpdaterResult<(String, u64)> {
-    let bytes = fs::read(path)?;
-    let len = bytes.len() as u64;
-    Ok((sha256_hex(&bytes), len))
+    Ok(sha256_file_and_len(path)?)
 }
 
 fn atomic_replace_file(src: &Path, dest: &Path) -> UpdaterResult<()> {
@@ -5262,6 +5260,7 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::atomic::AtomicUsize;
     use std::thread;
+    use unbound_updater_core::sha256_hex;
 
     use crate::network::mirror::MirrorRuleMode;
 
