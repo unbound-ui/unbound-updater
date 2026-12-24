@@ -18,6 +18,15 @@ pub const CHANNEL_INDEX_SCHEMA_VERSION: u32 = 1;
 /// 静态通道索引默认发布资产文件名。
 pub const CHANNEL_INDEX_FILENAME: &str = "update-channels.json";
 
+/// 静态通道索引 JSON 原文最大允许字节数（2 MiB），防止恶意远端响应触发解析 OOM。
+pub const MAX_CHANNEL_INDEX_JSON_BYTES: usize = 2 * 1024 * 1024;
+
+/// 静态通道索引允许的最大通道条目数（仅支持 `stable` 与 `preview`）。
+pub const MAX_CHANNEL_INDEX_CHANNELS: usize = 2;
+
+/// 单个通道条目下允许的最大平台资产条目数（64 个平台）。
+pub const MAX_PLATFORMS_PER_CHANNEL: usize = 64;
+
 /// 通道索引中单个目标平台的增量清单资产元信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelPlatformAsset {
@@ -115,6 +124,12 @@ impl ChannelIndex {
 
     /// 解析 JSON 文本为 [`ChannelIndex`] 并执行严格结构与字段合法性校验。
     pub fn from_json(raw: &str) -> UpdateResult<Self> {
+        if raw.len() > MAX_CHANNEL_INDEX_JSON_BYTES {
+            return Err(UpdateError::InvalidManifest(format!(
+                "channel index JSON size {} exceeds maximum allowed {MAX_CHANNEL_INDEX_JSON_BYTES} bytes",
+                raw.len()
+            )));
+        }
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(UpdateError::InvalidManifest(String::from(
@@ -128,83 +143,66 @@ impl ChannelIndex {
         }
 
         let root = parse_json(trimmed).map_err(UpdateError::InvalidManifest)?;
-        let map = root.as_object_map().map_err(UpdateError::InvalidManifest)?;
+        let root_entries = root.into_object().map_err(UpdateError::InvalidManifest)?;
 
-        let schema_u64 = required_u64(&map, "schema_version")?;
-        let schema_version = u32::try_from(schema_u64)
-            .map_err(|_| UpdateError::InvalidManifest(String::from("schema_version out of u32")))?;
-        let repo = required_string(&map, "repo")?;
-        let sequence = required_u64(&map, "sequence")?;
-        let generated_at = required_string(&map, "generated_at")?;
+        let mut schema_u64: Option<u64> = None;
+        let mut repo: Option<String> = None;
+        let mut sequence: Option<u64> = None;
+        let mut generated_at: Option<String> = None;
+        let mut channels_val: Option<JsonValue> = None;
+        let mut signature_ed25519_hex: Option<String> = None;
 
-        let channels_val = map.get("channels").ok_or_else(|| {
-            UpdateError::InvalidManifest(String::from("missing field `channels`"))
-        })?;
-        let channels_map = channels_val
-            .as_object_map()
-            .map_err(UpdateError::InvalidManifest)?;
-
-        let mut channels = BTreeMap::new();
-        for (key, val) in channels_map {
-            let channel = parse_channel_key(&key)?;
-            let obj = val.as_object_map().map_err(UpdateError::InvalidManifest)?;
-            let tag = required_string(&obj, "tag")?;
-            let version = required_string(&obj, "version")?;
-            let prerelease = optional_bool(&obj, "prerelease")?.unwrap_or(false);
-            let published_at = optional_string(&obj, "published_at")?;
-            let release_url = optional_string(&obj, "release_url")?;
-
-            let assets_val = obj.get("assets").ok_or_else(|| {
-                UpdateError::InvalidManifest(format!("missing field `channels.{key}.assets`"))
-            })?;
-            let assets_map = assets_val
-                .as_object_map()
-                .map_err(UpdateError::InvalidManifest)?;
-
-            let mut assets = BTreeMap::new();
-            for (platform_key, asset_val) in assets_map {
-                let asset_obj = asset_val
-                    .as_object_map()
-                    .map_err(UpdateError::InvalidManifest)?;
-                let platform = optional_string(&asset_obj, "platform")?
-                    .unwrap_or_else(|| platform_key.clone());
-                if platform != platform_key {
-                    return Err(UpdateError::InvalidManifest(format!(
-                        "channel `{key}` asset key `{platform_key}` does not match platform `{platform}`"
-                    )));
+        for (field, val) in root_entries {
+            match field.as_str() {
+                "schema_version" => schema_u64 = Some(into_required_u64("schema_version", &val)?),
+                "repo" => repo = Some(into_required_string("repo", val)?),
+                "sequence" => sequence = Some(into_required_u64("sequence", &val)?),
+                "generated_at" => generated_at = Some(into_required_string("generated_at", val)?),
+                "channels" => channels_val = Some(val),
+                "signature_ed25519_hex" => {
+                    signature_ed25519_hex = into_optional_string("signature_ed25519_hex", val)?;
                 }
-                let manifest_url = required_string(&asset_obj, "manifest_url")?;
-                let manifest_sha256 = optional_string(&asset_obj, "manifest_sha256")?;
-                let manifest_size = optional_u64(&asset_obj, "manifest_size")?;
-                let asset_base_url = optional_string(&asset_obj, "asset_base_url")?;
-
-                assets.insert(
-                    platform_key,
-                    ChannelPlatformAsset {
-                        platform,
-                        manifest_url,
-                        manifest_sha256,
-                        manifest_size,
-                        asset_base_url,
-                    },
-                );
+                _ => {}
             }
-
-            channels.insert(
-                key,
-                ChannelEntry {
-                    channel,
-                    tag,
-                    version,
-                    prerelease,
-                    published_at,
-                    release_url,
-                    assets,
-                },
-            );
         }
 
-        let signature_ed25519_hex = optional_string(&map, "signature_ed25519_hex")?;
+        let schema_u64 = schema_u64.ok_or_else(|| {
+            UpdateError::InvalidManifest(String::from("missing field `schema_version`"))
+        })?;
+        let schema_version = u32::try_from(schema_u64)
+            .map_err(|_| UpdateError::InvalidManifest(String::from("schema_version out of u32")))?;
+        let repo =
+            repo.ok_or_else(|| UpdateError::InvalidManifest(String::from("missing field `repo`")))?;
+        let sequence = sequence.ok_or_else(|| {
+            UpdateError::InvalidManifest(String::from("missing field `sequence`"))
+        })?;
+        let generated_at = generated_at.ok_or_else(|| {
+            UpdateError::InvalidManifest(String::from("missing field `generated_at`"))
+        })?;
+        let channels_val = channels_val.ok_or_else(|| {
+            UpdateError::InvalidManifest(String::from("missing field `channels`"))
+        })?;
+        let channels_entries = channels_val
+            .into_object()
+            .map_err(UpdateError::InvalidManifest)?;
+        if channels_entries.len() > MAX_CHANNEL_INDEX_CHANNELS {
+            return Err(UpdateError::InvalidManifest(format!(
+                "channel index channel count {} exceeds maximum allowed {MAX_CHANNEL_INDEX_CHANNELS}",
+                channels_entries.len()
+            )));
+        }
+
+        let mut channels = BTreeMap::new();
+        for (key, val) in channels_entries {
+            let channel = parse_channel_key(&key)?;
+            if channels.contains_key(&key) {
+                return Err(UpdateError::InvalidManifest(format!(
+                    "duplicate channel key `{key}` in channel index"
+                )));
+            }
+            let entry = parse_channel_entry(&key, channel, val)?;
+            channels.insert(key, entry);
+        }
 
         let index = Self {
             schema_version,
@@ -218,7 +216,7 @@ impl ChannelIndex {
         Ok(index)
     }
 
-    /// 校验静态通道索引协议版本、必填字段、通道语义一致性、SHA-256 与签名格式。
+    /// 校验静态通道索引协议版本、必填字段、条目数配额、通道语义一致性、SHA-256 与签名格式。
     pub fn validate(&self) -> UpdateResult<()> {
         if self.schema_version != CHANNEL_INDEX_SCHEMA_VERSION {
             return Err(UpdateError::InvalidManifest(format!(
@@ -234,6 +232,12 @@ impl ChannelIndex {
         if self.generated_at.trim().is_empty() {
             return Err(UpdateError::InvalidManifest(String::from(
                 "channel index generated_at must not be empty",
+            )));
+        }
+        if self.channels.len() > MAX_CHANNEL_INDEX_CHANNELS {
+            return Err(UpdateError::InvalidManifest(format!(
+                "channel index channel count {} exceeds maximum allowed {MAX_CHANNEL_INDEX_CHANNELS}",
+                self.channels.len()
             )));
         }
 
@@ -259,6 +263,12 @@ impl ChannelIndex {
                     entry.tag
                 )));
             }
+            if entry.assets.len() > MAX_PLATFORMS_PER_CHANNEL {
+                return Err(UpdateError::InvalidManifest(format!(
+                    "channel `{key}` platform count {} exceeds maximum allowed {MAX_PLATFORMS_PER_CHANNEL}",
+                    entry.assets.len()
+                )));
+            }
 
             for (platform_key, asset) in &entry.assets {
                 if platform_key.trim().is_empty() || asset.platform.trim().is_empty() {
@@ -278,7 +288,7 @@ impl ChannelIndex {
                     )));
                 }
                 if let Some(sha) = &asset.manifest_sha256 {
-                    validate_sha256_hex(&format!("channels.{key}.assets.{platform_key}"), sha)?;
+                    validate_sha256_hex(key, platform_key, sha)?;
                 }
             }
         }
@@ -396,6 +406,122 @@ pub fn parse_and_verify_channel_index(
     Ok(index)
 }
 
+fn parse_channel_entry(
+    key: &str,
+    channel: ReleaseChannel,
+    val: JsonValue,
+) -> UpdateResult<ChannelEntry> {
+    let entries = val.into_object().map_err(UpdateError::InvalidManifest)?;
+    let mut tag: Option<String> = None;
+    let mut version: Option<String> = None;
+    let mut prerelease = false;
+    let mut published_at: Option<String> = None;
+    let mut release_url: Option<String> = None;
+    let mut assets_val: Option<JsonValue> = None;
+
+    for (field, field_val) in entries {
+        match field.as_str() {
+            "tag" => tag = Some(into_required_string("tag", field_val)?),
+            "version" => version = Some(into_required_string("version", field_val)?),
+            "prerelease" => {
+                prerelease = into_optional_bool("prerelease", &field_val)?.unwrap_or(false);
+            }
+            "published_at" => published_at = into_optional_string("published_at", field_val)?,
+            "release_url" => release_url = into_optional_string("release_url", field_val)?,
+            "assets" => assets_val = Some(field_val),
+            _ => {}
+        }
+    }
+
+    let tag =
+        tag.ok_or_else(|| UpdateError::InvalidManifest(String::from("missing field `tag`")))?;
+    let version = version
+        .ok_or_else(|| UpdateError::InvalidManifest(String::from("missing field `version`")))?;
+    let assets_val = assets_val.ok_or_else(|| {
+        UpdateError::InvalidManifest(format!("missing field `channels.{key}.assets`"))
+    })?;
+    let assets_entries = assets_val
+        .into_object()
+        .map_err(UpdateError::InvalidManifest)?;
+    if assets_entries.len() > MAX_PLATFORMS_PER_CHANNEL {
+        return Err(UpdateError::InvalidManifest(format!(
+            "channel `{key}` platform count {} exceeds maximum allowed {MAX_PLATFORMS_PER_CHANNEL}",
+            assets_entries.len()
+        )));
+    }
+
+    let mut assets = BTreeMap::new();
+    for (platform_key, asset_val) in assets_entries {
+        if assets.contains_key(&platform_key) {
+            return Err(UpdateError::InvalidManifest(format!(
+                "duplicate platform key `{platform_key}` in channel `{key}`"
+            )));
+        }
+        let asset = parse_channel_platform_asset(key, &platform_key, asset_val)?;
+        assets.insert(platform_key, asset);
+    }
+
+    Ok(ChannelEntry {
+        channel,
+        tag,
+        version,
+        prerelease,
+        published_at,
+        release_url,
+        assets,
+    })
+}
+
+fn parse_channel_platform_asset(
+    channel_key: &str,
+    platform_key: &str,
+    asset_val: JsonValue,
+) -> UpdateResult<ChannelPlatformAsset> {
+    let entries = asset_val
+        .into_object()
+        .map_err(UpdateError::InvalidManifest)?;
+    let mut platform: Option<String> = None;
+    let mut manifest_url: Option<String> = None;
+    let mut manifest_sha256: Option<String> = None;
+    let mut manifest_size: Option<u64> = None;
+    let mut asset_base_url: Option<String> = None;
+
+    for (field, field_val) in entries {
+        match field.as_str() {
+            "platform" => platform = into_optional_string("platform", field_val)?,
+            "manifest_url" => {
+                manifest_url = Some(into_required_string("manifest_url", field_val)?);
+            }
+            "manifest_sha256" => {
+                manifest_sha256 = into_optional_string("manifest_sha256", field_val)?;
+            }
+            "manifest_size" => manifest_size = into_optional_u64("manifest_size", &field_val)?,
+            "asset_base_url" => {
+                asset_base_url = into_optional_string("asset_base_url", field_val)?;
+            }
+            _ => {}
+        }
+    }
+
+    let platform = platform.unwrap_or_else(|| platform_key.to_owned());
+    if platform != platform_key {
+        return Err(UpdateError::InvalidManifest(format!(
+            "channel `{channel_key}` asset key `{platform_key}` does not match platform `{platform}`"
+        )));
+    }
+    let manifest_url = manifest_url.ok_or_else(|| {
+        UpdateError::InvalidManifest(String::from("missing field `manifest_url`"))
+    })?;
+
+    Ok(ChannelPlatformAsset {
+        platform,
+        manifest_url,
+        manifest_sha256,
+        manifest_size,
+        asset_base_url,
+    })
+}
+
 fn channel_key(channel: ReleaseChannel) -> &'static str {
     match channel {
         ReleaseChannel::Stable => "stable",
@@ -413,58 +539,200 @@ fn parse_channel_key(key: &str) -> UpdateResult<ReleaseChannel> {
     }
 }
 
-fn validate_sha256_hex(label: &str, raw: &str) -> UpdateResult<()> {
+fn validate_sha256_hex(channel_key: &str, platform_key: &str, raw: &str) -> UpdateResult<()> {
     let trimmed = raw.trim();
     if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
         Ok(())
     } else {
         Err(UpdateError::InvalidManifest(format!(
-            "invalid SHA-256 hex digest for `{label}`"
+            "invalid SHA-256 hex digest for `channels.{channel_key}.assets.{platform_key}`"
         )))
     }
 }
 
-fn required_string(map: &BTreeMap<String, &JsonValue>, key: &str) -> UpdateResult<String> {
-    map.get(key)
-        .ok_or_else(|| UpdateError::InvalidManifest(format!("missing field `{key}`")))?
-        .as_str()
-        .map(str::to_string)
+fn into_required_string(key: &str, val: JsonValue) -> UpdateResult<String> {
+    val.into_string()
         .map_err(|e| UpdateError::InvalidManifest(format!("field `{key}`: {e}")))
 }
 
-fn optional_string(map: &BTreeMap<String, &JsonValue>, key: &str) -> UpdateResult<Option<String>> {
-    match map.get(key) {
-        None | Some(JsonValue::Null) => Ok(None),
-        Some(v) => v
-            .as_str()
-            .map(|s| Some(s.to_string()))
+fn into_optional_string(key: &str, val: JsonValue) -> UpdateResult<Option<String>> {
+    match val {
+        JsonValue::Null => Ok(None),
+        other => other
+            .into_string()
+            .map(Some)
             .map_err(|e| UpdateError::InvalidManifest(format!("field `{key}`: {e}"))),
     }
 }
 
-fn required_u64(map: &BTreeMap<String, &JsonValue>, key: &str) -> UpdateResult<u64> {
-    map.get(key)
-        .ok_or_else(|| UpdateError::InvalidManifest(format!("missing field `{key}`")))?
-        .as_u64()
+fn into_required_u64(key: &str, val: &JsonValue) -> UpdateResult<u64> {
+    val.as_u64()
         .map_err(|e| UpdateError::InvalidManifest(format!("field `{key}`: {e}")))
 }
 
-fn optional_u64(map: &BTreeMap<String, &JsonValue>, key: &str) -> UpdateResult<Option<u64>> {
-    match map.get(key) {
-        None | Some(JsonValue::Null) => Ok(None),
-        Some(v) => v
+fn into_optional_u64(key: &str, val: &JsonValue) -> UpdateResult<Option<u64>> {
+    match val {
+        JsonValue::Null => Ok(None),
+        other => other
             .as_u64()
             .map(Some)
             .map_err(|e| UpdateError::InvalidManifest(format!("field `{key}`: {e}"))),
     }
 }
 
-fn optional_bool(map: &BTreeMap<String, &JsonValue>, key: &str) -> UpdateResult<Option<bool>> {
-    match map.get(key) {
-        None | Some(JsonValue::Null) => Ok(None),
-        Some(v) => v
+fn into_optional_bool(key: &str, val: &JsonValue) -> UpdateResult<Option<bool>> {
+    match val {
+        JsonValue::Null => Ok(None),
+        other => other
             .as_bool()
             .map(Some)
             .map_err(|e| UpdateError::InvalidManifest(format!("field `{key}`: {e}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_channel_index(platform_count: usize) -> ChannelIndex {
+        let mut assets = BTreeMap::new();
+        for idx in 0..platform_count {
+            let platform = format!("linux-x64-{idx}");
+            assets.insert(
+                platform.clone(),
+                ChannelPlatformAsset {
+                    platform,
+                    manifest_url: format!("https://example.com/manifest-{idx}.json"),
+                    manifest_sha256: Some("a".repeat(64)),
+                    manifest_size: Some(1024),
+                    asset_base_url: Some(String::from("https://example.com/assets")),
+                },
+            );
+        }
+
+        let mut channels = BTreeMap::new();
+        channels.insert(
+            String::from("stable"),
+            ChannelEntry {
+                channel: ReleaseChannel::Stable,
+                tag: String::from("v1.0.0"),
+                version: String::from("1.0.0"),
+                prerelease: false,
+                published_at: Some(String::from("2026-12-24T00:00:00Z")),
+                release_url: Some(String::from("https://example.com/releases/v1.0.0")),
+                assets,
+            },
+        );
+
+        ChannelIndex {
+            schema_version: CHANNEL_INDEX_SCHEMA_VERSION,
+            repo: String::from("unbound-ui/demo"),
+            sequence: 7,
+            generated_at: String::from("2026-12-24T00:00:00Z"),
+            channels,
+            signature_ed25519_hex: None,
+        }
+    }
+
+    #[test]
+    fn roundtrips_channel_index_without_redundant_mutations() {
+        let index = sample_channel_index(2);
+        let raw = index.to_json_pretty();
+        let parsed = ChannelIndex::from_json(&raw).expect("parse channel index");
+        assert_eq!(parsed, index);
+        assert_eq!(
+            parsed.canonical_signing_bytes(),
+            index.canonical_signing_bytes()
+        );
+    }
+
+    #[test]
+    fn rejects_channel_index_json_exceeding_max_bytes() {
+        let oversized = " ".repeat(MAX_CHANNEL_INDEX_JSON_BYTES + 1);
+        let err = ChannelIndex::from_json(&oversized).expect_err("oversized channel index");
+        assert!(matches!(err, UpdateError::InvalidManifest(_)));
+        assert!(err.to_string().contains("exceeds maximum allowed"));
+    }
+
+    #[test]
+    fn rejects_channel_index_with_too_many_or_duplicate_channels() {
+        let too_many_json = r#"{
+            "schema_version": 1,
+            "repo": "unbound-ui/demo",
+            "sequence": 1,
+            "generated_at": "2026-12-24T00:00:00Z",
+            "channels": {
+                "stable": {"tag": "v1.0.0", "version": "1.0.0", "assets": {}},
+                "preview": {"tag": "v1.1.0-rc.1", "version": "1.1.0-rc.1", "prerelease": true, "assets": {}},
+                "nightly": {"tag": "v1.2.0-nightly.1", "version": "1.2.0-nightly.1", "prerelease": true, "assets": {}}
+            }
+        }"#;
+        let err = ChannelIndex::from_json(too_many_json).expect_err("too many channels must fail");
+        assert!(err.to_string().contains("channel count"));
+
+        let duplicate_json = r#"{
+            "schema_version": 1,
+            "repo": "unbound-ui/demo",
+            "sequence": 1,
+            "generated_at": "2026-12-24T00:00:00Z",
+            "channels": {
+                "stable": {"tag": "v1.0.0", "version": "1.0.0", "assets": {}},
+                "stable": {"tag": "v1.0.1", "version": "1.0.1", "assets": {}}
+            }
+        }"#;
+        let dup_err = ChannelIndex::from_json(duplicate_json).expect_err("duplicate channel key");
+        assert!(dup_err.to_string().contains("duplicate channel key"));
+
+        let mut manual = sample_channel_index(1);
+        manual.channels.insert(
+            String::from("preview"),
+            ChannelEntry {
+                channel: ReleaseChannel::Preview,
+                tag: String::from("v1.1.0-rc.1"),
+                version: String::from("1.1.0-rc.1"),
+                prerelease: true,
+                published_at: None,
+                release_url: None,
+                assets: BTreeMap::new(),
+            },
+        );
+        manual.channels.insert(
+            String::from("extra"),
+            ChannelEntry {
+                channel: ReleaseChannel::Preview,
+                tag: String::from("v1.2.0"),
+                version: String::from("1.2.0"),
+                prerelease: false,
+                published_at: None,
+                release_url: None,
+                assets: BTreeMap::new(),
+            },
+        );
+        let val_err = manual
+            .validate()
+            .expect_err("manual validate > MAX_CHANNEL_INDEX_CHANNELS");
+        assert!(val_err.to_string().contains("channel count"));
+    }
+
+    #[test]
+    fn enforces_platforms_per_channel_limit() {
+        let exact = sample_channel_index(MAX_PLATFORMS_PER_CHANNEL);
+        exact.validate().expect("exact MAX_PLATFORMS_PER_CHANNEL");
+        let parsed = ChannelIndex::from_json(&exact.to_json_pretty())
+            .expect("from_json exact MAX_PLATFORMS_PER_CHANNEL");
+        assert_eq!(
+            parsed.stable().expect("stable").assets.len(),
+            MAX_PLATFORMS_PER_CHANNEL
+        );
+
+        let over = sample_channel_index(MAX_PLATFORMS_PER_CHANNEL + 1);
+        let val_err = over
+            .validate()
+            .expect_err("validate > MAX_PLATFORMS_PER_CHANNEL");
+        assert!(val_err.to_string().contains("platform count"));
+
+        let json_err = ChannelIndex::from_json(&over.to_json_pretty())
+            .expect_err("from_json > MAX_PLATFORMS_PER_CHANNEL");
+        assert!(json_err.to_string().contains("platform count"));
     }
 }
