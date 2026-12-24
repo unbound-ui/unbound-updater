@@ -22,7 +22,7 @@ disable-model-invocation: true
    - **强制 Issue 规范化与本地预检（由 `Planner` / `Integrator / Ops` 子代理执行，严禁 Commander 亲自调命令）**：动工建分支前，由受派 `Planner` 或 `Integrator / Ops` 通过 `gh-issue-ops.mjs create-issue`（或 `create-ticket`，严禁裸调 `gh issue create`）完成零网络本地 Fail-Fast 预检与建单（子单传 `--sub-ticket`，未定稿 QA 草稿才传 `--draft`），并紧接着通过 `verify-spec --spec <N>` / `verify-issue --issue <N> --expect-status "In progress"`，或对既有裸 Issue 原地规范化（保留 `## 原始想法`、禁含具体源码路径、主受管标签、`--assignee @me` 与状态 `In progress`）。
 7. **强制直合默认分支门禁**：唯有主仓库 PR 及所有未受硬保护阻断的下游 PR **实际合并进各自默认分支**并经二次核验（`gh pr view <N> --json state,mergedAt -q '.state == "MERGED"'` 或 REST `.merged == true`）、主 Issue `CLOSED` + `Done`、且 `verify-issue --expect-status Done` / `verify-spec` 通过后，才算完工。
 8. **既有问题与非目标缺陷直接根治**：排查、实现、测试或巡检中发现的任何既有缺陷、基线红灯、工具链/IPC 阻断或上游子仓问题一律直接根治并验绿合入，绝不只报不修或推给 Backlog（细则见 `references/decision-and-evidence.md`）。
-   - **后续建议归主代理自评与 ADR 自主复审**：执行中浮现的非缺陷改进默认是**给 Commander 而非人类的建议**。若存在未决建议或 ADR 冲突，结案前拉起全新 **Evaluator** 裁决（采纳实施并按需修订/替代 ADR 后合并 / 驳回舍弃 / 仅真正大规模或颠覆核心定位者留给人类参考）；若零遗留建议与 ADR 冲突则直接跳过 `Evaluator`。
+   - **开放式审计筛选、后续建议自评与 ADR 自主复审**：开放式审计/优化候选（如 `improve-codebase-architecture`）与执行中浮现的非缺陷改进默认都是**给 Commander 而非人类的建议**。凡审计扫描产出候选清单（阶段 0→1 前置筛选）或结案前存在未决建议/ADR 冲突，均拉起全新上下文 **Evaluator**（与发现者严格隔离，防止沉没成本偏见）裁决（采纳实施并按需修订/替代 ADR 后合并 / 驳回舍弃 / 仅真正大规模或颠覆核心定位者留给人类参考）；若既无审计候选也无遗留建议与 ADR 冲突则直接跳过 `Evaluator`。
 9. **并行优先派发与波次交棒 4 条规则（细则见 `references/subagent-relay.md` 第 3 节）**：
    - **能并行就并行（绝不为省槽位而串行或亲自动手）**：凡当前波次存在 ≥2 个独立的只读调研维度、文件无交集的实现工单、多维独立审查或同拓扑层下游仓库，必须**同回合并发全部派发**（并同回合并发 `conversations:read` 回收）。若逼近单回合子代理软上限（约 8–9 个），直接干净收口当前波次、外置检查点并输出 `【自动续跑：<步骤指纹>】` 在新回合继续并发——**严禁**为了省槽位把并行压成串行，更严禁 Commander 自己顶上干活。
    - **子代理侧聚合脚本优先**：批量建单与整波合并 PR + 核验 `MERGED` + 关单，必须由 **`Planner` 或 `Integrator / Ops` 子代理**以**单次带 `set -e` 聚合脚本**一步完成（严禁串行调 `gh`，更严禁在 Commander 主上下文执行）。
@@ -36,6 +36,7 @@ disable-model-invocation: true
 - **指针派单 + 首步自读**：主代理派单**只传目标 `SKILL.md` 路径与上下文指针**，严禁复述技能细则或在主上下文亲自建 `wayfinder:map`/Spec/工单；子代理首步完整实读目标 `SKILL.md`。
 - **规划/决策类技能 → 单次合批反向请示**：覆写人类 HITL 停步，将 `wayfinder:map`、`to-spec`、`to-tickets` 确认点重定向为向 Commander 反向请示。`Planner` 合并执行 `to-spec` + `to-tickets` 时发起**单次合批反向请示**（测试接缝 + Spec 7 节骨架含 Grill/Prototype 产出的负向实现决策子节 + 拟拆工单表），获批后单次聚合脚本发布并通过 `verify-spec`。
 - **执行类技能与不停步覆写**：执行类子代理首步自读后自主推进，仅遇未决边界/歧义再反向请示；`go` 覆写“制图后停下”、“每会话仅解一单”、“止步于工单就绪”与“止步于 PR Ready for Review”等手动停步点（硬熔断除外）。
+- **开放式审计/优化类技能（如 `improve-codebase-architecture`）→ 隔离三段式（发现 → 独立评估 → 实施）**：覆写本地 HTML 报告生成与“你想先探讨其中哪一个？”类停步问人行为；先由全新只读 `Scout`/审计子代理将结构化候选清单落盘至 `~/.cache/go/<run-slug>/` 并回传 `≤ 15` 行指针回执，随后**强制拉起全新上下文 `Evaluator`**（与发现者严格隔离，避免扫描者沉没成本偏见）裁决哪些值得做，仅将采纳清单交由全新 `Griller` / `Planner` / `Implementer` 落地。
 
 ## 二态检查点自动续跑协议（外部看门狗契约）
 
@@ -57,7 +58,7 @@ disable-model-invocation: true
 
 ### 阶段 0：强制实证进场与直通车分流
 1. **已定稿 Spec 直通车**：若入口已指向通过 `verify-spec` 的已定稿 Spec 与 `Todo` 子工单（且关联 ADR/术语已锁定），直接跳过 `Scout` 与阶段 1 进入 **阶段 2**。
-2. 其余场景按独立维度并发拉起 **1–4 个全新只读 `Scout / Researcher` 子代理**（如仓库规范/ADR 与受影响模块、外部一手文档/API、CI/`verify-routing` 与依赖拓扑、多仓现状）将精简笔记写入 `~/.cache/go/<run-slug>/`（`/go /qa-accept` 或 `/qa-accept --auto` 直入 **Q 档**；仓库卫生巡检/停滞 PR/`ci:main-red` 委派 `Scout` / `Integrator / Ops` 运行 `repo-hygiene-scan.mjs --json`）。
+2. 其余场景按独立维度并发拉起 **1–4 个全新只读 `Scout / Researcher` 子代理**（如仓库规范/ADR 与受影响模块、外部一手文档/API、CI/`verify-routing` 与依赖拓扑、多仓现状）将精简笔记写入 `~/.cache/go/<run-slug>/`（`/go /qa-accept` 或 `/qa-accept --auto` 直入 **Q 档**；仓库卫生巡检/停滞 PR/`ci:main-red` 委派 `Scout` / `Integrator / Ops` 运行 `repo-hygiene-scan.mjs --json`；开放式架构优化/专项审计如 `improve-codebase-architecture` 由审计子代理将候选清单落盘 `~/.cache/go/<run-slug>/` 后，立刻拉起全新上下文 **`Evaluator`** 独立筛选值得做的条目再进入 A/B/C 档，若全部驳回则直接进入阶段 4 交代评估结论并收口）。
 3. 按复杂度与不确定性分流至四档之一：
 
 | 档位 | 命中条件 | 执行路径 |
