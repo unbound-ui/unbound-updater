@@ -24,7 +24,7 @@ use unbound_updater_core::{
     ArchiveExtractor, DEFAULT_MAX_OUTPUT_BYTES, ManifestSignatureVerifier, PlanAction,
     ReleaseChannel, SemVer, SystemArchiveExtractor, UpdateError, UpdateManifest, UpdatePlan,
     apply_delta, decompress_bytes, is_safe_relative_path, parse_github_releases_json, plan_update,
-    sha256_hex, verify_sha256,
+    sha256_file, sha256_file_and_len, sha256_hex, verify_sha256,
 };
 
 use crate::discovery::{
@@ -112,28 +112,25 @@ pub trait ArtifactFetcher: Send + Sync {
             fs::create_dir_all(parent)?;
         }
 
-        // 若目标缓存文件已存在且哈希一致，直接复用
+        // 若目标缓存文件已存在且哈希一致，流式校验后直接复用（避免整文件读入内存）
         if req.dest_path.is_file()
             && let Some(ref expected) = req.expected_sha256
-            && let Ok(existing) = fs::read(&req.dest_path)
+            && let Ok((actual, len)) = sha256_file_and_len(&req.dest_path)
+            && actual.eq_ignore_ascii_case(expected.trim())
         {
-            let actual = sha256_hex(&existing);
-            if actual.eq_ignore_ascii_case(expected.trim()) {
-                let len = existing.len() as u64;
-                if let Some(cb) = on_chunk.as_mut() {
-                    cb(len, Some(len), None);
-                }
-                return Ok(FileDownloadResponse {
-                    dest_path: req.dest_path.clone(),
-                    total_bytes: len,
-                    sha256: actual,
-                    status_code: 200,
-                    final_url: url.to_string(),
-                    active_mirror_name: None,
-                    resumed_from_part: false,
-                    retry_count: 0,
-                });
+            if let Some(cb) = on_chunk.as_mut() {
+                cb(len, Some(len), None);
             }
+            return Ok(FileDownloadResponse {
+                dest_path: req.dest_path.clone(),
+                total_bytes: len,
+                sha256: actual,
+                status_code: 200,
+                final_url: url.to_string(),
+                active_mirror_name: None,
+                resumed_from_part: false,
+                retry_count: 0,
+            });
         }
 
         let resp = self.fetch_bytes(url, req.options.cancel_flag.clone(), on_chunk)?;
@@ -2730,10 +2727,10 @@ fn is_target_file_identical(
     if !meta.is_file() || meta.len() != expected_len {
         return false;
     }
-    let Ok(existing_bytes) = fs::read(&target_path) else {
+    let Ok(existing_sha) = sha256_file(&target_path) else {
         return false;
     };
-    sha256_hex(&existing_bytes).eq_ignore_ascii_case(expected_sha256.trim())
+    existing_sha.eq_ignore_ascii_case(expected_sha256.trim())
 }
 
 fn collect_extracted_entries_excluding_portable(
@@ -2748,7 +2745,18 @@ fn collect_extracted_entries_excluding_portable(
     read_dir.sort_by_key(|e| e.file_name());
     for entry in read_dir {
         let path = entry.path();
-        if path.is_dir() {
+        // 使用 symlink_metadata 严禁跟随软链，阻断解压产物中的符号链接逃逸
+        let meta = fs::symlink_metadata(&path)?;
+        let file_type = meta.file_type();
+        if file_type.is_symlink() || (!file_type.is_dir() && !file_type.is_file()) {
+            let rel_label = path
+                .strip_prefix(root)
+                .map_or_else(|_| path.display().to_string(), |p| p.display().to_string());
+            return Err(UpdaterError::CoreUpdate(UpdateError::UnsafePath(format!(
+                "forbidden symlink or special file in extracted directory: {rel_label}"
+            ))));
+        }
+        if file_type.is_dir() {
             collect_extracted_entries_excluding_portable(
                 root,
                 &path,
@@ -2757,7 +2765,7 @@ fn collect_extracted_entries_excluding_portable(
                 out_paths,
                 skipped_count,
             )?;
-        } else if path.is_file() {
+        } else if file_type.is_file() {
             if path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -2771,9 +2779,11 @@ fn collect_extracted_entries_excluding_portable(
                 UpdaterError::Handoff(format!("failed to compute relative path: {err}"))
             })?;
             let rel_posix = rel.to_string_lossy().replace('\\', "/");
-            let bytes = fs::read(&path)?;
-            let digest = sha256_hex(&bytes);
-            if is_target_file_identical(app_dir, &rel_posix, bytes.len() as u64, &digest) {
+            if !is_safe_relative_path(&rel_posix) {
+                return Err(UpdaterError::CoreUpdate(UpdateError::UnsafePath(rel_posix)));
+            }
+            let (digest, file_len) = sha256_file_and_len(&path)?;
+            if is_target_file_identical(app_dir, &rel_posix, file_len, &digest) {
                 // 目标文件字节与 SHA-256 完全一致，直接跳过写入 manifest.entries
                 let _ = fs::remove_file(&path);
                 *skipped_count += 1;
@@ -4671,5 +4681,45 @@ mod tests {
             t0 + std::time::Duration::from_millis(700),
         );
         assert_eq!(speed1, 1_000_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_extracted_entries_rejects_symlink_without_following() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "unbound_updater_collect_symlink_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let outside = root.join("outside");
+        let extracted = root.join("extracted");
+        let app_dir = root.join("app");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&extracted).unwrap();
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(outside.join("secret.txt"), b"outside-secret").unwrap();
+        symlink(&outside, extracted.join("escape_dir")).unwrap();
+
+        let mut entries = Vec::new();
+        let mut paths = Vec::new();
+        let mut skipped = 0usize;
+        let err = collect_extracted_entries_excluding_portable(
+            &extracted,
+            &extracted,
+            &app_dir,
+            &mut entries,
+            &mut paths,
+            &mut skipped,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, UpdaterError::CoreUpdate(UpdateError::UnsafePath(_))),
+            "expected UnsafePath when symlink exists in extracted dir, got {err:?}"
+        );
+        assert!(entries.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

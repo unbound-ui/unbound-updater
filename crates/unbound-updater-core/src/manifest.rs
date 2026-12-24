@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::archive::{is_safe_relative_path, sanitize_relative_path};
-use crate::checksum::{ChecksumVerifier, sha256_hex};
+use crate::checksum::{ChecksumVerifier, sha256_file, sha256_hex};
 use crate::delta::{
     DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_PATCH_THRESHOLD, DELTA_ALGORITHM_V1, apply_delta,
     compress_bytes, decompress_bytes, generate_delta_with_threshold,
@@ -649,8 +649,7 @@ pub fn plan_update(
         let local_path = app_dir.join(safe_rel);
 
         if local_path.is_file() {
-            let local_bytes = fs::read(&local_path)?;
-            let local_sha = sha256_hex(&local_bytes);
+            let local_sha = sha256_file(&local_path)?;
             if local_sha.eq_ignore_ascii_case(&file.sha256) {
                 skip_count += 1;
                 skipped_bytes = skipped_bytes.saturating_add(file.archive_size);
@@ -1053,8 +1052,7 @@ pub fn pack_manifest(opts: &PackManifestOptions) -> UpdateResult<PackManifestRep
             continue;
         }
         for (rel, full_path) in collect_files_sorted(dir)? {
-            let bytes = fs::read(&full_path)?;
-            let digest = sha256_hex(&bytes);
+            let digest = sha256_file(&full_path)?;
             prev_file_index.entry((rel, digest)).or_insert(full_path);
         }
     }
