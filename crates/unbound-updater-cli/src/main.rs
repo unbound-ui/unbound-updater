@@ -195,6 +195,36 @@ fn cmd_pack_manifest(args: &[String]) -> UpdateResult<()> {
                 let raw = next_value(args, &mut i, flag)?;
                 opts.min_launcher_version = Some(validate_non_empty_value(raw, flag)?.to_owned());
             }
+            "--release-notes" => {
+                let raw = next_value(args, &mut i, flag)?;
+                let trimmed = raw.trim();
+                opts.release_notes = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(raw.to_owned())
+                };
+            }
+            "--release-notes-file" => {
+                let raw = next_value(args, &mut i, flag)?;
+                let path = PathBuf::from(validate_non_empty_value(raw, flag)?);
+                validate_input_file_size(
+                    &path,
+                    unbound_updater_core::manifest::MAX_RELEASE_NOTES_BYTES as u64,
+                    flag,
+                    false,
+                )?;
+                let content = std::fs::read_to_string(&path).map_err(|err| {
+                    UpdateError::InvalidManifest(format!(
+                        "failed to read --release-notes-file `{}`: {err}",
+                        path.display()
+                    ))
+                })?;
+                opts.release_notes = if content.trim().is_empty() {
+                    None
+                } else {
+                    Some(content)
+                };
+            }
             other => {
                 return Err(UpdateError::InvalidManifest(format!(
                     "unknown option `{other}` for pack-manifest"

@@ -227,6 +227,7 @@ mod tests {
             deltas: Vec::new(),
             removed_files: Vec::new(),
             min_launcher_version: None,
+            release_notes: None,
             signature_ed25519_hex,
         }
     }

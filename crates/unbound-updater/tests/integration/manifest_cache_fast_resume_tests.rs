@@ -71,6 +71,7 @@ fn build_manifest_json(
         deltas: Vec::new(),
         removed_files: Vec::new(),
         min_launcher_version: None,
+        release_notes: None,
         signature_ed25519_hex: None,
     };
     if let Some(key) = signing_key {
@@ -297,6 +298,7 @@ fn discovered_release(version: &str, base_url: &str, manifest_url: &str) -> Disc
         source: DiscoverySource::GitHubApi,
         index_sequence: None,
         manifest_sha256: None,
+        release_notes: None,
     }
 }
 

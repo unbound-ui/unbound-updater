@@ -71,6 +71,8 @@ pub struct ReleaseMetadata {
     pub download_base_url: String,
     /// 该发布版本下已实际上传的资产列表。
     pub assets: Vec<ReleaseAsset>,
+    /// 可选发布说明正文（如 GitHub Release `body`）。
+    pub release_notes: Option<String>,
 }
 
 impl ReleaseMetadata {
@@ -86,6 +88,7 @@ impl ReleaseMetadata {
             draft: false,
             prerelease: is_pre,
             assets: Vec::new(),
+            release_notes: None,
         })
     }
 
@@ -107,6 +110,13 @@ impl ReleaseMetadata {
     #[must_use]
     pub fn with_asset(mut self, asset: ReleaseAsset) -> Self {
         self.assets.push(asset);
+        self
+    }
+
+    /// 设置该发布的发布说明正文（自动忽略纯空白字符串）。
+    #[must_use]
+    pub fn with_release_notes(mut self, release_notes: Option<String>) -> Self {
+        self.release_notes = release_notes.filter(|notes| !notes.trim().is_empty());
         self
     }
 
@@ -464,6 +474,7 @@ fn parse_release_object(repo: &str, obj: &str) -> UpdateResult<Option<ReleaseMet
     let mut draft = false;
     let mut prerelease = false;
     let mut assets_slice: Option<&str> = None;
+    let mut body: Option<String> = None;
 
     visit_top_level_object_fields(obj, |key, value_slice| match key.as_ref() {
         "draft" => {
@@ -478,6 +489,9 @@ fn parse_release_object(repo: &str, obj: &str) -> UpdateResult<Option<ReleaseMet
         }
         "tag_name" => {
             tag_raw = parse_json_string_value(value_slice);
+        }
+        "body" => {
+            body = parse_json_string_value(value_slice).and_then(truncate_release_notes);
         }
         "assets" => {
             assets_slice = Some(value_slice);
@@ -498,7 +512,23 @@ fn parse_release_object(repo: &str, obj: &str) -> UpdateResult<Option<ReleaseMet
         Some(slice) => parse_github_release_assets_array(slice)?,
         None => Vec::new(),
     };
-    Ok(Some(meta.with_assets(assets)))
+    Ok(Some(meta.with_assets(assets).with_release_notes(body)))
+}
+
+/// 裁剪发布说明正文至安全字节上限，并过滤纯空白文本。
+fn truncate_release_notes(raw: String) -> Option<String> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let max_bytes = crate::manifest::MAX_RELEASE_NOTES_BYTES;
+    if raw.len() <= max_bytes {
+        return Some(raw);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(raw[..end].to_owned())
 }
 
 /// 单遍扫描解析 GitHub Release 中的 `assets` JSON 数组，强制执行单 Release 资产数上限。
