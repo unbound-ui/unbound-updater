@@ -27,7 +27,7 @@
 | :--- | :--- | :--- |
 | **Scout / Researcher（侦察/调研）** | 读取仓库规范、问题路径、CI/拓扑或一手官方文档（按独立模块/维度/仓库并发派发 1–4 个），沉淀精简带引用的 Markdown 笔记 | 只读 / `~/.cache/go/<run-slug>/` 笔记 |
 | **Griller（对抗拷打官）** | 首步自读 `grilling` / `grill-with-docs`，以严苛 Staff Engineer 视角每轮打包向 Commander 抛出 3–5 个最尖锐未决问题（严禁逐题单问），经 `send_message` 最多 2–3 轮收敛至 `GRILL_CONVERGED` 并产出《拷打裁决纪要》 | 只读全新上下文（严禁与 `Planner` 混用） |
-| **Evaluator（独立评估官）** | **条件触发**（仅当存在未决后续建议或 ADR 冲突时拉起）：评估建议及冲突 ADR 是否值得修订/替代，输出三向裁决（直接采纳实施 / 驳回舍弃 / 仅真正大规模或颠覆核心定位者留给人类参考） | 只读全新上下文 |
+| **Evaluator（独立评估官）** | **条件触发**（阶段 0→1 承接 `improve-codebase-architecture` 等开放式审计/优化候选清单的前置筛选，或结案前存在未决后续建议/ADR 冲突时拉起）：以独立视角评估候选与冲突 ADR 是否值得做/修订替代，输出三向裁决（直接采纳实施 / 驳回舍弃 / 仅真正大规模或颠覆核心定位者留给人类参考），杜绝发现者沉没成本偏见 | 只读全新上下文（与发现者 / `Planner` 严格隔离） |
 | **QA Shard Inspector（QA 分片巡检员）** | 首步自读 `qa-accept`，在隔离 worktree/验证环境中执行 1 个 QA 批次（总计 3–5 批；无硬件冲突的静态/逻辑/无头/独立云端批次并发执行，仅争抢共享物理显卡/本机 Dagu 批次串行），回传结构化缺陷实证 | 独立 QA worktree / DAG |
 | **Prototyper（原型/基准）** | 构建一次性 Spike 或性能基准对比多方案，输出量化结论 | 临时目录或 `prototype/<slug>` 分支 |
 | **Planner（规划）** | 首步自读 `wayfinder` / `to-spec` / `to-tickets`，向 Commander 发起**单次合批反向请示**（测试接缝 + Spec 7 节骨架含 Grill/Prototype 产出的负向实现决策子节 + 拟拆工单表），获批后以单次聚合脚本完成建单（`gh-issue-ops.mjs create-issue` 写前预检、原生挂链、`verify-spec`）并同步 `GLOSSARY.md` 与 ADR | 与 `Griller` 严格隔离的全新上下文 + GitHub Issue 操作 |

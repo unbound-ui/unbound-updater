@@ -1,6 +1,6 @@
 {
   "tool": "pengj-templates",
-  "version": "0.1.0",
+  "version": "0.100.0",
   "project_name": "unbound-updater",
   "layers": [
     "common",
@@ -110,10 +110,10 @@
     ".agents/skills/git-workflow/scripts/manage-sync-backups.ps1": "8b78c7eaa3f3363ece03d1480a10605f46c32e36c5b0b68ac7d37891f3026bd4",
     ".agents/skills/git-workflow/scripts/show-branch-topology.ps1": "2f163aa2a5ad26d2f57f47ecd44604146a4d3bfb574d81940c2a018dbd7fd0a3",
     ".agents/skills/git-workflow/scripts/sync-branch.ps1": "4ff62d0cb294eb97fd4d75058ffa729717a7905841cff04d7b7eda6bbd1c9591",
-    ".agents/skills/go/SKILL.md": "3d7d24961ae5fc65e610ea3121951b4743278813c87f609095d12b99bb29af5b",
+    ".agents/skills/go/SKILL.md": "4f96e72d3e560ceb7b140ae4cdc5cd366decc3e5f5f75b02a2eaae53e83fa2f9",
     ".agents/skills/go/references/cross-repo-topology.md": "6e0603983e7ee70b7e08fdf60c1c453e4c1cbc789f5411985cd83294e200ded4",
-    ".agents/skills/go/references/decision-and-evidence.md": "f6a73c189d04af6fc81d1deb03b01bb7cb1b38c22ee1657d9781d742cba80ea3",
-    ".agents/skills/go/references/subagent-relay.md": "0afc1d00afca838ab4758d30da02721066202a53ac0391a241d9ad7db96babb6",
+    ".agents/skills/go/references/decision-and-evidence.md": "afe24c3c7ca174043c9b816c6ca524433ce347bee24139796db8230fd36b6636",
+    ".agents/skills/go/references/subagent-relay.md": "04da6b98ec3507f3069fd0c859bb0924aa8415d48dfca17fc9d698a5deda36d1",
     ".agents/skills/go/references/tier-workflows.md": "82c56d401fabeef7a18f4eaea609d2edf1b5651954d7b4182fd8a00988f5b050",
     ".agents/skills/go/scripts/discover-dependents.mjs": "cf1ae64da58d29590841e060f1b81f6debcd5dd4d58a611c2e8564efcad8c788",
     ".agents/skills/grill-me/SKILL.md": "a4e25e77a562d0928ff0f2edc6afc18adc755c18922c8f4805464a9f7c1ed9ae",
