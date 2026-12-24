@@ -28,6 +28,15 @@ use crate::version::SemVer;
 /// 当前支持的增量更新清单 Schema 版本号。
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 
+/// 单个增量更新清单 JSON 原文体积上限（16 MiB，防超大恶意清单触发解析 OOM）。
+pub const MAX_MANIFEST_JSON_BYTES: usize = 16 * 1024 * 1024;
+
+/// 单个增量更新清单允许包含的最大文件条目数（同时约束 `files`、`removed_files` 与 `components`）。
+pub const MAX_MANIFEST_FILES: usize = 16_384;
+
+/// 单个目标文件允许关联的最大差分补丁数量（覆盖滑动窗口历史版本）。
+pub const MAX_DELTAS_PER_FILE: usize = 64;
+
 static DELTA_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 全量兜底包元信息。
@@ -146,6 +155,12 @@ impl UpdateManifest {
 
     /// 解析 JSON 文本为 [`UpdateManifest`] 并执行严格结构与路径安全校验。
     pub fn from_json(raw: &str) -> UpdateResult<Self> {
+        if raw.len() > MAX_MANIFEST_JSON_BYTES {
+            return Err(UpdateError::InvalidManifest(format!(
+                "manifest JSON size {} exceeds safety limit {MAX_MANIFEST_JSON_BYTES}",
+                raw.len()
+            )));
+        }
         let root = parse_json(raw).map_err(UpdateError::InvalidManifest)?;
         let map = root.as_object_map().map_err(UpdateError::InvalidManifest)?;
 
@@ -177,7 +192,15 @@ impl UpdateManifest {
         if let Some(comp_val) = map.get("components")
             && !matches!(comp_val, JsonValue::Null)
         {
-            for item in comp_val.as_array().map_err(UpdateError::InvalidManifest)? {
+            let comp_arr = comp_val.as_array().map_err(UpdateError::InvalidManifest)?;
+            if comp_arr.len() > MAX_MANIFEST_FILES {
+                return Err(UpdateError::InvalidManifest(format!(
+                    "manifest components count {} exceeds safety limit {MAX_MANIFEST_FILES}",
+                    comp_arr.len()
+                )));
+            }
+            components.reserve(comp_arr.len());
+            for item in comp_arr {
                 let obj = item.as_object_map().map_err(UpdateError::InvalidManifest)?;
                 components.push(ComponentSpec {
                     id: required_string(&obj, "id")?,
@@ -189,8 +212,15 @@ impl UpdateManifest {
         let files_val = map
             .get("files")
             .ok_or_else(|| UpdateError::InvalidManifest(String::from("missing field `files`")))?;
-        let mut files = Vec::new();
-        for item in files_val.as_array().map_err(UpdateError::InvalidManifest)? {
+        let files_arr = files_val.as_array().map_err(UpdateError::InvalidManifest)?;
+        if files_arr.len() > MAX_MANIFEST_FILES {
+            return Err(UpdateError::InvalidManifest(format!(
+                "manifest files count {} exceeds safety limit {MAX_MANIFEST_FILES}",
+                files_arr.len()
+            )));
+        }
+        let mut files = Vec::with_capacity(files_arr.len());
+        for item in files_arr {
             let obj = item.as_object_map().map_err(UpdateError::InvalidManifest)?;
             files.push(ManifestFile {
                 path: required_string(&obj, "path")?,
@@ -209,10 +239,18 @@ impl UpdateManifest {
         if let Some(deltas_val) = map.get("deltas")
             && !matches!(deltas_val, JsonValue::Null)
         {
-            for item in deltas_val
+            let deltas_arr = deltas_val
                 .as_array()
-                .map_err(UpdateError::InvalidManifest)?
-            {
+                .map_err(UpdateError::InvalidManifest)?;
+            let max_total_deltas = files.len().saturating_mul(MAX_DELTAS_PER_FILE);
+            if deltas_arr.len() > max_total_deltas {
+                return Err(UpdateError::InvalidManifest(format!(
+                    "manifest deltas count {} exceeds safety limit {max_total_deltas} ({MAX_DELTAS_PER_FILE} per file)",
+                    deltas_arr.len()
+                )));
+            }
+            deltas.reserve(deltas_arr.len());
+            for item in deltas_arr {
                 let obj = item.as_object_map().map_err(UpdateError::InvalidManifest)?;
                 let target_path = match optional_string(&obj, "target_path")? {
                     Some(p) => p,
@@ -235,7 +273,15 @@ impl UpdateManifest {
         if let Some(rem_val) = map.get("removed_files")
             && !matches!(rem_val, JsonValue::Null)
         {
-            for item in rem_val.as_array().map_err(UpdateError::InvalidManifest)? {
+            let rem_arr = rem_val.as_array().map_err(UpdateError::InvalidManifest)?;
+            if rem_arr.len() > MAX_MANIFEST_FILES {
+                return Err(UpdateError::InvalidManifest(format!(
+                    "manifest removed_files count {} exceeds safety limit {MAX_MANIFEST_FILES}",
+                    rem_arr.len()
+                )));
+            }
+            removed_files.reserve(rem_arr.len());
+            for item in rem_arr {
                 removed_files.push(
                     item.as_str()
                         .map_err(UpdateError::InvalidManifest)?
@@ -297,6 +343,32 @@ impl UpdateManifest {
             validate_sha256_hex("full_package.sha256", &pkg.sha256)?;
         }
 
+        if self.components.len() > MAX_MANIFEST_FILES {
+            return Err(UpdateError::InvalidManifest(format!(
+                "manifest components count {} exceeds safety limit {MAX_MANIFEST_FILES}",
+                self.components.len()
+            )));
+        }
+        if self.files.len() > MAX_MANIFEST_FILES {
+            return Err(UpdateError::InvalidManifest(format!(
+                "manifest files count {} exceeds safety limit {MAX_MANIFEST_FILES}",
+                self.files.len()
+            )));
+        }
+        if self.removed_files.len() > MAX_MANIFEST_FILES {
+            return Err(UpdateError::InvalidManifest(format!(
+                "manifest removed_files count {} exceeds safety limit {MAX_MANIFEST_FILES}",
+                self.removed_files.len()
+            )));
+        }
+        let max_total_deltas = self.files.len().saturating_mul(MAX_DELTAS_PER_FILE);
+        if self.deltas.len() > max_total_deltas {
+            return Err(UpdateError::InvalidManifest(format!(
+                "manifest deltas count {} exceeds safety limit {max_total_deltas} ({MAX_DELTAS_PER_FILE} per file)",
+                self.deltas.len()
+            )));
+        }
+
         let mut file_map: BTreeMap<String, &ManifestFile> = BTreeMap::new();
         for file in &self.files {
             let norm = validate_manifest_path(&file.path)?;
@@ -342,6 +414,7 @@ impl UpdateManifest {
             }
         }
 
+        let mut deltas_per_file: BTreeMap<String, usize> = BTreeMap::new();
         for delta in &self.deltas {
             let norm = validate_manifest_path(&delta.target_path)?;
             let Some(target_file) = file_map.get(&norm) else {
@@ -349,6 +422,13 @@ impl UpdateManifest {
                     "delta target_path `{norm}` does not exist in files"
                 )));
             };
+            let count = deltas_per_file.entry(norm.clone()).or_insert(0);
+            *count += 1;
+            if *count > MAX_DELTAS_PER_FILE {
+                return Err(UpdateError::InvalidManifest(format!(
+                    "delta count for `{norm}` exceeds safety limit {MAX_DELTAS_PER_FILE}"
+                )));
+            }
             validate_sha256_hex("delta.from_sha256", &delta.from_sha256)?;
             validate_sha256_hex("delta.target_sha256", &delta.target_sha256)?;
             validate_sha256_hex("delta.patch_sha256", &delta.patch_sha256)?;
@@ -633,6 +713,15 @@ pub fn plan_update(
         .and_then(|v| SemVer::parse(v).ok())
         .map(|v| v.to_version_string());
 
+    // 预构建按目标路径分组的差分补丁索引，消除规划阶段 O(files * deltas) 二次扫描
+    let mut deltas_by_path: BTreeMap<&str, Vec<&DeltaPatch>> = BTreeMap::new();
+    for delta in &manifest.deltas {
+        deltas_by_path
+            .entry(delta.target_path.as_str())
+            .or_default()
+            .push(delta);
+    }
+
     let mut actions = Vec::with_capacity(manifest.files.len() + manifest.removed_files.len());
     let mut skip_count = 0usize;
     let mut delta_count = 0usize;
@@ -663,12 +752,12 @@ pub fn plan_update(
             }
 
             // 按基线 SHA-256 精确匹配候选补丁；多条命中时优先匹配当前版本号，其次选体积最小者
-            let matched_delta = manifest
-                .deltas
-                .iter()
+            let matched_delta = deltas_by_path
+                .get(file.path.as_str())
+                .into_iter()
+                .flat_map(|candidates| candidates.iter().copied())
                 .filter(|d| {
-                    d.target_path == file.path
-                        && d.from_sha256.eq_ignore_ascii_case(&local_sha)
+                    d.from_sha256.eq_ignore_ascii_case(&local_sha)
                         && d.target_sha256.eq_ignore_ascii_case(&file.sha256)
                 })
                 .min_by_key(|d| {
@@ -1468,4 +1557,202 @@ pub fn current_utc_rfc3339() -> String {
     let year = if month <= 2 { y + 1 } else { y };
 
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const SAMPLE_SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const SAMPLE_SHA_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    fn sample_file(path: &str) -> ManifestFile {
+        ManifestFile {
+            path: path.to_string(),
+            sha256: String::from(SAMPLE_SHA_A),
+            size: 1024,
+            executable: false,
+            component: String::from("app"),
+            archive_url: format!("https://example.invalid/assets/{path}.bin"),
+            archive_sha256: String::from(SAMPLE_SHA_A),
+            archive_size: 1024,
+            compression: String::from("none"),
+        }
+    }
+
+    fn sample_delta(target_path: &str, idx: usize) -> DeltaPatch {
+        DeltaPatch {
+            target_path: target_path.to_string(),
+            from_version: format!("0.1.{idx}"),
+            from_sha256: String::from(SAMPLE_SHA_B),
+            target_sha256: String::from(SAMPLE_SHA_A),
+            algorithm: String::from(DELTA_ALGORITHM_V1),
+            patch_url: format!("https://example.invalid/deltas/patch-{idx}.pjdelta"),
+            patch_sha256: String::from(SAMPLE_SHA_C),
+            patch_size: 128,
+        }
+    }
+
+    fn sample_manifest(files: Vec<ManifestFile>, deltas: Vec<DeltaPatch>) -> UpdateManifest {
+        UpdateManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            version: String::from("1.0.0"),
+            channel: String::from("stable"),
+            platform: String::from("linux-x64"),
+            published_at: String::from("2026-12-24T00:00:00Z"),
+            full_package: None,
+            components: Vec::new(),
+            files,
+            deltas,
+            removed_files: Vec::new(),
+            signature_ed25519_hex: None,
+        }
+    }
+
+    #[test]
+    fn from_json_rejects_excessive_files_array_before_entry_deserialization() {
+        // 构造体积远低于 16 MiB 但 files 条目数超出 MAX_MANIFEST_FILES 的恶意清单 JSON
+        let mut json = String::from(
+            r#"{"schema_version":1,"version":"1.0.0","channel":"stable","platform":"linux-x64","published_at":"2026-12-24T00:00:00Z","files":["#,
+        );
+        for i in 0..=MAX_MANIFEST_FILES {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str("{}");
+        }
+        json.push_str("]}");
+        assert!(json.len() < MAX_MANIFEST_JSON_BYTES);
+
+        let err = UpdateManifest::from_json(&json)
+            .expect_err("must reject files array exceeding MAX_MANIFEST_FILES");
+        assert!(
+            matches!(&err, UpdateError::InvalidManifest(msg) if msg.contains("manifest files count")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn from_json_rejects_oversized_raw_json_before_parsing() {
+        let oversized = " ".repeat(MAX_MANIFEST_JSON_BYTES + 1);
+        let err = UpdateManifest::from_json(&oversized)
+            .expect_err("must reject raw JSON exceeding MAX_MANIFEST_JSON_BYTES");
+        assert!(
+            matches!(&err, UpdateError::InvalidManifest(msg) if msg.contains("manifest JSON size")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn validate_enforces_max_manifest_files_removed_files_and_components() {
+        // 1. 恰好等于上限的文件条目数应校验通过
+        let exact_files: Vec<ManifestFile> = (0..MAX_MANIFEST_FILES)
+            .map(|i| sample_file(&format!("assets/file-{i}.bin")))
+            .collect();
+        let valid_manifest = sample_manifest(exact_files, Vec::new());
+        valid_manifest
+            .validate()
+            .expect("manifest at exact MAX_MANIFEST_FILES limit must pass");
+
+        // 2. 超出 MAX_MANIFEST_FILES 的 files 必须被拒绝
+        let mut too_many_files = valid_manifest;
+        too_many_files
+            .files
+            .push(sample_file("assets/file-overflow.bin"));
+        let err = too_many_files
+            .validate()
+            .expect_err("must reject files exceeding MAX_MANIFEST_FILES");
+        assert!(
+            matches!(&err, UpdateError::InvalidManifest(msg) if msg.contains("manifest files count")),
+            "unexpected error: {err:?}"
+        );
+
+        // 3. 超出 MAX_MANIFEST_FILES 的 removed_files 必须被拒绝
+        let mut too_many_removed = sample_manifest(vec![sample_file("app/main.bin")], Vec::new());
+        too_many_removed.removed_files = (0..=MAX_MANIFEST_FILES)
+            .map(|i| format!("legacy/old-{i}.bin"))
+            .collect();
+        let err = too_many_removed
+            .validate()
+            .expect_err("must reject removed_files exceeding MAX_MANIFEST_FILES");
+        assert!(
+            matches!(&err, UpdateError::InvalidManifest(msg) if msg.contains("manifest removed_files count")),
+            "unexpected error: {err:?}"
+        );
+
+        // 4. 超出 MAX_MANIFEST_FILES 的 components 必须被拒绝
+        let mut too_many_components =
+            sample_manifest(vec![sample_file("app/main.bin")], Vec::new());
+        too_many_components.components = (0..=MAX_MANIFEST_FILES)
+            .map(|i| ComponentSpec {
+                id: format!("comp-{i}"),
+                immutable: false,
+            })
+            .collect();
+        let err = too_many_components
+            .validate()
+            .expect_err("must reject components exceeding MAX_MANIFEST_FILES");
+        assert!(
+            matches!(&err, UpdateError::InvalidManifest(msg) if msg.contains("manifest components count")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn validate_and_from_json_enforce_max_deltas_per_file() {
+        // 1. 单文件恰好包含 MAX_DELTAS_PER_FILE 条差分补丁应可通过校验与 JSON 往返
+        let exact_deltas: Vec<DeltaPatch> = (0..MAX_DELTAS_PER_FILE)
+            .map(|i| sample_delta("bin/app", i))
+            .collect();
+        let valid_manifest = sample_manifest(vec![sample_file("bin/app")], exact_deltas);
+        valid_manifest
+            .validate()
+            .expect("exact MAX_DELTAS_PER_FILE must pass");
+        let reparsed = UpdateManifest::from_json(&valid_manifest.to_json_pretty())
+            .expect("from_json at exact MAX_DELTAS_PER_FILE must pass");
+        assert_eq!(reparsed.deltas.len(), MAX_DELTAS_PER_FILE);
+
+        // 2. 单文件包含 MAX_DELTAS_PER_FILE + 1 条差分补丁：validate 与 from_json 均须拒绝
+        let mut single_file_overflow = valid_manifest;
+        single_file_overflow
+            .deltas
+            .push(sample_delta("bin/app", MAX_DELTAS_PER_FILE));
+        let err = single_file_overflow
+            .validate()
+            .expect_err("must reject single-file delta overflow");
+        assert!(
+            matches!(&err, UpdateError::InvalidManifest(msg) if msg.contains("exceeds safety limit")),
+            "unexpected error: {err:?}"
+        );
+        let err = UpdateManifest::from_json(&single_file_overflow.to_json_pretty())
+            .expect_err("from_json must reject single-file delta overflow");
+        assert!(
+            matches!(&err, UpdateError::InvalidManifest(msg) if msg.contains("exceeds safety limit")),
+            "unexpected error: {err:?}"
+        );
+
+        // 3. 多文件偏斜场景：总 deltas 数低于总配额（65 <= 128），但单文件超过 MAX_DELTAS_PER_FILE，
+        // 必须由单文件计数上限精准拦截
+        let skewed_deltas: Vec<DeltaPatch> = (0..=MAX_DELTAS_PER_FILE)
+            .map(|i| sample_delta("bin/app", i))
+            .collect();
+        let skewed_manifest = sample_manifest(
+            vec![sample_file("bin/app"), sample_file("bin/helper")],
+            skewed_deltas,
+        );
+        let err = skewed_manifest
+            .validate()
+            .expect_err("must reject per-file delta overflow in multi-file manifest");
+        assert!(
+            matches!(&err, UpdateError::InvalidManifest(msg) if msg.contains("delta count for `bin/app` exceeds safety limit")),
+            "unexpected error: {err:?}"
+        );
+        let err = UpdateManifest::from_json(&skewed_manifest.to_json_pretty())
+            .expect_err("from_json must reject per-file delta overflow in multi-file manifest");
+        assert!(
+            matches!(&err, UpdateError::InvalidManifest(msg) if msg.contains("delta count for `bin/app` exceeds safety limit")),
+            "unexpected error: {err:?}"
+        );
+    }
 }
