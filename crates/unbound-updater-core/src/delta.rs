@@ -17,6 +17,14 @@ pub const DEFAULT_PATCH_THRESHOLD: f64 = 0.70;
 /// 补丁还原与解压的默认单文件输出体积上限（512 MiB，防恶意载荷触发 OOM）。
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 512 * 1024 * 1024;
 
+/// 补丁还原与解压输出缓冲区的单次初始预分配上限（1 MiB），
+/// 防止恶意头部在载荷实际校验或解压前通过声明超大输出长度直接触发 OOM。
+pub const MAX_INITIAL_OUTPUT_PREALLOC_BYTES: usize = 1024 * 1024;
+
+/// 单个差分补丁允许执行的最大指令数上限（1,000,000 条），
+/// 防止海量零长度或极短指令在合法输出体积内触发 CPU 拒绝服务。
+pub const DEFAULT_MAX_DELTA_OPS: usize = 1_000_000;
+
 const DELTA_MAGIC: &[u8; 8] = b"PJDELTA1";
 const DELTA_HEADER_LEN: usize = 25;
 const LZ_MAGIC: &[u8; 5] = b"PJLZ1";
@@ -126,7 +134,10 @@ pub fn apply_delta_with_limit(
 
     let encoding = patch[24];
     let payload = &patch[DELTA_HEADER_LEN..];
-    let max_ops_bytes = max_output_bytes.saturating_mul(2).saturating_add(65_536);
+    let max_ops_bytes = target_len
+        .saturating_mul(3)
+        .saturating_add(65_536)
+        .min(max_output_bytes.saturating_mul(3).saturating_add(65_536));
 
     let owned_ops;
     let ops: &[u8] = match encoding {
@@ -149,9 +160,22 @@ pub fn apply_delta_with_limit(
         }
     };
 
-    let mut out = Vec::with_capacity(target_len);
+    // 封顶初始预分配容量，避免恶意头部声明超大 target_len 在执行首条指令前即触发 OOM
+    let initial_cap = if ops.is_empty() {
+        0
+    } else {
+        target_len.min(MAX_INITIAL_OUTPUT_PREALLOC_BYTES)
+    };
+    let mut out = Vec::with_capacity(initial_cap);
     let mut cursor = 0usize;
+    let mut op_count = 0usize;
     while cursor < ops.len() {
+        op_count += 1;
+        if op_count > DEFAULT_MAX_DELTA_OPS {
+            return Err(UpdateError::Delta(format!(
+                "delta op count exceeds safety limit {DEFAULT_MAX_DELTA_OPS}"
+            )));
+        }
         let op = ops[cursor];
         cursor += 1;
         match op {
@@ -231,6 +255,7 @@ pub fn apply_delta_with_limit(
                 }
                 let base_slice = &old[offset..old_end];
                 let diff_slice = &ops[cursor..diff_end];
+                out.reserve(len);
                 for (&b, &d) in base_slice.iter().zip(diff_slice.iter()) {
                     out.push(b.wrapping_add(d));
                 }
@@ -282,7 +307,15 @@ pub fn decompress_bytes(input: &[u8], max_output_bytes: usize) -> UpdateResult<V
             "compressed payload size {expected_len} exceeds safety limit {max_output_bytes}"
         )));
     }
-    let decoded = lz_decode(&input[LZ_HEADER_LEN..], expected_len)?;
+    let payload = &input[LZ_HEADER_LEN..];
+    // PJLZ1 任意合法令牌至少消耗 2 字节且至多展开 67 字节，先验拦截不可能达到的超大声明长度
+    let max_possible_len = (payload.len() / 2).saturating_mul(67);
+    if expected_len > max_possible_len {
+        return Err(UpdateError::Delta(format!(
+            "compressed payload declared size {expected_len} exceeds maximum possible expansion {max_possible_len}"
+        )));
+    }
+    let decoded = lz_decode(payload, expected_len)?;
     if decoded.len() != expected_len {
         return Err(UpdateError::Delta(format!(
             "decompressed size {} does not match header size {expected_len}",
@@ -571,7 +604,11 @@ fn lz_encode(input: &[u8]) -> Vec<u8> {
 }
 
 fn lz_decode(input: &[u8], max_output_bytes: usize) -> UpdateResult<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len().min(max_output_bytes));
+    let initial_cap = input
+        .len()
+        .min(max_output_bytes)
+        .min(MAX_INITIAL_OUTPUT_PREALLOC_BYTES);
+    let mut out = Vec::with_capacity(initial_cap);
     let mut cursor = 0usize;
 
     while cursor < input.len() {
@@ -820,5 +857,102 @@ mod tests {
             decompress_bytes(&oob_dist, DEFAULT_MAX_OUTPUT_BYTES),
             Err(UpdateError::Delta(_))
         ));
+    }
+
+    #[test]
+    fn apply_delta_with_limit_caps_prealloc_on_malicious_huge_header() {
+        let huge_target = 64u64 * 1024 * 1024 * 1024;
+
+        // 1. 头部声明 64 GiB 目标长度但指令流为空，不应触发大内存预分配 OOM
+        let mut empty_ops_patch = Vec::with_capacity(DELTA_HEADER_LEN);
+        empty_ops_patch.extend_from_slice(DELTA_MAGIC);
+        empty_ops_patch.extend_from_slice(&0u64.to_le_bytes());
+        empty_ops_patch.extend_from_slice(&huge_target.to_le_bytes());
+        empty_ops_patch.push(ENCODING_RAW);
+        let err = apply_delta_with_limit(&[], &empty_ops_patch, usize::MAX)
+            .expect_err("must reject empty ops with huge declared target size");
+        assert!(matches!(err, UpdateError::Delta(_)));
+
+        // 2. 头部声明 64 GiB 目标长度且首字节为非法操作码，应在 1 MiB 预分配上限内安全拒绝
+        let mut bad_op_patch = empty_ops_patch;
+        bad_op_patch.push(0xFF);
+        let err = apply_delta_with_limit(&[], &bad_op_patch, usize::MAX)
+            .expect_err("must reject invalid opcode with huge declared target size");
+        assert!(matches!(err, UpdateError::Delta(_)));
+    }
+
+    #[test]
+    fn decompress_bytes_caps_prealloc_and_rejects_impossible_header_size() {
+        let huge_len = 64u64 * 1024 * 1024 * 1024;
+
+        // 1. 极短载荷声称 64 GiB 解压长度：由最大理论展开倍数直接零分配拒绝
+        let mut huge_header = Vec::with_capacity(LZ_HEADER_LEN + 5);
+        huge_header.extend_from_slice(LZ_MAGIC);
+        huge_header.extend_from_slice(&huge_len.to_le_bytes());
+        huge_header.push(0x03);
+        huge_header.extend_from_slice(b"abcd");
+        let err = decompress_bytes(&huge_header, usize::MAX)
+            .expect_err("must reject impossible declared decompressed length");
+        assert!(matches!(err, UpdateError::Delta(_)));
+
+        // 2. 超过初始预分配封顶（1 MiB）的损坏载荷：仍应按上限预分配并快速报错
+        let payload_len = MAX_INITIAL_OUTPUT_PREALLOC_BYTES + 1024;
+        let mut oversized_corrupt = Vec::with_capacity(LZ_HEADER_LEN + payload_len);
+        oversized_corrupt.extend_from_slice(LZ_MAGIC);
+        oversized_corrupt.extend_from_slice(&(payload_len as u64).to_le_bytes());
+        // 首令牌即为越界 LZ77 回溯距离（已输出 0 字节却回溯 1 字节）
+        oversized_corrupt.push(0xC0);
+        oversized_corrupt.extend_from_slice(&0u16.to_le_bytes());
+        oversized_corrupt.resize(LZ_HEADER_LEN + payload_len, 0x00);
+        let err = decompress_bytes(&oversized_corrupt, DEFAULT_MAX_OUTPUT_BYTES)
+            .expect_err("must reject oversized corrupt payload without excessive prealloc");
+        assert!(matches!(err, UpdateError::Delta(_)));
+    }
+
+    #[test]
+    fn apply_delta_with_limit_enforces_max_delta_ops_limit() {
+        // 1. 超过 DEFAULT_MAX_DELTA_OPS 的单字节 OP_COPY 指令流必须被拦截
+        let old = b"A";
+        let op_count = DEFAULT_MAX_DELTA_OPS + 1;
+        let mut raw_ops = Vec::with_capacity(op_count * 3);
+        for _ in 0..op_count {
+            raw_ops.push(OP_COPY);
+            raw_ops.push(0);
+            raw_ops.push(1);
+        }
+        let mut patch = Vec::with_capacity(DELTA_HEADER_LEN + raw_ops.len());
+        patch.extend_from_slice(DELTA_MAGIC);
+        patch.extend_from_slice(&(old.len() as u64).to_le_bytes());
+        patch.extend_from_slice(&(op_count as u64).to_le_bytes());
+        patch.push(ENCODING_RAW);
+        patch.extend_from_slice(&raw_ops);
+
+        let err = apply_delta_with_limit(old, &patch, DEFAULT_MAX_OUTPUT_BYTES)
+            .expect_err("must reject delta exceeding max op count");
+        assert!(
+            matches!(&err, UpdateError::Delta(msg) if msg.contains("delta op count exceeds safety limit")),
+            "unexpected error: {err:?}"
+        );
+
+        // 2. 经 LZ 压缩的零长度 OP_INSERT 指令炸弹也必须被上限拦截（防 CPU DoS）
+        let mut zero_ops = Vec::with_capacity(op_count * 2);
+        for _ in 0..op_count {
+            zero_ops.push(OP_INSERT);
+            zero_ops.push(0);
+        }
+        let compressed_zero_ops = lz_encode(&zero_ops);
+        let mut lz_patch = Vec::with_capacity(DELTA_HEADER_LEN + compressed_zero_ops.len());
+        lz_patch.extend_from_slice(DELTA_MAGIC);
+        lz_patch.extend_from_slice(&(old.len() as u64).to_le_bytes());
+        lz_patch.extend_from_slice(&(op_count as u64).to_le_bytes());
+        lz_patch.push(ENCODING_LZ);
+        lz_patch.extend_from_slice(&compressed_zero_ops);
+
+        let err = apply_delta_with_limit(old, &lz_patch, DEFAULT_MAX_OUTPUT_BYTES)
+            .expect_err("must reject LZ-compressed zero-length op bomb");
+        assert!(
+            matches!(&err, UpdateError::Delta(msg) if msg.contains("delta op count exceeds safety limit")),
+            "unexpected error: {err:?}"
+        );
     }
 }
