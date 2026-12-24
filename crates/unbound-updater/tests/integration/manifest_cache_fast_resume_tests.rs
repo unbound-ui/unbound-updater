@@ -70,6 +70,7 @@ fn build_manifest_json(
         }],
         deltas: Vec::new(),
         removed_files: Vec::new(),
+        min_launcher_version: None,
         signature_ed25519_hex: None,
     };
     if let Some(key) = signing_key {

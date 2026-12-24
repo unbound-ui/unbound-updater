@@ -348,6 +348,8 @@ pub struct ExternalUpdaterArgs {
     pub target_file: Option<PathBuf>,
     /// 单包模式或显式覆盖的目标版本号（`--target-version`，用于同步安装收据与 ARP 版本）。
     pub target_version: Option<String>,
+    /// 是否跳过覆盖安装收据 `version` 与 Windows ARP `DisplayVersion`（`--skip-installer-version-sync`，双轨启动器自更新时保留游戏版本号）。
+    pub skip_installer_version_sync: bool,
     /// 外部传入的独立备份目录（`--backup-dir`）；跨卷或未指定时自动回落至目标根目录下隐藏子目录。
     pub backup_dir: Option<PathBuf>,
     /// 更新完成后重拉的宿主主程序路径（`--relaunch`）。
@@ -553,6 +555,7 @@ fn parse_outcome(args: &[String], options: &ExternalUpdaterOptions) -> UpdateRes
     let mut target_dir: Option<PathBuf> = None;
     let mut target_file: Option<PathBuf> = None;
     let mut target_version: Option<String> = None;
+    let mut skip_installer_version_sync = false;
     let mut backup_dir: Option<PathBuf> = None;
     let mut relaunch: Option<PathBuf> = None;
     let mut no_relaunch = false;
@@ -615,6 +618,9 @@ fn parse_outcome(args: &[String], options: &ExternalUpdaterOptions) -> UpdateRes
                     )));
                 }
                 target_version = Some(raw);
+            }
+            "--skip-installer-version-sync" => {
+                skip_installer_version_sync = true;
             }
             "--backup-dir" => {
                 backup_dir = Some(PathBuf::from(next_arg_value(args, &mut i, flag)?));
@@ -722,6 +728,7 @@ fn parse_outcome(args: &[String], options: &ExternalUpdaterOptions) -> UpdateRes
         target_dir,
         target_file,
         target_version,
+        skip_installer_version_sync,
         backup_dir,
         relaunch,
         no_relaunch,
@@ -774,6 +781,7 @@ OPTIONS:
     --target-dir <DIR>                Target installation directory
     --target-file <PATH>              Explicit target file path for --package mode
     --target-version <VER>            Target version string for installer metadata sync
+    --skip-installer-version-sync     Keep existing installer receipt version and ARP DisplayVersion
     --backup-dir <DIR>                External backup directory for replaced/removed files
     --relaunch <EXE>                  Host executable to relaunch after update
     --no-relaunch                     Disable relaunching after update
@@ -890,16 +898,27 @@ fn run_pipeline(
         .target_version
         .clone()
         .or_else(|| args.target_version.clone());
-    let (installer_receipt_synced, arp_version_synced) = match effective_version.as_deref() {
-        Some(ver) if !ver.trim().is_empty() => sync_installer_metadata(
+    let (installer_receipt_synced, arp_version_synced) = if args.skip_installer_version_sync {
+        sync_installer_metadata(
             &args.target_dir,
-            ver.trim(),
+            None,
             &applied.replaced_paths,
             &applied.removed_paths,
             runtime,
             logger,
-        ),
-        _ => (false, false),
+        )
+    } else {
+        match effective_version.as_deref() {
+            Some(ver) if !ver.trim().is_empty() => sync_installer_metadata(
+                &args.target_dir,
+                Some(ver.trim()),
+                &applied.replaced_paths,
+                &applied.removed_paths,
+                runtime,
+                logger,
+            ),
+            _ => (false, false),
+        }
     };
 
     // 5. 可选重拉宿主新主进程
@@ -1500,12 +1519,34 @@ fn normalize_receipt_path_key(path: &Path) -> String {
     }
 }
 
+/// 将目标版本号与增删文件列表同步回安装根目录的 `.unbound-installer-receipt.json` 及 Windows ARP `DisplayVersion`。
+///
+/// 便携版安装（无收据文件）时静默返回 `(false, false)`；`target_version` 为 `None` 时仅同步文件增删列表，不覆盖既有版本号与 ARP。
+#[must_use]
+pub fn sync_installer_receipt(
+    target_dir: &Path,
+    target_version: Option<&str>,
+    replaced_paths: &[PathBuf],
+    removed_paths: &[PathBuf],
+) -> (bool, bool) {
+    let runtime = SystemExternalUpdaterRuntime;
+    let mut logger = RunLogger::new(None);
+    sync_installer_metadata(
+        target_dir,
+        target_version,
+        replaced_paths,
+        removed_paths,
+        &runtime,
+        &mut logger,
+    )
+}
+
 /// 在文件事务落盘成功后，尽最大努力同步目标目录中的 `.unbound-installer-receipt.json` 与 Windows ARP 版本号。
 ///
 /// 便携版安装（无收据文件）时静默跳过；任何同步异常仅写告警日志，绝不回滚或失败已完成的二进制替换。
 fn sync_installer_metadata(
     target_dir: &Path,
-    target_version: &str,
+    target_version: Option<&str>,
     replaced_paths: &[PathBuf],
     removed_paths: &[PathBuf],
     runtime: &dyn ExternalUpdaterRuntime,
@@ -1579,8 +1620,10 @@ fn sync_installer_metadata(
                 }
             }
             "version" => {
-                *value = JsonValue::String(target_version.to_owned());
-                version_updated = true;
+                if let Some(ver) = target_version {
+                    *value = JsonValue::String(ver.to_owned());
+                    version_updated = true;
+                }
             }
             "installed_files" => {
                 if let JsonValue::Array(items) = value {
@@ -1610,11 +1653,8 @@ fn sync_installer_metadata(
         }
     }
 
-    if !version_updated {
-        entries.push((
-            String::from("version"),
-            JsonValue::String(target_version.to_owned()),
-        ));
+    if !version_updated && let Some(ver) = target_version {
+        entries.push((String::from("version"), JsonValue::String(ver.to_owned())));
     }
 
     let serialized = root.to_pretty_string();
@@ -1631,8 +1671,9 @@ fn sync_installer_metadata(
             logger.info(
                 "installer-sync",
                 &format!(
-                    "synced `{}` version to {target_version}",
-                    receipt_path.display()
+                    "synced `{}` (version={:?})",
+                    receipt_path.display(),
+                    target_version
                 ),
             );
             true
@@ -1650,13 +1691,16 @@ fn sync_installer_metadata(
         }
     };
 
-    let arp_synced = if arp_registered && let Some(ref id) = app_id {
-        match runtime.update_arp_display_version(id, per_machine, target_version) {
+    let arp_synced = if arp_registered
+        && let Some(ref id) = app_id
+        && let Some(ver) = target_version
+    {
+        match runtime.update_arp_display_version(id, per_machine, ver) {
             Ok(true) => {
                 logger.info(
                     "installer-sync",
                     &format!(
-                        "synced Windows ARP DisplayVersion for `{id}` (per_machine={per_machine}) to {target_version}"
+                        "synced Windows ARP DisplayVersion for `{id}` (per_machine={per_machine}) to {ver}"
                     ),
                 );
                 true
