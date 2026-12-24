@@ -5,11 +5,27 @@
 //! 无论 Stable 还是 Preview 通道均统一查询 `/repos/{repo}/releases?per_page=20`
 //! 并通过零依赖深度感知 JSON 扫描器解析顶层字段与 `assets` 列表。
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::process::Command;
 
 use crate::error::{UpdateError, UpdateResult};
 use crate::version::{ReleaseChannel, SemVer, VersionPolicy, normalize_tag};
+
+/// GitHub Releases JSON 响应最大允许字节数（8 MiB），防止恶意远端响应触发解析 OOM。
+pub const MAX_RELEASES_JSON_BYTES: usize = 8 * 1024 * 1024;
+
+/// 单次 GitHub Releases 响应允许解析的最大 Release 条目数（256 条）。
+pub const MAX_RELEASES_PER_RESPONSE: usize = 256;
+
+/// 单个 Release 允许解析的最大 Asset 条目数（512 条）。
+pub const MAX_ASSETS_PER_RELEASE: usize = 512;
+
+/// 轻量 JSON 扫描器允许的最大嵌套深度上限（64 层）。
+const MAX_JSON_SCAN_DEPTH: usize = 64;
+
+/// 轻量 JSON 扫描器允许的单个字符串解码后最大字节数（256 KiB）。
+const MAX_JSON_STRING_BYTES: usize = 256 * 1024;
 
 /// GitHub Release 下的单个发布资产条目。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -270,6 +286,12 @@ impl ReleaseSource for GitHubReleaseSource {
     fn list_releases(&self, repo: &str) -> UpdateResult<Vec<ReleaseMetadata>> {
         let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=20");
         let bytes = self.download_bytes(&api_url)?;
+        if bytes.len() > MAX_RELEASES_JSON_BYTES {
+            return Err(UpdateError::InvalidManifest(format!(
+                "GitHub releases response size {} exceeds maximum allowed {MAX_RELEASES_JSON_BYTES} bytes",
+                bytes.len()
+            )));
+        }
         let text = String::from_utf8_lossy(&bytes);
         parse_github_releases_json(repo, &text)
     }
@@ -332,54 +354,16 @@ impl ReleaseSource for GitHubReleaseSource {
 /// （含每条资产的 `name`、`browser_download_url`、`size`），不依赖 `serde_json`，
 /// 且严格按 JSON 嵌套深度扫描，避免被 `body` Markdown 或嵌套 `author`/`uploader` 对象误匹配。
 ///
-/// 若输入为空、HTML 劫持页、非 JSON 文本、API 错误对象（如限流 `{"message": "..."}`）
-/// 或结构损坏/截断的数组，返回显式 [`UpdateError::InvalidManifest`] 错误，绝不静默返回空列表。
+/// 若输入为空、超出体积/条目数/嵌套深度安全上限、HTML 劫持页、非 JSON 文本、API 错误对象
+/// （如限流 `{"message": "..."}`）或结构损坏/截断的数组，返回显式 [`UpdateError::InvalidManifest`]
+/// 错误，绝不静默返回空列表。
 pub fn parse_github_releases_json(repo: &str, json: &str) -> UpdateResult<Vec<ReleaseMetadata>> {
-    let objects = parse_top_level_json_object_array(json)?;
-    let mut results = Vec::new();
-    for obj in objects {
-        let mut tag_raw: Option<String> = None;
-        let mut draft = false;
-        let mut prerelease = false;
-        let mut assets = Vec::new();
-
-        for (key, value_slice) in iter_top_level_object_fields(obj) {
-            match key.as_str() {
-                "draft" => {
-                    if let Some(flag) = parse_json_bool_value(value_slice) {
-                        draft = flag;
-                    }
-                }
-                "prerelease" => {
-                    if let Some(flag) = parse_json_bool_value(value_slice) {
-                        prerelease = flag;
-                    }
-                }
-                "tag_name" => {
-                    tag_raw = parse_json_string_value(value_slice);
-                }
-                "assets" => {
-                    assets = parse_github_release_assets_array(value_slice);
-                }
-                _ => {}
-            }
-        }
-
-        if draft {
-            continue;
-        }
-        let Some(tag_raw) = tag_raw else {
-            continue;
-        };
-        if let Ok(meta) = ReleaseMetadata::github(repo, &tag_raw, prerelease) {
-            results.push(meta.with_assets(assets));
-        }
+    if json.len() > MAX_RELEASES_JSON_BYTES {
+        return Err(UpdateError::InvalidManifest(format!(
+            "GitHub releases JSON size {} exceeds maximum allowed {MAX_RELEASES_JSON_BYTES} bytes",
+            json.len()
+        )));
     }
-    Ok(results)
-}
-
-/// 严格校验输入为顶层 JSON 对象数组（`[{...}, ...]` 或 `[]`），并返回每个顶层对象的原始切片。
-fn parse_top_level_json_object_array(json: &str) -> UpdateResult<Vec<&str>> {
     let trimmed = json.trim();
     if trimmed.is_empty() {
         return Err(UpdateError::InvalidManifest(String::from(
@@ -392,11 +376,13 @@ fn parse_top_level_json_object_array(json: &str) -> UpdateResult<Vec<&str>> {
         )));
     }
     if trimmed.starts_with('{') {
-        if let Some((_, msg_slice)) = iter_top_level_object_fields(trimmed)
-            .into_iter()
-            .find(|(k, _)| k == "message")
-            && let Some(message) = parse_json_string_value(msg_slice)
-        {
+        let mut api_message: Option<String> = None;
+        visit_top_level_object_fields(trimmed, |key, val_slice| {
+            if key == "message" && api_message.is_none() {
+                api_message = parse_json_string_value(val_slice);
+            }
+        });
+        if let Some(message) = api_message {
             return Err(UpdateError::InvalidManifest(format!(
                 "GitHub releases API returned error object: {message}"
             )));
@@ -414,7 +400,7 @@ fn parse_top_level_json_object_array(json: &str) -> UpdateResult<Vec<&str>> {
     }
 
     let mut pos = skip_json_ws(bytes, 1);
-    let mut objects = Vec::new();
+    let mut results = Vec::new();
     if bytes.get(pos) == Some(&b']') {
         pos = skip_json_ws(bytes, pos + 1);
         if pos != bytes.len() {
@@ -422,10 +408,16 @@ fn parse_top_level_json_object_array(json: &str) -> UpdateResult<Vec<&str>> {
                 "unexpected trailing content after GitHub releases JSON array at byte {pos}"
             )));
         }
-        return Ok(objects);
+        return Ok(results);
     }
 
+    let mut release_count = 0usize;
     loop {
+        if release_count >= MAX_RELEASES_PER_RESPONSE {
+            return Err(UpdateError::InvalidManifest(format!(
+                "GitHub releases count exceeds maximum allowed {MAX_RELEASES_PER_RESPONSE}"
+            )));
+        }
         if bytes.get(pos) != Some(&b'{') {
             return Err(UpdateError::InvalidManifest(format!(
                 "expected release JSON object inside array at byte {pos}"
@@ -433,10 +425,16 @@ fn parse_top_level_json_object_array(json: &str) -> UpdateResult<Vec<&str>> {
         }
         let Some(obj_end) = scan_json_value_end(bytes, pos) else {
             return Err(UpdateError::InvalidManifest(String::from(
-                "unterminated release JSON object in GitHub releases array",
+                "unterminated or too deeply nested release JSON object in GitHub releases array",
             )));
         };
-        objects.push(&trimmed[pos..obj_end]);
+        release_count += 1;
+
+        let obj = &trimmed[pos..obj_end];
+        if let Some(meta) = parse_release_object(repo, obj)? {
+            results.push(meta);
+        }
+
         pos = skip_json_ws(bytes, obj_end);
         match bytes.get(pos) {
             Some(b',') => {
@@ -449,7 +447,7 @@ fn parse_top_level_json_object_array(json: &str) -> UpdateResult<Vec<&str>> {
                         "unexpected trailing content after GitHub releases JSON array at byte {pos}"
                     )));
                 }
-                return Ok(objects);
+                return Ok(results);
             }
             _ => {
                 return Err(UpdateError::InvalidManifest(format!(
@@ -460,20 +458,84 @@ fn parse_top_level_json_object_array(json: &str) -> UpdateResult<Vec<&str>> {
     }
 }
 
-/// 解析 GitHub Release 中的 `assets` JSON 数组，提取每条资产的 `name`、`browser_download_url` 与 `size`。
-fn parse_github_release_assets_array(array_slice: &str) -> Vec<ReleaseAsset> {
-    let trimmed = array_slice.trim();
-    if !trimmed.starts_with('[') {
-        return Vec::new();
-    }
-    let mut assets = Vec::new();
-    for obj in split_top_level_json_objects(trimmed) {
-        let mut name: Option<String> = None;
-        let mut browser_download_url: Option<String> = None;
-        let mut size: u64 = 0;
+/// 解析单个顶层 Release JSON 对象；草稿或非法版本号条目直接跳过，避免无意义的 `assets` 分配。
+fn parse_release_object(repo: &str, obj: &str) -> UpdateResult<Option<ReleaseMetadata>> {
+    let mut tag_raw: Option<String> = None;
+    let mut draft = false;
+    let mut prerelease = false;
+    let mut assets_slice: Option<&str> = None;
 
-        for (key, value_slice) in iter_top_level_object_fields(obj) {
-            match key.as_str() {
+    visit_top_level_object_fields(obj, |key, value_slice| match key.as_ref() {
+        "draft" => {
+            if let Some(flag) = parse_json_bool_value(value_slice) {
+                draft = flag;
+            }
+        }
+        "prerelease" => {
+            if let Some(flag) = parse_json_bool_value(value_slice) {
+                prerelease = flag;
+            }
+        }
+        "tag_name" => {
+            tag_raw = parse_json_string_value(value_slice);
+        }
+        "assets" => {
+            assets_slice = Some(value_slice);
+        }
+        _ => {}
+    });
+
+    if draft {
+        return Ok(None);
+    }
+    let Some(tag_raw) = tag_raw else {
+        return Ok(None);
+    };
+    let Ok(meta) = ReleaseMetadata::github(repo, &tag_raw, prerelease) else {
+        return Ok(None);
+    };
+    let assets = match assets_slice {
+        Some(slice) => parse_github_release_assets_array(slice)?,
+        None => Vec::new(),
+    };
+    Ok(Some(meta.with_assets(assets)))
+}
+
+/// 单遍扫描解析 GitHub Release 中的 `assets` JSON 数组，强制执行单 Release 资产数上限。
+fn parse_github_release_assets_array(array_slice: &str) -> UpdateResult<Vec<ReleaseAsset>> {
+    let trimmed = array_slice.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return Ok(Vec::new());
+    }
+
+    let mut pos = skip_json_ws(bytes, 1);
+    let mut assets = Vec::new();
+    if bytes.get(pos) == Some(&b']') {
+        return Ok(assets);
+    }
+
+    let mut asset_count = 0usize;
+    loop {
+        if bytes.get(pos) == Some(&b'{') {
+            if asset_count >= MAX_ASSETS_PER_RELEASE {
+                return Err(UpdateError::InvalidManifest(format!(
+                    "GitHub release asset count exceeds maximum allowed {MAX_ASSETS_PER_RELEASE}"
+                )));
+            }
+            let Some(obj_end) = scan_json_value_end(bytes, pos) else {
+                return Err(UpdateError::InvalidManifest(String::from(
+                    "unterminated or too deeply nested asset JSON object in GitHub release",
+                )));
+            };
+            asset_count += 1;
+
+            let obj = &trimmed[pos..obj_end];
+            let mut name: Option<String> = None;
+            let mut browser_download_url: Option<String> = None;
+            let mut size: u64 = 0;
+
+            visit_top_level_object_fields(obj, |key, value_slice| match key.as_ref() {
                 "name" => name = parse_json_string_value(value_slice),
                 "browser_download_url" => {
                     browser_download_url = parse_json_string_value(value_slice);
@@ -484,73 +546,56 @@ fn parse_github_release_assets_array(array_slice: &str) -> Vec<ReleaseAsset> {
                     }
                 }
                 _ => {}
-            }
-        }
-
-        if let Some(name) = name
-            && !name.is_empty()
-        {
-            assets.push(ReleaseAsset {
-                name,
-                browser_download_url: browser_download_url.unwrap_or_default(),
-                size,
             });
+
+            if let Some(name) = name
+                && !name.is_empty()
+            {
+                assets.push(ReleaseAsset {
+                    name,
+                    browser_download_url: browser_download_url.unwrap_or_default(),
+                    size,
+                });
+            }
+            pos = obj_end;
+        } else {
+            let Some(val_end) = scan_json_value_end(bytes, pos) else {
+                return Err(UpdateError::InvalidManifest(String::from(
+                    "malformed element inside GitHub release assets array",
+                )));
+            };
+            pos = val_end;
+        }
+
+        pos = skip_json_ws(bytes, pos);
+        match bytes.get(pos) {
+            Some(b',') => {
+                pos = skip_json_ws(bytes, pos + 1);
+            }
+            Some(b']') => return Ok(assets),
+            _ => {
+                return Err(UpdateError::InvalidManifest(format!(
+                    "expected ',' or ']' in GitHub release assets array at byte {pos}"
+                )));
+            }
         }
     }
-    assets
 }
 
-/// 将 JSON 数组（或单个 JSON 对象）拆分为顶层 `{ ... }` 切片集合。
-fn split_top_level_json_objects(json: &str) -> Vec<&str> {
-    let mut objects = Vec::new();
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut start = None;
-
-    for (idx, ch) in json.char_indices() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_string = true,
-            '{' => {
-                if depth == 0 {
-                    start = Some(idx);
-                }
-                depth += 1;
-            }
-            '}' if depth > 0 => {
-                depth -= 1;
-                if depth == 0
-                    && let Some(begin) = start.take()
-                {
-                    objects.push(&json[begin..=idx]);
-                }
-            }
-            _ => {}
-        }
-    }
-    objects
-}
-
-/// 遍历单个 JSON 对象 `{ ... }` 的全部直接顶层 `(key, raw_value_slice)` 键值对。
-fn iter_top_level_object_fields(obj: &str) -> Vec<(String, &str)> {
+/// 零中间容器流式遍历单个 JSON 对象 `{ ... }` 的全部直接顶层 `(key, raw_value_slice)` 键值对。
+///
+/// 无转义字符的键名以 `Cow::Borrowed` 借用原切片，避免为被忽略字段触发无谓的堆分配。
+fn visit_top_level_object_fields<'a, F>(obj: &'a str, mut visitor: F)
+where
+    F: FnMut(Cow<'a, str>, &'a str),
+{
     let bytes = obj.as_bytes();
     let mut pos = skip_json_ws(bytes, 0);
     if bytes.get(pos) != Some(&b'{') {
-        return Vec::new();
+        return;
     }
     pos += 1;
 
-    let mut fields = Vec::new();
     loop {
         pos = skip_json_ws(bytes, pos);
         match bytes.get(pos) {
@@ -563,7 +608,7 @@ fn iter_top_level_object_fields(obj: &str) -> Vec<(String, &str)> {
             Some(_) => break,
         }
 
-        let Some((key, next_pos)) = scan_json_string(obj, pos) else {
+        let Some((key, next_pos)) = scan_json_string_cow(obj, pos) else {
             break;
         };
         pos = skip_json_ws(bytes, next_pos);
@@ -575,10 +620,9 @@ fn iter_top_level_object_fields(obj: &str) -> Vec<(String, &str)> {
         let Some(value_end) = scan_json_value_end(bytes, value_start) else {
             break;
         };
-        fields.push((key, &obj[value_start..value_end]));
+        visitor(key, &obj[value_start..value_end]);
         pos = value_end;
     }
-    fields
 }
 
 fn skip_json_ws(bytes: &[u8], mut pos: usize) -> usize {
@@ -592,50 +636,97 @@ fn skip_json_ws(bytes: &[u8], mut pos: usize) -> usize {
     pos
 }
 
-/// 从 `start`（必须指向 `"`）解析 JSON 字符串并返回 `(解码后字符串, 结束引号后的字节偏移)`。
-fn scan_json_string(input: &str, start: usize) -> Option<(String, usize)> {
+/// 从 `start`（必须指向 `"`）解析 JSON 字符串并返回 `(借用或解码字符串, 结束引号后的字节偏移)`。
+fn scan_json_string_cow(input: &str, start: usize) -> Option<(Cow<'_, str>, usize)> {
     let bytes = input.as_bytes();
     if bytes.get(start) != Some(&b'"') {
         return None;
     }
-    let mut out = String::new();
-    let mut chars = input[start + 1..].char_indices();
-    while let Some((rel_idx, ch)) = chars.next() {
-        match ch {
-            '"' => return Some((out, start + 1 + rel_idx + 1)),
-            '\\' => {
-                let (_, esc) = chars.next()?;
-                match esc {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    '/' => out.push('/'),
-                    'b' => out.push('\u{0008}'),
-                    'f' => out.push('\u{000C}'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    'u' => {
-                        let mut hex = String::with_capacity(4);
-                        for _ in 0..4 {
-                            let (_, h) = chars.next()?;
-                            hex.push(h);
-                        }
-                        if let Ok(code) = u32::from_str_radix(&hex, 16)
-                            && let Some(decoded) = char::from_u32(code)
-                        {
-                            out.push(decoded);
+
+    // 快路径：无转义字符时直接借用切片，零堆分配。
+    let content_start = start + 1;
+    let mut pos = content_start;
+    while let Some(&b) = bytes.get(pos) {
+        if b == b'"' {
+            if pos - content_start > MAX_JSON_STRING_BYTES {
+                return None;
+            }
+            return Some((Cow::Borrowed(&input[content_start..pos]), pos + 1));
+        }
+        if b == b'\\' {
+            break;
+        }
+        pos += 1;
+    }
+
+    let first_len = pos - content_start;
+    if first_len > MAX_JSON_STRING_BYTES {
+        return None;
+    }
+    let mut out = String::with_capacity(first_len);
+    out.push_str(&input[content_start..pos]);
+
+    while let Some(&b) = bytes.get(pos) {
+        match b {
+            b'"' => return Some((Cow::Owned(out), pos + 1)),
+            b'\\' => {
+                pos += 1;
+                let &esc = bytes.get(pos)?;
+                pos += 1;
+                let decoded = match esc {
+                    b'"' => '"',
+                    b'\\' => '\\',
+                    b'/' => '/',
+                    b'b' => '\u{0008}',
+                    b'f' => '\u{000C}',
+                    b'n' => '\n',
+                    b'r' => '\r',
+                    b't' => '\t',
+                    b'u' => {
+                        let hex = input.get(pos..pos + 4)?;
+                        pos += 4;
+                        let code = u32::from_str_radix(hex, 16).ok()?;
+                        if let Some(ch) = char::from_u32(code) {
+                            ch
+                        } else {
+                            continue;
                         }
                     }
-                    other => out.push(other),
+                    other => {
+                        let ch_start = pos - 1;
+                        let ch = input[ch_start..].chars().next()?;
+                        pos = ch_start + ch.len_utf8();
+                        let _ = other;
+                        ch
+                    }
+                };
+                if out.len().saturating_add(decoded.len_utf8()) > MAX_JSON_STRING_BYTES {
+                    return None;
                 }
+                out.push(decoded);
             }
-            other => out.push(other),
+            _ => {
+                let run_start = pos;
+                pos += 1;
+                while let Some(&next) = bytes.get(pos) {
+                    if next == b'"' || next == b'\\' {
+                        break;
+                    }
+                    pos += 1;
+                }
+                let chunk = &input[run_start..pos];
+                if out.len().saturating_add(chunk.len()) > MAX_JSON_STRING_BYTES {
+                    return None;
+                }
+                out.push_str(chunk);
+            }
         }
     }
     None
 }
 
-/// 扫描自 `start` 起单个完整 JSON 值（对象、数组、字符串、数字或字面量）的结束字节偏移。
+/// 扫描自 `start` 起单个完整 JSON 值（对象、数组、字符串、数字或字面量）的结束字节偏移，
+/// 并强制执行最大嵌套深度上限。
 fn scan_json_value_end(bytes: &[u8], start: usize) -> Option<usize> {
     let &first = bytes.get(start)?;
     match first {
@@ -673,7 +764,12 @@ fn scan_json_value_end(bytes: &[u8], start: usize) -> Option<usize> {
                 }
                 match b {
                     b'"' => in_string = true,
-                    b'{' | b'[' => depth += 1,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        if depth > MAX_JSON_SCAN_DEPTH {
+                            return None;
+                        }
+                    }
                     b'}' | b']' => {
                         depth = depth.saturating_sub(1);
                         if depth == 0 {
@@ -700,7 +796,7 @@ fn scan_json_value_end(bytes: &[u8], start: usize) -> Option<usize> {
 
 fn parse_json_string_value(slice: &str) -> Option<String> {
     let trimmed = slice.trim();
-    scan_json_string(trimmed, 0).map(|(decoded, _)| decoded)
+    scan_json_string_cow(trimmed, 0).map(|(decoded, _)| decoded.into_owned())
 }
 
 fn parse_json_bool_value(slice: &str) -> Option<bool> {
@@ -770,6 +866,8 @@ impl ReleaseSource for MemoryReleaseSource {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
 
     #[test]
@@ -885,5 +983,117 @@ mod tests {
             parse_github_releases_json("unbound-ui/demo", "[] trailing"),
             Err(UpdateError::InvalidManifest(_))
         ));
+    }
+
+    #[test]
+    fn rejects_releases_json_exceeding_max_bytes() {
+        let oversized = " ".repeat(MAX_RELEASES_JSON_BYTES + 1);
+        let err = parse_github_releases_json("unbound-ui/demo", &oversized)
+            .expect_err("oversized releases JSON must fail");
+        assert!(matches!(err, UpdateError::InvalidManifest(_)));
+        assert!(err.to_string().contains("exceeds maximum allowed"));
+    }
+
+    #[test]
+    fn enforces_max_releases_per_response_limit() {
+        let build_releases = |count: usize| {
+            let mut json = String::with_capacity(count * 36 + 2);
+            json.push('[');
+            for idx in 0..count {
+                if idx > 0 {
+                    json.push(',');
+                }
+                let _ = write!(
+                    json,
+                    "{{\"tag_name\":\"v1.0.{idx}\",\"draft\":false,\"prerelease\":false}}"
+                );
+            }
+            json.push(']');
+            json
+        };
+
+        let exact = parse_github_releases_json(
+            "unbound-ui/demo",
+            &build_releases(MAX_RELEASES_PER_RESPONSE),
+        )
+        .expect("exact MAX_RELEASES_PER_RESPONSE");
+        assert_eq!(exact.len(), MAX_RELEASES_PER_RESPONSE);
+
+        let err = parse_github_releases_json(
+            "unbound-ui/demo",
+            &build_releases(MAX_RELEASES_PER_RESPONSE + 1),
+        )
+        .expect_err("releases count over limit must fail");
+        assert!(matches!(err, UpdateError::InvalidManifest(_)));
+        assert!(err.to_string().contains("releases count exceeds"));
+    }
+
+    #[test]
+    fn enforces_max_assets_per_release_limit() {
+        let build_release_with_assets = |asset_count: usize| {
+            let mut json = String::with_capacity(asset_count * 64 + 64);
+            json.push_str(
+                "[{\"tag_name\":\"v1.0.0\",\"draft\":false,\"prerelease\":false,\"assets\":[",
+            );
+            for idx in 0..asset_count {
+                if idx > 0 {
+                    json.push(',');
+                }
+                let _ = write!(
+                    json,
+                    "{{\"name\":\"a{idx}.bin\",\"browser_download_url\":\"https://example.com/a{idx}.bin\",\"size\":{idx}}}"
+                );
+            }
+            json.push_str("]}]");
+            json
+        };
+
+        let exact = parse_github_releases_json(
+            "unbound-ui/demo",
+            &build_release_with_assets(MAX_ASSETS_PER_RELEASE),
+        )
+        .expect("exact MAX_ASSETS_PER_RELEASE");
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].assets.len(), MAX_ASSETS_PER_RELEASE);
+
+        let err = parse_github_releases_json(
+            "unbound-ui/demo",
+            &build_release_with_assets(MAX_ASSETS_PER_RELEASE + 1),
+        )
+        .expect_err("assets count over limit must fail");
+        assert!(matches!(err, UpdateError::InvalidManifest(_)));
+        assert!(err.to_string().contains("asset count exceeds"));
+    }
+
+    #[test]
+    fn rejects_deeply_nested_releases_json_and_decodes_escapes() {
+        let nested = format!(
+            "[{{\"tag_name\":\"v1.0.0\",\"extra\":{}{}}}]",
+            "[".repeat(MAX_JSON_SCAN_DEPTH + 1),
+            "]".repeat(MAX_JSON_SCAN_DEPTH + 1)
+        );
+        let err = parse_github_releases_json("unbound-ui/demo", &nested)
+            .expect_err("deeply nested release object must fail");
+        assert!(matches!(err, UpdateError::InvalidManifest(_)));
+
+        let escaped = r#"[{
+            "tag\u005fname": "v1.2.3",
+            "draft": false,
+            "prerelease": false,
+            "assets": [{
+                "name": "app\u002dlinux.tar.gz",
+                "browser_download_url": "https:\/\/example.com\/app-linux.tar.gz",
+                "size": 42
+            }]
+        }]"#;
+        let releases =
+            parse_github_releases_json("unbound-ui/demo", escaped).expect("escaped release");
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].tag, "v1.2.3");
+        assert_eq!(releases[0].assets[0].name, "app-linux.tar.gz");
+        assert_eq!(
+            releases[0].assets[0].browser_download_url,
+            "https://example.com/app-linux.tar.gz"
+        );
     }
 }

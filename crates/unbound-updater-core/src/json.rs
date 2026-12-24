@@ -1,10 +1,26 @@
 //! 零第三方依赖的 RFC 8259 轻量 JSON 解析器与确定性格式化器。
 //!
-//! 仅供 crate 内部序列化与解析 `update-manifest.json` 使用，避免引入额外第三方依赖，
-//! 同时保证转义字符、Unicode 代理对、整数精度与缩进输出均完全合规。
+//! 仅供 crate 内部序列化与解析 `update-manifest.json`、`update-channels.json` 与
+//! 外部更新器事务清单使用，避免引入额外第三方依赖，同时内置输入体积、单字符串长度、
+//! 数组/对象成员数与嵌套深度硬上限，防御恶意远端响应触发内存放大或栈溢出。
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+
+/// 单个 JSON 文档允许的最大输入字节数（16 MiB），与清单原文上限对齐。
+pub(crate) const MAX_JSON_INPUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// 单个 JSON 字符串（含对象键名与字符串值）解码后的最大字节数（256 KiB）。
+pub(crate) const MAX_STRING_BYTES: usize = 256 * 1024;
+
+/// 单个 JSON 数组允许的最大元素数量（65,536 条）。
+pub(crate) const MAX_ARRAY_ELEMENTS: usize = 65_536;
+
+/// 单个 JSON 对象允许的最大键值对数量（4,096 项）。
+pub(crate) const MAX_OBJECT_MEMBERS: usize = 4_096;
+
+/// JSON 容器最大嵌套深度上限（64 层），防止递归解析触发栈溢出。
+pub(crate) const MAX_NESTING_DEPTH: usize = 64;
 
 /// 内部轻量 JSON 值树。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +60,22 @@ impl JsonValue {
         Ok(map)
     }
 
+    /// 消费当前节点并直接取出对象键值对列表，避免反序列化时重复构造 `BTreeMap` 与克隆键名。
+    pub(crate) fn into_object(self) -> Result<Vec<(String, JsonValue)>, String> {
+        match self {
+            Self::Object(entries) => Ok(entries),
+            _ => Err(String::from("expected JSON object")),
+        }
+    }
+
+    /// 消费当前节点并直接取出字符串所有权，避免额外堆克隆。
+    pub(crate) fn into_string(self) -> Result<String, String> {
+        match self {
+            Self::String(s) => Ok(s),
+            _ => Err(String::from("expected JSON string")),
+        }
+    }
+
     pub(crate) fn as_str(&self) -> Result<&str, String> {
         match self {
             Self::String(s) => Ok(s.as_str()),
@@ -73,9 +105,16 @@ impl JsonValue {
     }
 }
 
-/// 解析完整 JSON 文本为 [`JsonValue`]。
+/// 解析完整 JSON 文本为 [`JsonValue`]，并在解析全流程强制执行安全配额上限。
 pub(crate) fn parse_json(input: &str) -> Result<JsonValue, String> {
+    if input.len() > MAX_JSON_INPUT_BYTES {
+        return Err(format!(
+            "JSON input size {} exceeds maximum allowed {MAX_JSON_INPUT_BYTES} bytes",
+            input.len()
+        ));
+    }
     let mut parser = JsonParser {
+        input,
         bytes: input.as_bytes(),
         pos: 0,
     };
@@ -91,9 +130,8 @@ pub(crate) fn parse_json(input: &str) -> Result<JsonValue, String> {
     Ok(value)
 }
 
-const MAX_NESTING_DEPTH: usize = 64;
-
 struct JsonParser<'a> {
+    input: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -115,7 +153,9 @@ impl<'a> JsonParser<'a> {
 
     fn parse_value(&mut self, depth: usize) -> Result<JsonValue, String> {
         if depth > MAX_NESTING_DEPTH {
-            return Err(String::from("JSON nesting depth exceeds limit"));
+            return Err(format!(
+                "JSON nesting depth exceeds maximum allowed {MAX_NESTING_DEPTH}"
+            ));
         }
         self.skip_ws();
         let Some(b) = self.peek() else {
@@ -162,8 +202,7 @@ impl<'a> JsonParser<'a> {
                 "floating-point number is not supported in manifest at offset {start}"
             ));
         }
-        let slice = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| String::from("invalid UTF-8 in number"))?;
+        let slice = &self.input[start..self.pos];
         slice
             .parse::<u64>()
             .map_err(|_| format!("integer out of u64 range at offset {start}"))
@@ -174,74 +213,105 @@ impl<'a> JsonParser<'a> {
             return Err(format!("expected '\"' at offset {}", self.pos));
         }
         self.pos += 1;
-        let mut out = String::new();
+
+        // 快路径：无转义字符时直接按整段切片一次性拷贝，且先校验长度上限避免内存放大。
+        let first_run_start = self.pos;
         while let Some(&b) = self.bytes.get(self.pos) {
+            if b == b'"' {
+                let run_len = self.pos - first_run_start;
+                if run_len > MAX_STRING_BYTES {
+                    return Err(format!(
+                        "JSON string length exceeds maximum allowed {MAX_STRING_BYTES} bytes"
+                    ));
+                }
+                let out = self.input[first_run_start..self.pos].to_owned();
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b == b'\\' || b < 0x20 {
+                break;
+            }
             self.pos += 1;
+        }
+
+        let first_run_len = self.pos - first_run_start;
+        if first_run_len > MAX_STRING_BYTES {
+            return Err(format!(
+                "JSON string length exceeds maximum allowed {MAX_STRING_BYTES} bytes"
+            ));
+        }
+        let mut out = String::with_capacity(first_run_len);
+        out.push_str(&self.input[first_run_start..self.pos]);
+
+        while let Some(&b) = self.bytes.get(self.pos) {
             match b {
-                b'"' => return Ok(out),
+                b'"' => {
+                    self.pos += 1;
+                    return Ok(out);
+                }
                 b'\\' => {
+                    self.pos += 1;
                     let Some(&esc) = self.bytes.get(self.pos) else {
                         return Err(String::from("unterminated string escape"));
                     };
                     self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000C}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let code = self.parse_hex4()?;
-                            if (0xD800..=0xDBFF).contains(&code) {
-                                if !self.bytes[self.pos..].starts_with(b"\\u") {
-                                    return Err(String::from(
-                                        "unpaired high surrogate in JSON string",
-                                    ));
-                                }
-                                self.pos += 2;
-                                let low = self.parse_hex4()?;
-                                if !(0xDC00..=0xDFFF).contains(&low) {
-                                    return Err(String::from(
-                                        "invalid low surrogate in JSON string",
-                                    ));
-                                }
-                                let combined = 0x10000
-                                    + ((u32::from(code) - 0xD800) << 10)
-                                    + (u32::from(low) - 0xDC00);
-                                let ch = char::from_u32(combined)
-                                    .ok_or_else(|| String::from("invalid unicode scalar"))?;
-                                out.push(ch);
-                            } else {
-                                let ch = char::from_u32(u32::from(code))
-                                    .ok_or_else(|| String::from("invalid unicode escape"))?;
-                                out.push(ch);
-                            }
-                        }
+                    let decoded = match esc {
+                        b'"' => '"',
+                        b'\\' => '\\',
+                        b'/' => '/',
+                        b'b' => '\u{0008}',
+                        b'f' => '\u{000C}',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
+                        b'u' => self.parse_unicode_escape()?,
                         _ => return Err(format!("invalid escape `\\{}`", esc as char)),
-                    }
+                    };
+                    push_checked_char(&mut out, decoded)?;
                 }
                 0x00..=0x1F => {
                     return Err(format!("unescaped control byte 0x{b:02x} in JSON string"));
                 }
                 _ => {
-                    // 按 UTF-8 多字节完整读取非 ASCII 字符
-                    let start = self.pos - 1;
-                    let width = utf8_char_width(b)?;
-                    let end = start + width;
-                    if end > self.bytes.len() {
-                        return Err(String::from("truncated UTF-8 sequence in JSON string"));
+                    // `self.input` 已保证是合法 UTF-8，且多字节 UTF-8 均 >= 0x80，
+                    // 因此扫描至 ASCII 控制符、`"` 或 `\` 必然落在合法字符边界上。
+                    let run_start = self.pos;
+                    self.pos += 1;
+                    while let Some(&next) = self.bytes.get(self.pos) {
+                        if next == b'"' || next == b'\\' || next < 0x20 {
+                            break;
+                        }
+                        self.pos += 1;
                     }
-                    let text = std::str::from_utf8(&self.bytes[start..end])
-                        .map_err(|_| String::from("invalid UTF-8 in JSON string"))?;
-                    out.push_str(text);
-                    self.pos = end;
+                    let chunk = &self.input[run_start..self.pos];
+                    if out.len().saturating_add(chunk.len()) > MAX_STRING_BYTES {
+                        return Err(format!(
+                            "JSON string length exceeds maximum allowed {MAX_STRING_BYTES} bytes"
+                        ));
+                    }
+                    out.push_str(chunk);
                 }
             }
         }
         Err(String::from("unterminated JSON string"))
+    }
+
+    fn parse_unicode_escape(&mut self) -> Result<char, String> {
+        let code = self.parse_hex4()?;
+        if (0xD800..=0xDBFF).contains(&code) {
+            if !self.bytes[self.pos..].starts_with(b"\\u") {
+                return Err(String::from("unpaired high surrogate in JSON string"));
+            }
+            self.pos += 2;
+            let low = self.parse_hex4()?;
+            if !(0xDC00..=0xDFFF).contains(&low) {
+                return Err(String::from("invalid low surrogate in JSON string"));
+            }
+            let combined = 0x10000 + ((u32::from(code) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
+            char::from_u32(combined).ok_or_else(|| String::from("invalid unicode scalar"))
+        } else {
+            char::from_u32(u32::from(code)).ok_or_else(|| String::from("invalid unicode escape"))
+        }
     }
 
     fn parse_hex4(&mut self) -> Result<u16, String> {
@@ -257,6 +327,11 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_array(&mut self, depth: usize) -> Result<JsonValue, String> {
+        if depth > MAX_NESTING_DEPTH {
+            return Err(format!(
+                "JSON nesting depth exceeds maximum allowed {MAX_NESTING_DEPTH}"
+            ));
+        }
         self.pos += 1; // '['
         let mut items = Vec::new();
         self.skip_ws();
@@ -265,6 +340,11 @@ impl<'a> JsonParser<'a> {
             return Ok(JsonValue::Array(items));
         }
         loop {
+            if items.len() >= MAX_ARRAY_ELEMENTS {
+                return Err(format!(
+                    "JSON array element count exceeds maximum allowed {MAX_ARRAY_ELEMENTS}"
+                ));
+            }
             let item = self.parse_value(depth)?;
             items.push(item);
             self.skip_ws();
@@ -287,6 +367,11 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_object(&mut self, depth: usize) -> Result<JsonValue, String> {
+        if depth > MAX_NESTING_DEPTH {
+            return Err(format!(
+                "JSON nesting depth exceeds maximum allowed {MAX_NESTING_DEPTH}"
+            ));
+        }
         self.pos += 1; // '{'
         let mut entries = Vec::new();
         self.skip_ws();
@@ -295,6 +380,11 @@ impl<'a> JsonParser<'a> {
             return Ok(JsonValue::Object(entries));
         }
         loop {
+            if entries.len() >= MAX_OBJECT_MEMBERS {
+                return Err(format!(
+                    "JSON object member count exceeds maximum allowed {MAX_OBJECT_MEMBERS}"
+                ));
+            }
             self.skip_ws();
             let key = self.parse_string()?;
             self.skip_ws();
@@ -327,18 +417,14 @@ impl<'a> JsonParser<'a> {
     }
 }
 
-fn utf8_char_width(first: u8) -> Result<usize, String> {
-    if first < 0x80 {
-        Ok(1)
-    } else if (first & 0xE0) == 0xC0 {
-        Ok(2)
-    } else if (first & 0xF0) == 0xE0 {
-        Ok(3)
-    } else if (first & 0xF8) == 0xF0 {
-        Ok(4)
-    } else {
-        Err(format!("invalid UTF-8 leading byte 0x{first:02x}"))
+fn push_checked_char(out: &mut String, ch: char) -> Result<(), String> {
+    if out.len().saturating_add(ch.len_utf8()) > MAX_STRING_BYTES {
+        return Err(format!(
+            "JSON string length exceeds maximum allowed {MAX_STRING_BYTES} bytes"
+        ));
     }
+    out.push(ch);
+    Ok(())
 }
 
 fn write_escaped_string(s: &str, out: &mut String) {
@@ -480,5 +566,131 @@ mod tests {
         assert!(parse_json("[1, 2,]").is_err());
         assert!(parse_json("{\"a\": 01}").is_err());
         assert!(parse_json("\"unterminated").is_err());
+        assert!(parse_json("\"bad\ncontrol\"").is_err());
+    }
+
+    #[test]
+    fn rejects_json_input_exceeding_max_bytes() {
+        let mut oversized = String::with_capacity(MAX_JSON_INPUT_BYTES + 1);
+        oversized.push_str(&" ".repeat(MAX_JSON_INPUT_BYTES - 1));
+        oversized.push_str("{}");
+        let err = parse_json(&oversized).expect_err("oversized JSON input must fail");
+        assert!(err.contains("exceeds maximum allowed"));
+    }
+
+    #[test]
+    fn enforces_json_string_length_limit() {
+        let exact_plain = format!("\"{}\"", "a".repeat(MAX_STRING_BYTES));
+        let parsed = parse_json(&exact_plain).expect("exact MAX_STRING_BYTES plain string");
+        assert_eq!(parsed.as_str().expect("string").len(), MAX_STRING_BYTES);
+
+        let over_plain = format!("\"{}\"", "a".repeat(MAX_STRING_BYTES + 1));
+        let err = parse_json(&over_plain).expect_err("plain string over limit must fail");
+        assert!(err.contains("JSON string length exceeds"));
+
+        // 覆盖含转义字符的慢路径：解码后刚好超 1 字节须被拒绝。
+        let over_escaped = format!("\"\\n{}\"", "b".repeat(MAX_STRING_BYTES));
+        let esc_err = parse_json(&over_escaped).expect_err("escaped string over limit must fail");
+        assert!(esc_err.contains("JSON string length exceeds"));
+
+        // 覆盖 Unicode 代理对解析正确性。
+        let surrogate = parse_json("\"\\uD83D\\uDE80\"").expect("surrogate pair");
+        assert_eq!(surrogate.as_str().expect("rocket"), "\u{1F680}");
+    }
+
+    #[test]
+    fn enforces_json_array_element_limit() {
+        let mut exact = String::with_capacity(MAX_ARRAY_ELEMENTS * 2 + 2);
+        exact.push('[');
+        for idx in 0..MAX_ARRAY_ELEMENTS {
+            if idx > 0 {
+                exact.push(',');
+            }
+            exact.push('0');
+        }
+        exact.push(']');
+        let parsed = parse_json(&exact).expect("exact MAX_ARRAY_ELEMENTS");
+        assert_eq!(parsed.as_array().expect("array").len(), MAX_ARRAY_ELEMENTS);
+
+        let mut over = String::with_capacity((MAX_ARRAY_ELEMENTS + 1) * 2 + 2);
+        over.push('[');
+        for idx in 0..=MAX_ARRAY_ELEMENTS {
+            if idx > 0 {
+                over.push(',');
+            }
+            over.push('0');
+        }
+        over.push(']');
+        let err = parse_json(&over).expect_err("array exceeding element limit must fail");
+        assert!(err.contains("JSON array element count exceeds"));
+    }
+
+    #[test]
+    fn enforces_json_object_member_limit() {
+        let mut exact = String::with_capacity(MAX_OBJECT_MEMBERS * 10 + 2);
+        exact.push('{');
+        for idx in 0..MAX_OBJECT_MEMBERS {
+            if idx > 0 {
+                exact.push(',');
+            }
+            let _ = write!(exact, "\"k{idx}\":0");
+        }
+        exact.push('}');
+        let parsed = parse_json(&exact).expect("exact MAX_OBJECT_MEMBERS");
+        assert_eq!(
+            parsed.into_object().expect("object").len(),
+            MAX_OBJECT_MEMBERS
+        );
+
+        let mut over = String::with_capacity((MAX_OBJECT_MEMBERS + 1) * 10 + 2);
+        over.push('{');
+        for idx in 0..=MAX_OBJECT_MEMBERS {
+            if idx > 0 {
+                over.push(',');
+            }
+            let _ = write!(over, "\"k{idx}\":0");
+        }
+        over.push('}');
+        let err = parse_json(&over).expect_err("object exceeding member limit must fail");
+        assert!(err.contains("JSON object member count exceeds"));
+    }
+
+    #[test]
+    fn enforces_json_nesting_depth_limit() {
+        let exact_arrays = format!(
+            "{}{}",
+            "[".repeat(MAX_NESTING_DEPTH),
+            "]".repeat(MAX_NESTING_DEPTH)
+        );
+        assert!(parse_json(&exact_arrays).is_ok());
+
+        let over_arrays = format!(
+            "{}{}",
+            "[".repeat(MAX_NESTING_DEPTH + 1),
+            "]".repeat(MAX_NESTING_DEPTH + 1)
+        );
+        let err = parse_json(&over_arrays).expect_err("empty arrays exceeding depth must fail");
+        assert!(err.contains("JSON nesting depth exceeds"));
+
+        let mut exact_objs = String::new();
+        for _ in 0..MAX_NESTING_DEPTH {
+            exact_objs.push_str("{\"a\":");
+        }
+        exact_objs.push('1');
+        for _ in 0..MAX_NESTING_DEPTH {
+            exact_objs.push('}');
+        }
+        assert!(parse_json(&exact_objs).is_ok());
+
+        let mut over_objs = String::new();
+        for _ in 0..=MAX_NESTING_DEPTH {
+            over_objs.push_str("{\"a\":");
+        }
+        over_objs.push('1');
+        for _ in 0..=MAX_NESTING_DEPTH {
+            over_objs.push('}');
+        }
+        let obj_err = parse_json(&over_objs).expect_err("objects exceeding depth must fail");
+        assert!(obj_err.contains("JSON nesting depth exceeds"));
     }
 }
