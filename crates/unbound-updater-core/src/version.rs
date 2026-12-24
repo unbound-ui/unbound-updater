@@ -10,6 +10,15 @@ use std::fmt;
 use crate::error::{UpdateError, UpdateResult};
 use crate::source::ReleaseMetadata;
 
+/// 允许解析的完整版本字符串最大字节长度（含可选前导 `v` 与 `+build` 元数据）。
+pub const MAX_VERSION_LEN: usize = 256;
+
+/// 允许解析的预发布后缀最大字节长度（`-` 之后、`+` 之前），防止异常超长预发布号滥用内存。
+pub const MAX_PRERELEASE_LEN: usize = 128;
+
+/// 允许解析的预发布标识符最大段数（按 `.` 分隔），防止恶意超多段输入放大比较开销。
+pub const MAX_PRERELEASE_IDENTIFIERS: usize = 32;
+
 /// 语义化版本号（支持可选前导 `v`、预发布后缀与构建元数据）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemVer {
@@ -27,43 +36,40 @@ impl SemVer {
     /// 解析 `v0.2.0`、`0.2.0`、`0.2.0-rc.1` 或 `1.2.3-beta.1+build.5` 格式的语义化版本号。
     pub fn parse(raw: &str) -> UpdateResult<Self> {
         let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_VERSION_LEN {
+            return Err(invalid_version_error(raw));
+        }
         let without_prefix = trimmed.strip_prefix('v').unwrap_or(trimmed);
         // 按 SemVer 2.0 规范忽略 `+` 之后的构建元数据
         let without_build = match without_prefix.split_once('+') {
             Some((before, build)) if !build.is_empty() => before,
-            Some(_) => return Err(UpdateError::InvalidVersion(raw.to_string())),
+            Some(_) => return Err(invalid_version_error(raw)),
             None => without_prefix,
         };
         let (core, pre) = match without_build.split_once('-') {
-            Some((c, p)) if !p.is_empty() && p.split('.').all(|id| !id.is_empty()) => {
+            Some((c, p)) => {
+                validate_prerelease(p).map_err(|()| invalid_version_error(raw))?;
                 (c, Some(p.to_string()))
             }
-            Some(_) => return Err(UpdateError::InvalidVersion(raw.to_string())),
             None => (without_build, None),
         };
         let mut parts = core.split('.');
-        let major_str = parts
-            .next()
-            .ok_or_else(|| UpdateError::InvalidVersion(raw.to_string()))?;
-        let minor_str = parts
-            .next()
-            .ok_or_else(|| UpdateError::InvalidVersion(raw.to_string()))?;
-        let patch_str = parts
-            .next()
-            .ok_or_else(|| UpdateError::InvalidVersion(raw.to_string()))?;
+        let major_str = parts.next().ok_or_else(|| invalid_version_error(raw))?;
+        let minor_str = parts.next().ok_or_else(|| invalid_version_error(raw))?;
+        let patch_str = parts.next().ok_or_else(|| invalid_version_error(raw))?;
         if parts.next().is_some() {
-            return Err(UpdateError::InvalidVersion(raw.to_string()));
+            return Err(invalid_version_error(raw));
         }
 
         let major = major_str
             .parse::<u64>()
-            .map_err(|_| UpdateError::InvalidVersion(raw.to_string()))?;
+            .map_err(|_| invalid_version_error(raw))?;
         let minor = minor_str
             .parse::<u64>()
-            .map_err(|_| UpdateError::InvalidVersion(raw.to_string()))?;
+            .map_err(|_| invalid_version_error(raw))?;
         let patch = patch_str
             .parse::<u64>()
-            .map_err(|_| UpdateError::InvalidVersion(raw.to_string()))?;
+            .map_err(|_| invalid_version_error(raw))?;
 
         Ok(Self {
             major,
@@ -97,7 +103,10 @@ impl SemVer {
 
 impl fmt::Display for SemVer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_version_string())
+        match &self.pre {
+            Some(pre) => write!(f, "{}.{}.{}-{pre}", self.major, self.minor, self.patch),
+            None => write!(f, "{}.{}.{}", self.major, self.minor, self.patch),
+        }
     }
 }
 
@@ -121,8 +130,58 @@ impl PartialOrd for SemVer {
     }
 }
 
-/// 按 SemVer 2.0 第 11 条逐段比较预发布标识符。
+/// 校验预发布后缀非空、字节长度及分段数量均处于安全上限内。
+fn validate_prerelease(pre: &str) -> Result<(), ()> {
+    if pre.is_empty() || pre.len() > MAX_PRERELEASE_LEN {
+        return Err(());
+    }
+    let mut count = 0usize;
+    for id in pre.split('.') {
+        if id.is_empty() {
+            return Err(());
+        }
+        count += 1;
+        if count > MAX_PRERELEASE_IDENTIFIERS {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
+/// 构造非法版本错误，并对异常超长输入按 UTF-8 字符边界截断，避免错误消息放大内存分配。
+fn invalid_version_error(raw: &str) -> UpdateError {
+    if raw.len() <= MAX_VERSION_LEN {
+        return UpdateError::InvalidVersion(raw.to_string());
+    }
+    let mut end = MAX_VERSION_LEN;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    UpdateError::InvalidVersion(format!("{}...", &raw[..end]))
+}
+
+/// 判断预发布标识符是否由纯 ASCII 数字组成（不含 `+`/`-` 等符号）。
+#[inline]
+fn is_ascii_numeric(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// 零分配按十进制数值大小比较任意长度纯 ASCII 数字串，彻底避免 `u64` 溢出退化。
+#[inline]
+fn compare_numeric_str(left: &str, right: &str) -> Ordering {
+    let left_trimmed = left.trim_start_matches('0');
+    let right_trimmed = right.trim_start_matches('0');
+    left_trimmed
+        .len()
+        .cmp(&right_trimmed.len())
+        .then_with(|| left_trimmed.cmp(right_trimmed))
+}
+
+/// 按 SemVer 2.0 第 11 条零分配逐段比较预发布标识符。
 fn compare_prerelease(left: &str, right: &str) -> Ordering {
+    if left == right {
+        return Ordering::Equal;
+    }
     let mut left_ids = left.split('.');
     let mut right_ids = right.split('.');
     loop {
@@ -131,12 +190,15 @@ fn compare_prerelease(left: &str, right: &str) -> Ordering {
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
             (Some(a), Some(b)) => {
-                let ord = match (a.parse::<u64>(), b.parse::<u64>()) {
-                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                if a == b {
+                    continue;
+                }
+                let ord = match (is_ascii_numeric(a), is_ascii_numeric(b)) {
+                    (true, true) => compare_numeric_str(a, b),
                     // 纯数字标识符的优先级低于含字母或连字符的标识符
-                    (Ok(_), Err(_)) => Ordering::Less,
-                    (Err(_), Ok(_)) => Ordering::Greater,
-                    (Err(_), Err(_)) => a.cmp(b),
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (false, false) => a.cmp(b),
                 };
                 if ord != Ordering::Equal {
                     return ord;
@@ -296,5 +358,104 @@ impl VersionPolicy {
                 self.accepts_release(release) && release.has_all_assets(required_assets)
             })
             .max_by(|a, b| a.version.cmp(&b.version))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_enforces_prerelease_length_and_identifier_limits() {
+        // 恰好达到预发布字节长度上限应允许通过
+        let max_pre = "a".repeat(MAX_PRERELEASE_LEN);
+        let ok_ver = format!("1.2.3-{max_pre}");
+        assert!(SemVer::parse(&ok_ver).is_ok());
+
+        // 超出预发布字节长度上限应拒绝
+        let too_long_pre = "a".repeat(MAX_PRERELEASE_LEN + 1);
+        let err_ver = format!("1.2.3-{too_long_pre}");
+        assert!(matches!(
+            SemVer::parse(&err_ver),
+            Err(UpdateError::InvalidVersion(_))
+        ));
+
+        // 恰好达到预发布段数上限应允许通过
+        let max_segments = std::iter::repeat_n("1", MAX_PRERELEASE_IDENTIFIERS)
+            .collect::<Vec<_>>()
+            .join(".");
+        assert!(SemVer::parse(&format!("1.2.3-{max_segments}")).is_ok());
+
+        // 超出预发布段数上限应拒绝
+        let too_many_segments = std::iter::repeat_n("1", MAX_PRERELEASE_IDENTIFIERS + 1)
+            .collect::<Vec<_>>()
+            .join(".");
+        assert!(matches!(
+            SemVer::parse(&format!("1.2.3-{too_many_segments}")),
+            Err(UpdateError::InvalidVersion(_))
+        ));
+    }
+
+    #[test]
+    fn parse_enforces_total_version_len_and_truncates_oversized_error() {
+        let prefix = "1.0.0+";
+        let max_build = "b".repeat(MAX_VERSION_LEN - prefix.len());
+        assert!(SemVer::parse(&format!("{prefix}{max_build}")).is_ok());
+
+        let oversized = format!("1.0.0-{}", "x".repeat(4096));
+        let err = SemVer::parse(&oversized).expect_err("oversized version must fail");
+        match err {
+            UpdateError::InvalidVersion(msg) => {
+                assert!(msg.ends_with("..."));
+                assert!(msg.len() <= MAX_VERSION_LEN + 3);
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn compare_prerelease_handles_arbitrary_length_numbers_without_u64_overflow() {
+        let small = SemVer::parse("1.0.0-2").expect("parse 2");
+        let huge_26 = SemVer::parse("1.0.0-99999999999999999999999999").expect("parse 26 digits");
+        let huge_27 = SemVer::parse("1.0.0-100000000000000000000000000").expect("parse 27 digits");
+        let alpha = SemVer::parse("1.0.0-alpha").expect("parse alpha");
+        let hyphen_one = SemVer::parse("1.0.0--1").expect("parse -1");
+        let plus_one = SemVer {
+            major: 1,
+            minor: 0,
+            patch: 0,
+            pre: Some(String::from("+1")),
+        };
+
+        // 超越 u64::MAX 的纯数字段依然按十进制数值比较，且优先级低于非纯数字段
+        assert!(small < huge_26);
+        assert!(huge_26 < huge_27);
+        assert!(huge_27 < alpha);
+        // 带连字符或 `+` 号的标识符并非纯数字，优先级高于纯数字标识符
+        assert!(small < hyphen_one);
+        assert!(small < plus_one);
+    }
+
+    #[test]
+    fn compare_prerelease_follows_semver_2_precedence_chain() {
+        let ordered = [
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+        ];
+        let parsed: Vec<SemVer> = ordered
+            .iter()
+            .map(|raw| SemVer::parse(raw).expect("valid semver"))
+            .collect();
+        for pair in parsed.windows(2) {
+            assert!(pair[0] < pair[1], "expected {} < {}", pair[0], pair[1]);
+        }
+        assert_eq!(parsed[0].to_string(), parsed[0].to_version_string());
+        assert_eq!(parsed[7].to_string(), parsed[7].to_version_string());
     }
 }
