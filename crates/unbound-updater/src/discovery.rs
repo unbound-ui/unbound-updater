@@ -17,19 +17,21 @@
 //! `Ok(None)`；发现端点本身 404 或全部发现源均失败时返回结构化错误（区分 404 / 403·429 限流 /
 //! 疑似劫持 / 离线）。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use reqwest::header::{ACCEPT, HeaderName, HeaderValue, IF_NONE_MATCH};
 use serde::{Deserialize, Serialize};
 use unbound_updater_core::{
-    CHANNEL_INDEX_FILENAME, ChannelEntry, ChannelIndex, ManifestSignatureVerifier, ReleaseChannel,
-    ReleaseMetadata, SemVer, UpdateError, UpdateManifest, VersionPolicy,
+    CHANNEL_INDEX_FILENAME, ChannelEntry, ChannelIndex, ManifestSignatureVerifier, ReleaseAsset,
+    ReleaseChannel, ReleaseMetadata, SemVer, UpdateError, UpdateManifest, VersionPolicy,
     parse_and_verify_channel_index, parse_github_releases_json,
 };
 
@@ -49,8 +51,41 @@ pub const DEFAULT_DISCOVERY_AGGREGATION_WINDOW_MS: u64 = 300;
 /// 本地持久化发现高水位线默认文件名（落盘于 `updates_dir`）。
 pub const DISCOVERY_HIGH_WATER_MARK_FILE_NAME: &str = "discovery-high-water.json";
 
+/// 本地持久化 ETag 发现缓存默认文件名（落盘于 `updates_dir`）。
+pub const DISCOVERY_ETAG_CACHE_FILE_NAME: &str = "discovery-etag-cache.json";
+
+/// 内存与持久化 ETag 缓存最大 URL 条目数。
+pub const MAX_ETAG_CACHE_ENTRIES: usize = 64;
+
+/// 单个 ETag 请求头值最大字节长度。
+pub const MAX_ETAG_VALUE_BYTES: usize = 512;
+
+/// 单个 ETag 缓存条目允许保存的最大发布版本数。
+pub const MAX_ETAG_CACHE_RELEASES_PER_ENTRY: usize = 100;
+
+/// 持久化 ETag 缓存文件读写体积硬上限（512 KiB）。
+pub const MAX_ETAG_CACHE_FILE_BYTES: usize = 512 * 1024;
+
+/// 持久化发现高水位线文件读写体积硬上限（256 KiB）。
+pub const MAX_HIGH_WATER_STORE_BYTES: usize = 256 * 1024;
+
+/// 持久化发现高水位线最大仓库条目数。
+pub const MAX_HIGH_WATER_STORE_REPOS: usize = 1024;
+
+/// 发现端点单次 HTTP 响应体最大允许字节数（4 MiB）。
+pub const MAX_DISCOVERY_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// 缓存键 URL 最大字节长度。
+const MAX_CACHE_URL_BYTES: usize = 2048;
+
+/// 仓库标识最大字节长度。
+const MAX_REPO_KEY_BYTES: usize = 256;
+
 /// 高水位线存储 Schema 版本号。
 const HIGH_WATER_STORE_SCHEMA_VERSION: u32 = 1;
+
+/// 持久化 ETag 缓存 Schema 版本号。
+const ETAG_CACHE_STORE_SCHEMA_VERSION: u32 = 1;
 
 /// 构造 GitHub Releases 列表 API URL（`per_page=20`）。
 #[must_use]
@@ -89,6 +124,182 @@ pub fn github_latest_platform_manifest_url(repo: &str, target_platform: &str) ->
     let normalized = repo.trim().trim_matches('/');
     let asset = platform_manifest_asset_name(target_platform);
     format!("https://github.com/{normalized}/releases/latest/download/{asset}")
+}
+
+/// 校验缓存文件目标路径不含空字节、控制字符或 `..` 穿越段。
+fn validate_cache_path_syntax(path: &Path) -> UpdaterResult<()> {
+    if path.as_os_str().is_empty() {
+        return Err(UpdaterError::InvalidConfig(String::from(
+            "discovery cache path must not be empty",
+        )));
+    }
+    let lossy = path.to_string_lossy();
+    if lossy.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(UpdaterError::InvalidConfig(String::from(
+            "discovery cache path contains NUL or control characters",
+        )));
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(UpdaterError::InvalidConfig(String::from(
+            "discovery cache path must not contain parent directory traversal (`..`)",
+        )));
+    }
+    Ok(())
+}
+
+/// 校验并执行不跟随符号链接的有界普通文件 UTF-8 读取（不存在返回 `Ok(None)`）。
+fn read_bounded_regular_file_utf8(path: &Path, max_bytes: usize) -> UpdaterResult<Option<String>> {
+    validate_cache_path_syntax(path)?;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(UpdaterError::Io(err)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(UpdaterError::InvalidConfig(format!(
+            "refusing to read symlink discovery file `{}`",
+            path.display()
+        )));
+    }
+    if !meta.file_type().is_file() {
+        return Err(UpdaterError::InvalidConfig(format!(
+            "discovery state path is not a regular file: `{}`",
+            path.display()
+        )));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(UpdaterError::InvalidConfig(format!(
+            "discovery state file `{}` exceeds maximum allowed size ({} > {max_bytes} bytes)",
+            path.display(),
+            meta.len()
+        )));
+    }
+
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(UpdaterError::Io(err)),
+    };
+    let open_meta = file.metadata()?;
+    if !open_meta.file_type().is_file() {
+        return Err(UpdaterError::InvalidConfig(format!(
+            "opened discovery state path is not a regular file: `{}`",
+            path.display()
+        )));
+    }
+
+    let cap = usize::try_from(meta.len())
+        .unwrap_or(max_bytes)
+        .min(max_bytes);
+    let mut buf = Vec::with_capacity(cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(UpdaterError::InvalidConfig(format!(
+            "discovery state file `{}` exceeded maximum allowed size ({max_bytes} bytes)",
+            path.display()
+        )));
+    }
+    String::from_utf8(buf).map(Some).map_err(|err| {
+        UpdaterError::InvalidConfig(format!(
+            "discovery state file `{}` is not valid UTF-8: {err}",
+            path.display()
+        ))
+    })
+}
+
+/// 拒绝符号链接父目录或目标文件并校验写入体积上限后原子落盘。
+fn write_file_atomic_no_follow(path: &Path, content: &[u8], max_bytes: usize) -> UpdaterResult<()> {
+    validate_cache_path_syntax(path)?;
+    if content.len() > max_bytes {
+        return Err(UpdaterError::InvalidConfig(format!(
+            "serialized discovery state for `{}` exceeds maximum size ({} > {max_bytes} bytes)",
+            path.display(),
+            content.len()
+        )));
+    }
+    let parent = path.parent().ok_or_else(|| {
+        UpdaterError::InvalidConfig(format!(
+            "cannot resolve parent directory for `{}`",
+            path.display()
+        ))
+    })?;
+    if !parent.as_os_str().is_empty() {
+        match fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(UpdaterError::InvalidConfig(format!(
+                        "refusing to write discovery state through symlink directory `{}`",
+                        parent.display()
+                    )));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(UpdaterError::InvalidConfig(format!(
+                        "discovery state parent path is not a directory: `{}`",
+                        parent.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(UpdaterError::Io(err)),
+        }
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(UpdaterError::InvalidConfig(format!(
+                    "refusing to overwrite symlink discovery file `{}`",
+                    path.display()
+                )));
+            }
+            if !meta.file_type().is_file() {
+                return Err(UpdaterError::InvalidConfig(format!(
+                    "refusing to overwrite non-regular discovery file `{}`",
+                    path.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(UpdaterError::Io(err)),
+    }
+    write_file_atomic_private(path, content)
+}
+
+/// 校验 HTTP 发现响应体字节数未超过硬上限，避免畸形超大响应导致内存膨胀。
+fn ensure_bounded_discovery_body(bytes: &[u8], label: &str) -> UpdaterResult<()> {
+    if bytes.len() > MAX_DISCOVERY_RESPONSE_BYTES {
+        return Err(UpdaterError::CoreUpdate(UpdateError::InvalidManifest(
+            format!(
+                "{label} response exceeds maximum allowed size ({} > {MAX_DISCOVERY_RESPONSE_BYTES} bytes)",
+                bytes.len()
+            ),
+        )));
+    }
+    Ok(())
+}
+
+/// 校验待缓存的 API URL 键是否合法且长度受限。
+fn is_valid_cache_url(api_url: &str) -> bool {
+    let trimmed = api_url.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= MAX_CACHE_URL_BYTES
+        && !trimmed.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+}
+
+/// 规范化并校验 HTTP `ETag` 值，拒绝空串、超长值或含控制字符的畸形头。
+fn sanitize_etag_value(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_ETAG_VALUE_BYTES {
+        return None;
+    }
+    if trimmed.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    HeaderValue::from_str(trimmed).ok()?;
+    Some(trimmed)
 }
 
 /// 版本发现命中的来源类型。
@@ -132,58 +343,306 @@ pub struct DiscoveredRelease {
 
 #[derive(Debug, Clone)]
 struct CachedReleasesEntry {
-    etag: String,
-    releases: Vec<ReleaseMetadata>,
+    etag: Arc<str>,
+    releases: Arc<[ReleaseMetadata]>,
+    last_used_seq: u64,
 }
 
-/// 进程内 GitHub Releases API `ETag` 缓存，配合 `If-None-Match` 降低未认证限流风险。
+#[derive(Debug, Default)]
+struct ReleaseDiscoveryCacheInner {
+    entries: HashMap<String, CachedReleasesEntry>,
+    access_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedReleaseAsset {
+    name: String,
+    browser_download_url: String,
+    size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedReleaseMetadata {
+    tag: String,
+    version: String,
+    draft: bool,
+    prerelease: bool,
+    release_url: String,
+    download_base_url: String,
+    #[serde(default)]
+    assets: Vec<PersistedReleaseAsset>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedCachedEntry {
+    etag: String,
+    #[serde(default)]
+    releases: Vec<PersistedReleaseMetadata>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedEtagCachePayload {
+    schema_version: u32,
+    #[serde(default)]
+    entries: BTreeMap<String, PersistedCachedEntry>,
+}
+
+impl PersistedReleaseMetadata {
+    fn from_metadata(meta: &ReleaseMetadata) -> Self {
+        Self {
+            tag: meta.tag.clone(),
+            version: meta.version.to_string(),
+            draft: meta.draft,
+            prerelease: meta.prerelease,
+            release_url: meta.release_url.clone(),
+            download_base_url: meta.download_base_url.clone(),
+            assets: meta
+                .assets
+                .iter()
+                .map(|a| PersistedReleaseAsset {
+                    name: a.name.clone(),
+                    browser_download_url: a.browser_download_url.clone(),
+                    size: a.size,
+                })
+                .collect(),
+        }
+    }
+
+    fn into_metadata(self) -> Option<ReleaseMetadata> {
+        let version = SemVer::parse(&self.version).ok()?;
+        Some(ReleaseMetadata {
+            tag: self.tag,
+            version,
+            draft: self.draft,
+            prerelease: self.prerelease,
+            release_url: self.release_url,
+            download_base_url: self.download_base_url,
+            assets: self
+                .assets
+                .into_iter()
+                .map(|a| ReleaseAsset::new(a.name, a.browser_download_url, a.size))
+                .collect(),
+        })
+    }
+}
+
+/// 进程内（及可选原子持久化）GitHub Releases API `ETag` 缓存，配合 `If-None-Match` 降低未认证限流风险。
+///
+/// 具备条目数与体积上限、畸形/超大缓存文件静默回退为空缓存、以及变更感知原子落盘能力。
 #[derive(Debug, Default)]
 pub struct ReleaseDiscoveryCache {
-    entries: Mutex<HashMap<String, CachedReleasesEntry>>,
+    inner: Mutex<ReleaseDiscoveryCacheInner>,
+    backing_path: Option<PathBuf>,
 }
 
 impl ReleaseDiscoveryCache {
-    /// 创建空的发现缓存。
+    /// 创建空的纯内存发现缓存。
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 读取指定 API URL 已缓存的 `ETag` 与发布列表快照。
-    fn get(&self, api_url: &str) -> Option<CachedReleasesEntry> {
+    /// 从指定路径加载有界持久化 ETag 缓存并绑定后续变更的自动原子落盘；
+    /// 若缓存缺失、超限、为符号链接或内容畸形，则安全回退为空缓存而不阻断更新发现。
+    #[must_use]
+    pub fn with_backing_path(path: PathBuf) -> Self {
+        let loaded = Self::load_entries_best_effort(&path);
+        Self {
+            inner: Mutex::new(loaded),
+            backing_path: Some(path),
+        }
+    }
+
+    /// 在指定更新工作目录（`updates_dir`）下构造带持久化落盘的默认 ETag 发现缓存。
+    #[must_use]
+    pub fn in_updates_dir(updates_dir: &Path) -> Self {
+        Self::with_backing_path(updates_dir.join(DISCOVERY_ETAG_CACHE_FILE_NAME))
+    }
+
+    /// 从指定路径一次性加载有界 ETag 缓存到纯内存实例（缺失或畸形时安全回退为空缓存）。
+    #[must_use]
+    pub fn load_from_path(path: &Path) -> Self {
+        Self {
+            inner: Mutex::new(Self::load_entries_best_effort(path)),
+            backing_path: None,
+        }
+    }
+
+    /// 将当前缓存快照以有界体积与原子不跟随符号链接方式落盘到指定路径。
+    pub fn persist_to_path(&self, path: &Path) -> UpdaterResult<()> {
+        let payload = self.build_persisted_payload();
+        let json = serde_json::to_vec(&payload).map_err(|err| {
+            UpdaterError::InvalidConfig(format!("failed to serialize discovery ETag cache: {err}"))
+        })?;
+        write_file_atomic_no_follow(path, &json, MAX_ETAG_CACHE_FILE_BYTES)
+    }
+
+    fn load_entries_best_effort(path: &Path) -> ReleaseDiscoveryCacheInner {
+        let Ok(Some(raw)) = read_bounded_regular_file_utf8(path, MAX_ETAG_CACHE_FILE_BYTES) else {
+            return ReleaseDiscoveryCacheInner::default();
+        };
+        let Ok(payload) = serde_json::from_str::<PersistedEtagCachePayload>(&raw) else {
+            return ReleaseDiscoveryCacheInner::default();
+        };
+        if payload.schema_version != ETAG_CACHE_STORE_SCHEMA_VERSION {
+            return ReleaseDiscoveryCacheInner::default();
+        }
+
+        let mut inner = ReleaseDiscoveryCacheInner::default();
+        for (api_url, persisted) in payload.entries {
+            if inner.entries.len() >= MAX_ETAG_CACHE_ENTRIES {
+                break;
+            }
+            if !is_valid_cache_url(&api_url)
+                || persisted.releases.len() > MAX_ETAG_CACHE_RELEASES_PER_ENTRY
+            {
+                continue;
+            }
+            let Some(clean_etag) = sanitize_etag_value(&persisted.etag) else {
+                continue;
+            };
+            let mut parsed_releases = Vec::with_capacity(persisted.releases.len());
+            let mut all_valid = true;
+            for item in persisted.releases {
+                if let Some(meta) = item.into_metadata() {
+                    parsed_releases.push(meta);
+                } else {
+                    all_valid = false;
+                    break;
+                }
+            }
+            if !all_valid {
+                continue;
+            }
+            inner.access_seq = inner.access_seq.saturating_add(1);
+            inner.entries.insert(
+                api_url,
+                CachedReleasesEntry {
+                    etag: Arc::from(clean_etag),
+                    releases: Arc::from(parsed_releases),
+                    last_used_seq: inner.access_seq,
+                },
+            );
+        }
+        inner
+    }
+
+    fn build_persisted_payload(&self) -> PersistedEtagCachePayload {
         let guard = self
-            .entries
+            .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.get(api_url).cloned()
+        let mut entries = BTreeMap::new();
+        for (url, entry) in &guard.entries {
+            entries.insert(
+                url.clone(),
+                PersistedCachedEntry {
+                    etag: entry.etag.to_string(),
+                    releases: entry
+                        .releases
+                        .iter()
+                        .map(PersistedReleaseMetadata::from_metadata)
+                        .collect(),
+                },
+            );
+        }
+        PersistedEtagCachePayload {
+            schema_version: ETAG_CACHE_STORE_SCHEMA_VERSION,
+            entries,
+        }
     }
 
-    /// 写入或刷新指定 API URL 的 `ETag` 与发布列表缓存。
-    fn insert(&self, api_url: String, etag: String, releases: Vec<ReleaseMetadata>) {
+    /// 读取指定 API URL 已缓存的 `ETag` 与共享发布列表快照（零深拷贝，仅递增引用计数）。
+    fn get(&self, api_url: &str) -> Option<CachedReleasesEntry> {
         let mut guard = self
-            .entries
+            .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.insert(api_url, CachedReleasesEntry { etag, releases });
+        guard.access_seq = guard.access_seq.saturating_add(1);
+        let seq = guard.access_seq;
+        let entry = guard.entries.get_mut(api_url)?;
+        entry.last_used_seq = seq;
+        Some(entry.clone())
     }
 
-    /// 清空全部缓存条目。
+    /// 写入或刷新指定 API URL 的 `ETag` 与发布列表缓存；自动校验边界并在内容未变时跳过磁盘写盘。
+    fn insert(&self, api_url: &str, etag: &str, releases: Arc<[ReleaseMetadata]>) {
+        if !is_valid_cache_url(api_url) || releases.len() > MAX_ETAG_CACHE_RELEASES_PER_ENTRY {
+            return;
+        }
+        let Some(clean_etag) = sanitize_etag_value(etag) else {
+            return;
+        };
+
+        {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.access_seq = guard.access_seq.saturating_add(1);
+            let seq = guard.access_seq;
+
+            if let Some(existing) = guard.entries.get_mut(api_url) {
+                existing.last_used_seq = seq;
+                if existing.etag.as_ref() == clean_etag
+                    && existing.releases.as_ref() == releases.as_ref()
+                {
+                    // 缓存内容完全一致，避免无效磁盘 I/O 与重复分配。
+                    return;
+                }
+                existing.etag = Arc::from(clean_etag);
+                existing.releases = releases;
+            } else {
+                if guard.entries.len() >= MAX_ETAG_CACHE_ENTRIES
+                    && let Some(evict_key) = guard
+                        .entries
+                        .iter()
+                        .min_by_key(|(_, v)| v.last_used_seq)
+                        .map(|(k, _)| k.clone())
+                {
+                    guard.entries.remove(&evict_key);
+                }
+                guard.entries.insert(
+                    api_url.to_string(),
+                    CachedReleasesEntry {
+                        etag: Arc::from(clean_etag),
+                        releases,
+                        last_used_seq: seq,
+                    },
+                );
+            }
+        }
+
+        if let Some(ref path) = self.backing_path {
+            // 持久化缓存为性能优化层，落盘失败绝不阻断主发现流程。
+            let _ = self.persist_to_path(path);
+        }
+    }
+
+    /// 清空全部缓存条目（若绑定持久化路径且原缓存非空，则同步原子写空快照）。
     pub fn clear(&self) {
-        let mut guard = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.clear();
+        let was_non_empty = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let non_empty = !guard.entries.is_empty();
+            guard.entries.clear();
+            non_empty
+        };
+        if was_non_empty && let Some(ref path) = self.backing_path {
+            let _ = self.persist_to_path(path);
+        }
     }
 
     /// 返回当前已缓存的 API URL 数量。
     #[must_use]
     pub fn len(&self) -> usize {
         let guard = self
-            .entries
+            .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.len()
+        guard.entries.len()
     }
 
     /// 判断缓存是否为空。
@@ -254,14 +713,53 @@ pub fn select_ready_release_for_platform(
     }))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                ino: meta.ino(),
+                ctime_nsec: meta.ctime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct HighWaterStoreCache {
+    stamp: Option<FileStamp>,
+    payload: Option<HighWaterStorePayload>,
+}
+
 /// 持久化在本地的发现高水位线存储（按规范化仓库标识严格隔离）。
 ///
 /// 用于在多源静态通道索引竞速中拒绝陈旧但签名合法的回放响应（freeze attack）；
-/// 文件损坏时严格 Fail-Closed，如需主动重置须显式调用 [`Self::reset_repo`] 或 [`Self::reset_all`]。
+/// 文件损坏、超限或被替换为符号链接时严格 Fail-Closed，如需主动重置须显式调用
+/// [`Self::reset_repo`] 或 [`Self::reset_all`]。内置文件指纹写通缓存，避免热路径重复磁盘读取与解析。
 #[derive(Debug)]
 pub struct DiscoveryHighWaterStore {
     path: PathBuf,
-    io_lock: Mutex<()>,
+    state: Mutex<HighWaterStoreCache>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -277,7 +775,7 @@ impl DiscoveryHighWaterStore {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
-            io_lock: Mutex::new(()),
+            state: Mutex::new(HighWaterStoreCache::default()),
         }
     }
 
@@ -295,24 +793,30 @@ impl DiscoveryHighWaterStore {
 
     /// 查询指定仓库已记录的最高 `sequence`（不存在时返回 `Ok(None)`）。
     pub fn get(&self, repo: &str) -> UpdaterResult<Option<u64>> {
-        let _guard = self
-            .io_lock
+        let mut guard = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let payload = self.load_locked()?;
-        let key = normalize_repo_key(repo);
-        Ok(payload.repos.get(&key).copied())
+        let payload = self.load_locked(&mut guard)?;
+        let key = normalize_repo_key_cow(repo);
+        Ok(payload.repos.get(key.as_ref()).copied())
     }
 
     /// 校验并推进指定仓库的 `sequence` 高水位线；若 `sequence` 低于已见高水位线则拒绝回放。
     pub fn record_or_reject_replay(&self, repo: &str, sequence: u64) -> UpdaterResult<u64> {
-        let _guard = self
-            .io_lock
+        let mut guard = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut payload = self.load_locked()?;
-        let key = normalize_repo_key(repo);
-        if let Some(&seen) = payload.repos.get(&key) {
+        let key = normalize_repo_key_cow(repo);
+        if key.is_empty() || key.len() > MAX_REPO_KEY_BYTES {
+            return Err(UpdaterError::InvalidConfig(format!(
+                "invalid discovery high-water repo key `{}`",
+                repo.trim()
+            )));
+        }
+        let payload = self.load_locked(&mut guard)?;
+        if let Some(&seen) = payload.repos.get(key.as_ref()) {
             if sequence < seen {
                 return Err(UpdaterError::CoreUpdate(UpdateError::Signature(format!(
                     "channel index replay rollback rejected for `{key}`: high-water sequence is {seen}, received {sequence}"
@@ -322,71 +826,161 @@ impl DiscoveryHighWaterStore {
                 return Ok(seen);
             }
         }
-        payload.schema_version = HIGH_WATER_STORE_SCHEMA_VERSION;
-        payload.repos.insert(key, sequence);
-        self.save_locked(&payload)?;
+        if !payload.repos.contains_key(key.as_ref())
+            && payload.repos.len() >= MAX_HIGH_WATER_STORE_REPOS
+        {
+            return Err(UpdaterError::InvalidConfig(format!(
+                "discovery high-water store reached maximum repository entries ({MAX_HIGH_WATER_STORE_REPOS})"
+            )));
+        }
+        let mut updated = payload.clone();
+        updated.schema_version = HIGH_WATER_STORE_SCHEMA_VERSION;
+        updated.repos.insert(key.into_owned(), sequence);
+        self.save_locked(&mut guard, updated)?;
         Ok(sequence)
     }
 
     /// 显式重置单个仓库的高水位线（维护接口，绝不静默调用）。
     pub fn reset_repo(&self, repo: &str) -> UpdaterResult<bool> {
-        let _guard = self
-            .io_lock
+        let mut guard = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut payload = self.load_locked()?;
-        let key = normalize_repo_key(repo);
-        let removed = payload.repos.remove(&key).is_some();
-        if removed {
-            payload.schema_version = HIGH_WATER_STORE_SCHEMA_VERSION;
-            self.save_locked(&payload)?;
+        let payload = self.load_locked(&mut guard)?;
+        let key = normalize_repo_key_cow(repo);
+        if !payload.repos.contains_key(key.as_ref()) {
+            return Ok(false);
         }
-        Ok(removed)
+        let mut updated = payload.clone();
+        updated.repos.remove(key.as_ref());
+        updated.schema_version = HIGH_WATER_STORE_SCHEMA_VERSION;
+        self.save_locked(&mut guard, updated)?;
+        Ok(true)
     }
 
     /// 显式清空全部仓库的高水位线（维护接口，绝不静默调用）。
     pub fn reset_all(&self) -> UpdaterResult<()> {
-        let _guard = self
-            .io_lock
+        let mut guard = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let payload = HighWaterStorePayload {
             schema_version: HIGH_WATER_STORE_SCHEMA_VERSION,
             repos: BTreeMap::new(),
         };
-        self.save_locked(&payload)
+        self.save_locked(&mut guard, payload)
     }
 
-    fn load_locked(&self) -> UpdaterResult<HighWaterStorePayload> {
-        if !self.path.exists() {
-            return Ok(HighWaterStorePayload {
-                schema_version: HIGH_WATER_STORE_SCHEMA_VERSION,
-                repos: BTreeMap::new(),
-            });
-        }
-        let raw = fs::read_to_string(&self.path)?;
-        let payload: HighWaterStorePayload = serde_json::from_str(&raw).map_err(|err| {
-            UpdaterError::InvalidConfig(format!(
-                "corrupted discovery high-water store `{}`: {err}",
-                self.path.display()
-            ))
-        })?;
-        if payload.schema_version != HIGH_WATER_STORE_SCHEMA_VERSION {
+    fn load_locked<'a>(
+        &self,
+        cache: &'a mut HighWaterStoreCache,
+    ) -> UpdaterResult<&'a HighWaterStorePayload> {
+        validate_cache_path_syntax(&self.path)?;
+        let meta = match fs::symlink_metadata(&self.path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                cache.stamp = None;
+                let payload = cache.payload.insert(HighWaterStorePayload {
+                    schema_version: HIGH_WATER_STORE_SCHEMA_VERSION,
+                    repos: BTreeMap::new(),
+                });
+                return Ok(payload);
+            }
+            Err(err) => return Err(UpdaterError::Io(err)),
+        };
+
+        if meta.file_type().is_symlink() {
+            cache.stamp = None;
+            cache.payload = None;
             return Err(UpdaterError::InvalidConfig(format!(
-                "unsupported discovery high-water store schema_version {}, expected {HIGH_WATER_STORE_SCHEMA_VERSION}",
-                payload.schema_version
+                "refusing to read symlink discovery high-water store `{}`",
+                self.path.display()
             )));
         }
-        Ok(payload)
+        if !meta.file_type().is_file() {
+            cache.stamp = None;
+            cache.payload = None;
+            return Err(UpdaterError::InvalidConfig(format!(
+                "discovery high-water store is not a regular file: `{}`",
+                self.path.display()
+            )));
+        }
+
+        let stamp = FileStamp::from_metadata(&meta);
+        if cache.stamp != Some(stamp) || cache.payload.is_none() {
+            let Some(raw) = read_bounded_regular_file_utf8(&self.path, MAX_HIGH_WATER_STORE_BYTES)?
+            else {
+                cache.stamp = None;
+                let payload = cache.payload.insert(HighWaterStorePayload {
+                    schema_version: HIGH_WATER_STORE_SCHEMA_VERSION,
+                    repos: BTreeMap::new(),
+                });
+                return Ok(payload);
+            };
+            let payload: HighWaterStorePayload = serde_json::from_str(&raw).map_err(|err| {
+                cache.stamp = None;
+                cache.payload = None;
+                UpdaterError::InvalidConfig(format!(
+                    "corrupted discovery high-water store `{}`: {err}",
+                    self.path.display()
+                ))
+            })?;
+            if payload.schema_version != HIGH_WATER_STORE_SCHEMA_VERSION {
+                cache.stamp = None;
+                cache.payload = None;
+                return Err(UpdaterError::InvalidConfig(format!(
+                    "unsupported discovery high-water store schema_version {}, expected {HIGH_WATER_STORE_SCHEMA_VERSION}",
+                    payload.schema_version
+                )));
+            }
+            if payload.repos.len() > MAX_HIGH_WATER_STORE_REPOS {
+                cache.stamp = None;
+                cache.payload = None;
+                return Err(UpdaterError::InvalidConfig(format!(
+                    "discovery high-water store exceeds maximum repository count ({} > {MAX_HIGH_WATER_STORE_REPOS})",
+                    payload.repos.len()
+                )));
+            }
+            for key in payload.repos.keys() {
+                if key.is_empty()
+                    || key.len() > MAX_REPO_KEY_BYTES
+                    || key.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+                {
+                    cache.stamp = None;
+                    cache.payload = None;
+                    return Err(UpdaterError::InvalidConfig(format!(
+                        "discovery high-water store contains invalid repository key `{key}`"
+                    )));
+                }
+            }
+
+            cache.stamp = Some(stamp);
+            cache.payload = Some(payload);
+        }
+
+        // 仅凭 stat 指纹确认磁盘未变动时直接命中内存缓存，跳过热路径文件读取与 JSON 解析。
+        cache.payload.as_ref().ok_or_else(|| {
+            UpdaterError::InvalidConfig(String::from("discovery high-water cache state missing"))
+        })
     }
 
-    fn save_locked(&self, payload: &HighWaterStorePayload) -> UpdaterResult<()> {
-        let json = serde_json::to_vec_pretty(payload).map_err(|err| {
+    fn save_locked(
+        &self,
+        cache: &mut HighWaterStoreCache,
+        payload: HighWaterStorePayload,
+    ) -> UpdaterResult<()> {
+        let json = serde_json::to_vec_pretty(&payload).map_err(|err| {
             UpdaterError::InvalidConfig(format!(
                 "failed to serialize discovery high-water store: {err}"
             ))
         })?;
-        write_file_atomic_private(&self.path, &json)
+        write_file_atomic_no_follow(&self.path, &json, MAX_HIGH_WATER_STORE_BYTES)?;
+        cache.stamp = fs::symlink_metadata(&self.path)
+            .ok()
+            .filter(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+            .map(|m| FileStamp::from_metadata(&m));
+        cache.payload = Some(payload);
+        Ok(())
     }
 }
 
@@ -489,7 +1083,7 @@ pub fn discover_release_multi_source_with_cache(
             "discovery repo must not be empty",
         )));
     }
-    let normalized_repo = normalize_repo_key(repo);
+    let normalized_repo = normalize_repo_key_cow(repo);
     let mut errors: Vec<UpdaterError> = Vec::new();
 
     // 途径 1：并发查询签名的静态通道索引（自定义 URL + 仓库默认固定资产）
@@ -499,7 +1093,7 @@ pub fn discover_release_multi_source_with_cache(
             let (winners, idx_errors) = fetch_and_verify_channel_indices_concurrently(
                 client,
                 &index_urls,
-                &normalized_repo,
+                normalized_repo.as_ref(),
                 Arc::clone(verifier),
                 options.aggregation_window,
                 options.cancel_flag.as_ref(),
@@ -524,23 +1118,26 @@ pub fn discover_release_multi_source_with_cache(
 
     // 途径 2 & 3：Stable 通道并发竞速「最新平台清单（镜像+原站）」与「GitHub Releases API（镜像+原站）」，
     // 任一途径返回合法结果即刻胜出并取消慢路径；Preview 通道直接走支持镜像池的 Releases API。
-    let api_url = options
-        .api_url_override
-        .clone()
-        .unwrap_or_else(|| github_releases_api_url(repo));
+    let api_url: Cow<'_, str> = match options.api_url_override.as_deref() {
+        Some(url) => Cow::Borrowed(url),
+        None => Cow::Owned(github_releases_api_url(repo)),
+    };
 
     if options.channel == ReleaseChannel::Stable {
-        let latest_url = options
-            .latest_manifest_url_override
-            .clone()
-            .unwrap_or_else(|| github_latest_platform_manifest_url(repo, &options.target_platform));
+        let latest_url: Cow<'_, str> = match options.latest_manifest_url_override.as_deref() {
+            Some(url) => Cow::Borrowed(url),
+            None => Cow::Owned(github_latest_platform_manifest_url(
+                repo,
+                &options.target_platform,
+            )),
+        };
         match race_stable_manifest_and_api(
             client,
             repo,
             &options.target_platform,
             options.current_version.as_deref(),
-            &latest_url,
-            &api_url,
+            latest_url.as_ref(),
+            api_url.as_ref(),
             options.signature_verifier.clone(),
             api_cache,
             options.cancel_flag.as_ref(),
@@ -555,7 +1152,7 @@ pub fn discover_release_multi_source_with_cache(
 
     match discover_github_release_from_api_url(
         client,
-        &api_url,
+        api_url.as_ref(),
         repo,
         options.channel,
         &options.target_platform,
@@ -616,83 +1213,58 @@ pub fn discover_github_release_from_api_url(
     cache: &ReleaseDiscoveryCache,
     cancel_flag: Option<Arc<AtomicBool>>,
 ) -> UpdaterResult<Option<DiscoveredRelease>> {
-    // 启用镜像池并发竞速、短超时与 JSON 内容哨兵（DirectOnly 模式由传输层自动尊重并仅直连原站）
-    let mut opts = MirrorRequestOptions::discovery_read_only(ExpectedContentKind::Json);
-    opts.cancel_flag = cancel_flag;
-    opts.headers.insert(
-        ACCEPT,
-        HeaderValue::from_static("application/vnd.github+json"),
-    );
-    opts.headers.insert(
-        HeaderName::from_static("x-github-api-version"),
-        HeaderValue::from_static("2022-11-28"),
-    );
-
     let cached = cache.get(api_url);
-    if let Some(ref entry) = cached
-        && let Ok(val) = HeaderValue::from_str(&entry.etag)
-    {
-        opts.headers.insert(IF_NONE_MATCH, val);
-    }
-
-    let resp = client.get_bytes(api_url, &opts, None)?;
-
-    let (releases, from_etag_cache) = if resp.status_code == 304 {
-        let Some(entry) = cached else {
-            return Ok(None);
-        };
-        (entry.releases, true)
-    } else {
-        let text = String::from_utf8(resp.bytes).map_err(|err| {
-            UpdaterError::CoreUpdate(UpdateError::InvalidManifest(format!(
-                "GitHub releases API response is not valid UTF-8: {err}"
-            )))
-        })?;
-        // 仅在 JSON 严格解析成功后才允许写入 ETag 缓存，严禁缓存异常/HTML/空响应
-        let parsed = parse_github_releases_json(repo, &text).map_err(UpdaterError::CoreUpdate)?;
-        if let Some(etag) = resp.etag {
-            cache.insert(api_url.to_string(), etag, parsed.clone());
-        }
-        (parsed, false)
-    };
-
-    let mut discovered = select_ready_release_for_platform(
+    let (result, cache_update) = fetch_github_releases_api_with_snapshot(
+        client,
+        api_url,
         repo,
-        &releases,
         channel,
         target_platform,
         current_version,
-    )?;
-    if let Some(ref mut item) = discovered {
-        item.from_etag_cache = from_etag_cache;
+        cached,
+        cancel_flag,
+    );
+    if let Some((etag, releases)) = cache_update {
+        cache.insert(api_url, &etag, releases);
     }
-    Ok(discovered)
+    result
 }
 
-fn normalize_repo_key(repo: &str) -> String {
-    repo.trim().trim_matches('/').to_ascii_lowercase()
+/// 规范化仓库标识（去除首尾空白与 `/` 并转 ASCII 小写），已在规范形态时零分配借用返回。
+fn normalize_repo_key_cow(repo: &str) -> Cow<'_, str> {
+    let trimmed = repo.trim().trim_matches('/');
+    if trimmed.bytes().all(|b| !b.is_ascii_uppercase()) {
+        Cow::Borrowed(trimmed)
+    } else {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    }
 }
 
 fn build_dedup_channel_index_urls(
     repo: &str,
     options: &MultiSourceDiscoveryOptions,
 ) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut urls = Vec::new();
+    let mut urls = Vec::with_capacity(options.channel_index_urls.len().saturating_add(1));
     for raw in &options.channel_index_urls {
         let trimmed = raw.trim();
-        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+        if !trimmed.is_empty() && !urls.iter().any(|existing: &String| existing == trimmed) {
             urls.push(trimmed.to_string());
         }
     }
-    let default_url = options
+    let default_url: Cow<'_, str> = match options
         .default_channel_index_url_override
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map_or_else(|| github_default_channel_index_url(repo), str::to_string);
-    if seen.insert(default_url.clone()) {
-        urls.push(default_url);
+    {
+        Some(custom) => Cow::Borrowed(custom),
+        None => Cow::Owned(github_default_channel_index_url(repo)),
+    };
+    if !urls
+        .iter()
+        .any(|existing| existing.as_str() == default_url.as_ref())
+    {
+        urls.push(default_url.into_owned());
     }
     urls
 }
@@ -708,14 +1280,15 @@ fn fetch_and_verify_channel_indices_concurrently(
     let total = urls.len();
     let (tx, rx) = mpsc::channel::<UpdaterResult<ChannelIndex>>();
     let window_cancel = Arc::new(AtomicBool::new(false));
-    let mut valid = Vec::new();
+    let mut valid = Vec::with_capacity(total);
     let mut errors = Vec::new();
+    let expected_repo_shared: Arc<str> = Arc::from(expected_repo_key);
 
     for url in urls {
         let tx_clone = tx.clone();
         let client_clone = client.clone();
         let url_owned = url.clone();
-        let expected_repo = expected_repo_key.to_string();
+        let expected_repo = Arc::clone(&expected_repo_shared);
         let verifier_clone = Arc::clone(&verifier);
         let window_cancel_clone = Arc::clone(&window_cancel);
         let external_cancel_clone = cancel_flag.cloned();
@@ -733,14 +1306,15 @@ fn fetch_and_verify_channel_indices_concurrently(
                 let mut opts = MirrorRequestOptions::discovery_read_only(ExpectedContentKind::Json);
                 opts.cancel_flag = Some(Arc::clone(&window_cancel_clone));
                 let resp = client_clone.get_bytes(&url_owned, &opts, None)?;
+                ensure_bounded_discovery_body(&resp.bytes, "channel index")?;
                 let text = String::from_utf8(resp.bytes).map_err(|err| {
                     UpdaterError::CoreUpdate(UpdateError::InvalidManifest(format!(
                         "channel index response is not valid UTF-8: {err}"
                     )))
                 })?;
                 let index = parse_and_verify_channel_index(&text, verifier_clone.as_ref())?;
-                let actual_repo = normalize_repo_key(&index.repo);
-                if actual_repo != expected_repo {
+                let actual_repo = normalize_repo_key_cow(&index.repo);
+                if actual_repo.as_ref() != expected_repo.as_ref() {
                     return Err(UpdaterError::CoreUpdate(UpdateError::Signature(format!(
                         "channel index repo mismatch: expected `{expected_repo}`, got `{actual_repo}`"
                     ))));
@@ -898,21 +1472,24 @@ fn race_stable_manifest_and_api(
         Manifest(UpdaterResult<Option<DiscoveredRelease>>),
         Api {
             result: UpdaterResult<Option<DiscoveredRelease>>,
-            cache_update: Option<(String, Vec<ReleaseMetadata>)>,
+            cache_update: Option<ApiEtagSnapshot>,
         },
     }
 
     let race_cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<RaceOutcome>();
+    let repo_shared: Arc<str> = Arc::from(repo);
+    let plat_shared: Arc<str> = Arc::from(target_platform);
+    let ver_shared: Option<Arc<str>> = current_version.map(Arc::from);
 
     // 途径 2：Stable 最新平台清单（经镜像池 + 原站并发竞速）
     {
         let tx_m = tx.clone();
         let client_m = client.clone();
         let url_m = latest_manifest_url.to_string();
-        let repo_m = repo.to_string();
-        let plat_m = target_platform.to_string();
-        let ver_m = current_version.map(ToOwned::to_owned);
+        let repo_m = Arc::clone(&repo_shared);
+        let plat_m = Arc::clone(&plat_shared);
+        let ver_m = ver_shared.clone();
         let cancel_m = Arc::clone(&race_cancel);
         std::thread::spawn(move || {
             let res = fetch_and_verify_latest_platform_manifest(
@@ -935,9 +1512,9 @@ fn race_stable_manifest_and_api(
         let tx_a = tx.clone();
         let client_a = client.clone();
         let api_url_a = api_url.to_string();
-        let repo_a = repo.to_string();
-        let plat_a = target_platform.to_string();
-        let ver_a = current_version.map(ToOwned::to_owned);
+        let repo_a = Arc::clone(&repo_shared);
+        let plat_a = Arc::clone(&plat_shared);
+        let ver_a = ver_shared;
         let cached_a = api_cache.get(api_url);
         let cancel_a = Arc::clone(&race_cancel);
         std::thread::spawn(move || {
@@ -960,7 +1537,7 @@ fn race_stable_manifest_and_api(
     drop(tx);
 
     let poll_interval = Duration::from_millis(50);
-    let mut errors = Vec::new();
+    let mut errors = Vec::with_capacity(2);
     let mut received = 0usize;
     while received < 2 {
         if external_cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
@@ -988,7 +1565,7 @@ fn race_stable_manifest_and_api(
             }) => {
                 race_cancel.store(true, Ordering::Release);
                 if let Some((etag, releases)) = cache_update {
-                    api_cache.insert(api_url.to_string(), etag, releases);
+                    api_cache.insert(api_url, &etag, releases);
                 }
                 return Ok(found);
             }
@@ -1007,7 +1584,7 @@ fn race_stable_manifest_and_api(
     Err(errors)
 }
 
-type ApiEtagSnapshot = (String, Vec<ReleaseMetadata>);
+type ApiEtagSnapshot = (String, Arc<[ReleaseMetadata]>);
 
 #[expect(
     clippy::too_many_arguments,
@@ -1053,6 +1630,9 @@ fn fetch_github_releases_api_with_snapshot(
         };
         (entry.releases, true, None)
     } else {
+        if let Err(err) = ensure_bounded_discovery_body(&resp.bytes, "GitHub releases API") {
+            return (Err(err), None);
+        }
         let text = match String::from_utf8(resp.bytes) {
             Ok(text) => text,
             Err(err) => {
@@ -1064,12 +1644,16 @@ fn fetch_github_releases_api_with_snapshot(
                 );
             }
         };
+        // 仅在 JSON 严格解析成功后才允许写入 ETag 缓存，严禁缓存异常/HTML/空响应
         let parsed = match parse_github_releases_json(repo, &text) {
             Ok(parsed) => parsed,
             Err(err) => return (Err(UpdaterError::CoreUpdate(err)), None),
         };
-        let update = resp.etag.map(|etag| (etag, parsed.clone()));
-        (parsed, false, update)
+        let shared: Arc<[ReleaseMetadata]> = Arc::from(parsed);
+        let update = resp.etag.and_then(|etag| {
+            sanitize_etag_value(&etag).map(|clean| (clean.to_string(), Arc::clone(&shared)))
+        });
+        (shared, false, update)
     };
 
     let mut discovered = match select_ready_release_for_platform(
@@ -1100,6 +1684,7 @@ fn fetch_and_verify_latest_platform_manifest(
     let mut opts = MirrorRequestOptions::discovery_read_only(ExpectedContentKind::Json);
     opts.cancel_flag = cancel_flag;
     let resp = client.get_bytes(latest_manifest_url, &opts, None)?;
+    ensure_bounded_discovery_body(&resp.bytes, "latest platform manifest")?;
     let text = String::from_utf8(resp.bytes).map_err(|err| {
         UpdaterError::CoreUpdate(UpdateError::InvalidManifest(format!(
             "latest platform manifest is not valid UTF-8: {err}"
@@ -1189,7 +1774,7 @@ const fn discovery_error_priority(err: &UpdaterError) -> u8 {
 mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::thread;
 
     use super::*;
@@ -1197,6 +1782,19 @@ mod tests {
         MirrorHealthTier, MirrorRoutingMode, MirrorRuleMode, UrlMirrorRule,
     };
     use crate::network::profile::SharedNetworkProfile;
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_test_dir(label: &str) -> PathBuf {
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-updater-discovery-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     fn sample_releases_json() -> &'static str {
         r#"[
@@ -1519,5 +2117,145 @@ mod tests {
         );
 
         server.join().expect("server thread");
+    }
+
+    #[test]
+    fn etag_cache_persists_atomically_enforces_bounds_and_falls_back_on_malformed_file() {
+        let root = unique_test_dir("etag-persist");
+        let cache_path = root.join(DISCOVERY_ETAG_CACHE_FILE_NAME);
+        let releases = Arc::<[ReleaseMetadata]>::from(
+            parse_github_releases_json("unbound-ui/demo", sample_releases_json())
+                .expect("parse releases"),
+        );
+
+        // 1. 写入与原子持久化 + 重复相同内容跳过写盘
+        let cache = ReleaseDiscoveryCache::with_backing_path(cache_path.clone());
+        let api_url = "https://api.github.com/repos/unbound-ui/demo/releases?per_page=20";
+        cache.insert(api_url, "\"etag-1\"", Arc::clone(&releases));
+        assert_eq!(cache.len(), 1);
+        assert!(cache_path.is_file());
+
+        // 非法 ETag（含 CRLF 或超长）绝不写入缓存
+        cache.insert(
+            "https://api.github.com/repos/unbound-ui/bad/releases",
+            "\"bad\r\nheader\"",
+            Arc::clone(&releases),
+        );
+        let huge_etag = "a".repeat(MAX_ETAG_VALUE_BYTES + 1);
+        cache.insert(
+            "https://api.github.com/repos/unbound-ui/huge/releases",
+            &huge_etag,
+            Arc::clone(&releases),
+        );
+        assert_eq!(cache.len(), 1);
+
+        // 重新从磁盘加载应恢复有效缓存条目
+        let reloaded = ReleaseDiscoveryCache::load_from_path(&cache_path);
+        assert_eq!(reloaded.len(), 1);
+        let entry = reloaded.get(api_url).expect("reloaded entry");
+        assert_eq!(entry.etag.as_ref(), "\"etag-1\"");
+        assert_eq!(entry.releases.len(), releases.len());
+
+        // 2. 畸形 JSON 缓存安全回退为空缓存，绝不崩溃或阻断发现
+        fs::write(&cache_path, b"{not-valid-json").unwrap();
+        let fallback_corrupt = ReleaseDiscoveryCache::load_from_path(&cache_path);
+        assert!(fallback_corrupt.is_empty());
+
+        // 3. 超大缓存文件安全回退为空缓存
+        fs::write(&cache_path, vec![b' '; MAX_ETAG_CACHE_FILE_BYTES + 1]).unwrap();
+        let fallback_oversized = ReleaseDiscoveryCache::load_from_path(&cache_path);
+        assert!(fallback_oversized.is_empty());
+
+        // 4. 条目数硬上限驱逐最旧条目
+        let bounded = ReleaseDiscoveryCache::new();
+        for idx in 0..(MAX_ETAG_CACHE_ENTRIES + 5) {
+            let url = format!("https://api.github.com/repos/unbound-ui/r{idx}/releases");
+            let tag = format!("\"etag-{idx}\"");
+            bounded.insert(&url, &tag, Arc::clone(&releases));
+        }
+        assert_eq!(bounded.len(), MAX_ETAG_CACHE_ENTRIES);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn high_water_store_enforces_size_bounds_and_avoids_redundant_writes() {
+        let root = unique_test_dir("hwm-bounds");
+        let store = DiscoveryHighWaterStore::in_updates_dir(&root);
+
+        assert_eq!(store.get("unbound-ui/demo").unwrap(), None);
+        assert_eq!(
+            store
+                .record_or_reject_replay("unbound-ui/demo", 10)
+                .unwrap(),
+            10
+        );
+        assert_eq!(store.get("UNBOUND-UI/DEMO").unwrap(), Some(10));
+
+        // 相同 sequence 重复写入走零写盘幂等路径
+        let meta_before = fs::symlink_metadata(store.path()).unwrap();
+        assert_eq!(
+            store
+                .record_or_reject_replay("unbound-ui/demo", 10)
+                .unwrap(),
+            10
+        );
+        let meta_after = fs::symlink_metadata(store.path()).unwrap();
+        assert_eq!(meta_before.len(), meta_after.len());
+        assert_eq!(meta_before.modified().ok(), meta_after.modified().ok());
+
+        // 低 sequence 严格拒绝回放
+        assert!(matches!(
+            store.record_or_reject_replay("unbound-ui/demo", 9),
+            Err(UpdaterError::CoreUpdate(UpdateError::Signature(_)))
+        ));
+
+        // 磁盘文件超过体积硬上限时严格 Fail-Closed
+        fs::write(store.path(), vec![b' '; MAX_HIGH_WATER_STORE_BYTES + 1]).unwrap();
+        assert!(matches!(
+            store.get("unbound-ui/demo"),
+            Err(UpdaterError::InvalidConfig(_))
+        ));
+
+        // 显式 reset_all 可原子覆盖恢复干净状态
+        store.reset_all().unwrap();
+        assert_eq!(store.get("unbound-ui/demo").unwrap(), None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_stores_refuse_symlinks_on_read_and_write() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_test_dir("symlink-discovery");
+        let victim = root.join("victim.json");
+        fs::write(&victim, b"untouched").unwrap();
+
+        let hwm_link = root.join(DISCOVERY_HIGH_WATER_MARK_FILE_NAME);
+        symlink(&victim, &hwm_link).unwrap();
+        let store = DiscoveryHighWaterStore::new(hwm_link);
+        assert!(matches!(
+            store.get("unbound-ui/demo"),
+            Err(UpdaterError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            store.reset_all(),
+            Err(UpdaterError::InvalidConfig(_))
+        ));
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+
+        let etag_link = root.join(DISCOVERY_ETAG_CACHE_FILE_NAME);
+        symlink(&victim, &etag_link).unwrap();
+        let cache = ReleaseDiscoveryCache::load_from_path(&etag_link);
+        assert!(cache.is_empty());
+        assert!(matches!(
+            cache.persist_to_path(&etag_link),
+            Err(UpdaterError::InvalidConfig(_))
+        ));
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

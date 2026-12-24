@@ -13,7 +13,8 @@
 //!   Linux/macOS 只读受管目录映射为 [`InstallCapability::ManagedReadOnly`] 并阻断原地更新。
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -30,8 +31,24 @@ pub const PENDING_HANDOFF_FILE_NAME: &str = "pending-update.json";
 pub const STAGED_MANIFEST_FILE_NAME: &str = "manifest.json";
 /// 外部更新器默认等待主进程退出超时（毫秒，60 秒）。
 pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 60_000;
+/// 外部更新器等待主进程退出超时硬上限（毫秒，10 分钟）。
+pub const MAX_WAIT_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 /// 待应用事务默认有效期（秒，7 天）。
 pub const DEFAULT_HANDOFF_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+/// 待应用事务最大允许有效期（秒，30 天）。
+pub const MAX_HANDOFF_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+/// `pending-update.json` 持久化状态文件读取与写入体积硬上限（64 KiB）。
+pub const MAX_PENDING_HANDOFF_BYTES: usize = 64 * 1024;
+/// `manifest.json` 隔离暂存事务清单写入与校验体积硬上限（16 MiB）。
+pub const MAX_STAGED_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+/// 交接协议中目标版本号最大字节长度。
+pub const MAX_HANDOFF_VERSION_LEN: usize = 128;
+/// 交接协议中单个路径字段最大字节长度。
+pub const MAX_HANDOFF_PATH_LEN: usize = 4096;
+/// 旧版 `runner-*` 残留目录安全清理最大递归深度。
+pub const LEGACY_CLEANUP_MAX_DEPTH: usize = 8;
+/// 旧版 `runner-*` 残留目录安全清理单目录最大遍历条目数。
+pub const LEGACY_CLEANUP_MAX_ENTRIES: usize = 4096;
 /// 外部更新器默认日志文件名（位于 `updates/updater.log`）。
 pub const DEFAULT_UPDATER_LOG_FILE_NAME: &str = "updater.log";
 /// 便携版标记文件名（全量兜底解压时必须排除，严禁覆盖）。
@@ -158,6 +175,189 @@ fn resolve_handoff_capability(
     }
 }
 
+/// 校验路径字符串不包含空字节、ASCII 控制字符、`..` 父级穿越段且未超长。
+fn validate_path_syntax(
+    field_name: &str,
+    path: &Path,
+    require_absolute: bool,
+) -> UpdaterResult<()> {
+    if path.as_os_str().is_empty() {
+        return Err(UpdaterError::Handoff(format!(
+            "handoff field `{field_name}` must not be empty"
+        )));
+    }
+    if path.as_os_str().len() > MAX_HANDOFF_PATH_LEN {
+        return Err(UpdaterError::Handoff(format!(
+            "handoff field `{field_name}` exceeds maximum path length ({MAX_HANDOFF_PATH_LEN} bytes)"
+        )));
+    }
+    let lossy = path.to_string_lossy();
+    if lossy.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(UpdaterError::Handoff(format!(
+            "handoff field `{field_name}` contains NUL or control characters"
+        )));
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(UpdaterError::Handoff(format!(
+            "handoff field `{field_name}` must not contain parent directory traversal (`..`)"
+        )));
+    }
+    if require_absolute && !path.is_absolute() {
+        return Err(UpdaterError::Handoff(format!(
+            "handoff field `{field_name}` must be an absolute path: `{}`",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// 校验目标版本号字段非空、无控制字符、无路径分隔符或穿越段且长度受限。
+fn validate_target_version(version: &str) -> UpdaterResult<()> {
+    let trimmed = version.trim();
+    if trimmed.is_empty() || trimmed != version {
+        return Err(UpdaterError::Handoff(String::from(
+            "handoff target_version must be non-empty without surrounding whitespace",
+        )));
+    }
+    if version.len() > MAX_HANDOFF_VERSION_LEN {
+        return Err(UpdaterError::Handoff(format!(
+            "handoff target_version exceeds maximum length ({MAX_HANDOFF_VERSION_LEN} bytes)"
+        )));
+    }
+    if version.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(UpdaterError::Handoff(String::from(
+            "handoff target_version contains NUL or control characters",
+        )));
+    }
+    if version.contains('/') || version.contains('\\') || version.contains("..") {
+        return Err(UpdaterError::Handoff(format!(
+            "handoff target_version contains unsafe path characters: `{version}`"
+        )));
+    }
+    Ok(())
+}
+
+/// 拒绝符号链接或非普通文件目标后执行原子落盘，并在写入前校验体积硬上限。
+fn write_file_atomic_no_follow(path: &Path, content: &[u8], max_bytes: usize) -> UpdaterResult<()> {
+    validate_path_syntax("output_path", path, false)?;
+    if content.len() > max_bytes {
+        return Err(UpdaterError::Handoff(format!(
+            "serialized handoff payload for `{}` exceeds maximum size ({} > {max_bytes} bytes)",
+            path.display(),
+            content.len()
+        )));
+    }
+    let parent = path.parent().ok_or_else(|| {
+        UpdaterError::Handoff(format!(
+            "cannot resolve parent directory for `{}`",
+            path.display()
+        ))
+    })?;
+    if !parent.as_os_str().is_empty() {
+        match fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(UpdaterError::Handoff(format!(
+                        "refusing to write through symlink directory `{}`",
+                        parent.display()
+                    )));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(UpdaterError::Handoff(format!(
+                        "handoff parent path is not a directory: `{}`",
+                        parent.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(UpdaterError::Io(err)),
+        }
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(UpdaterError::Handoff(format!(
+                    "refusing to overwrite symlink `{}`",
+                    path.display()
+                )));
+            }
+            if !meta.file_type().is_file() {
+                return Err(UpdaterError::Handoff(format!(
+                    "refusing to overwrite non-regular file `{}`",
+                    path.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(UpdaterError::Io(err)),
+    }
+    write_file_atomic_private(path, content)
+}
+
+/// 以有界大小且不跟随符号链接的方式读取普通 UTF-8 文件（不存在返回 `Ok(None)`）。
+fn read_bounded_regular_file_utf8(path: &Path, max_bytes: usize) -> UpdaterResult<Option<String>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(UpdaterError::Io(err)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(UpdaterError::Handoff(format!(
+            "refusing to read symlink handoff file `{}`",
+            path.display()
+        )));
+    }
+    if !meta.file_type().is_file() {
+        return Err(UpdaterError::Handoff(format!(
+            "handoff state path is not a regular file: `{}`",
+            path.display()
+        )));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(UpdaterError::Handoff(format!(
+            "handoff state file `{}` exceeds maximum allowed size ({} > {max_bytes} bytes)",
+            path.display(),
+            meta.len()
+        )));
+    }
+
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(UpdaterError::Io(err)),
+    };
+    let open_meta = file.metadata()?;
+    if !open_meta.file_type().is_file() {
+        return Err(UpdaterError::Handoff(format!(
+            "opened handoff state path is not a regular file: `{}`",
+            path.display()
+        )));
+    }
+
+    let initial_cap = usize::try_from(meta.len())
+        .unwrap_or(max_bytes)
+        .min(max_bytes);
+    let mut buf = Vec::with_capacity(initial_cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(UpdaterError::Handoff(format!(
+            "handoff state file `{}` exceeded maximum allowed size ({max_bytes} bytes)",
+            path.display()
+        )));
+    }
+
+    String::from_utf8(buf).map(Some).map_err(|err| {
+        UpdaterError::Handoff(format!(
+            "handoff state file `{}` is not valid UTF-8: {err}",
+            path.display()
+        ))
+    })
+}
+
 /// 构造本次更新事务专用的独立回滚备份目录路径（`<updates_dir>/rollback/<ver>-<ts>`）。
 #[must_use]
 pub fn build_rollback_backup_dir(
@@ -168,6 +368,7 @@ pub fn build_rollback_backup_dir(
     let sanitized: String = target_version
         .trim()
         .chars()
+        .take(64)
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
                 c
@@ -177,7 +378,7 @@ pub fn build_rollback_backup_dir(
         })
         .collect();
     let version_segment = sanitized.trim_matches(|c| matches!(c, '.' | '_'));
-    let version_label = if version_segment.is_empty() {
+    let version_label = if version_segment.is_empty() || version_segment.contains("..") {
         "unknown"
     } else {
         version_segment
@@ -187,11 +388,76 @@ pub fn build_rollback_backup_dir(
         .join(format!("{version_label}-{timestamp_unix_secs}"))
 }
 
+/// 以有界深度、有界条目数且不跟随符号链接的方式安全删除旧版 `runner-*` 目录树。
+fn remove_dir_bounded_no_follow(root: &Path, max_depth: usize, max_entries: usize) -> bool {
+    let Ok(root_meta) = fs::symlink_metadata(root) else {
+        return false;
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return false;
+    }
+
+    let mut stack: Vec<(PathBuf, usize, bool)> = vec![(root.to_path_buf(), 0, false)];
+    let mut visited = 0usize;
+    let mut all_ok = true;
+
+    while let Some((dir, depth, expanded)) = stack.pop() {
+        if expanded {
+            if fs::remove_dir(&dir).is_err() {
+                all_ok = false;
+            }
+            continue;
+        }
+        if depth > max_depth {
+            return false;
+        }
+
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return false;
+        };
+        stack.push((dir, depth, true));
+
+        for entry in entries {
+            visited += 1;
+            if visited > max_entries {
+                return false;
+            }
+            let Ok(entry) = entry else {
+                all_ok = false;
+                continue;
+            };
+            let child_path = entry.path();
+            let Ok(ft) = entry
+                .file_type()
+                .or_else(|_| fs::symlink_metadata(&child_path).map(|m| m.file_type()))
+            else {
+                all_ok = false;
+                continue;
+            };
+
+            if ft.is_symlink() || ft.is_file() {
+                if fs::remove_file(&child_path).is_err() {
+                    all_ok = false;
+                }
+            } else if ft.is_dir() {
+                if depth >= max_depth {
+                    return false;
+                }
+                stack.push((child_path, depth + 1, false));
+            } else if fs::remove_file(&child_path).is_err() {
+                all_ok = false;
+            }
+        }
+    }
+
+    all_ok
+}
+
 /// 静默清理历史遗留的临时更新器副本（`updates/tmp/runner-*`，若 `updates/tmp` 为空一并清理）
 /// 与旧版本延迟留存的回滚备份目录（`updates/rollback/*` 以及 `<target_dir>/.update-rollback`）。
 ///
 /// 可通过 `keep_backup_dir` 跳过本次即将使用的备份目录；全部清理操作均为尽力而为（best-effort），
-/// 不会阻断正常启动或更新交接，返回成功清理的条目数。
+/// 严禁跟随符号链接并对残留目录树施加深度与条目数上限，不会阻断正常启动或更新交接，返回成功清理的条目数。
 #[must_use]
 pub fn cleanup_legacy_updater_artifacts(
     updates_dir: &Path,
@@ -200,9 +466,18 @@ pub fn cleanup_legacy_updater_artifacts(
 ) -> usize {
     let mut cleaned = 0usize;
 
+    // 若 updates_dir 本身是符号链接或非目录，直接跳过，避免穿透到外部目录。
+    let updates_is_real_dir = fs::symlink_metadata(updates_dir)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir());
+    if !updates_is_real_dir {
+        return 0;
+    }
+
     let legacy_tmp_dir = updates_dir.join(LEGACY_TMP_DIR_NAME);
-    if let Ok(entries) = fs::read_dir(&legacy_tmp_dir) {
-        for entry in entries.flatten() {
+    let legacy_tmp_is_real_dir = fs::symlink_metadata(&legacy_tmp_dir)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir());
+    if legacy_tmp_is_real_dir && let Ok(entries) = fs::read_dir(&legacy_tmp_dir) {
+        for entry in entries.flatten().take(LEGACY_CLEANUP_MAX_ENTRIES) {
             let path = entry.path();
             let is_legacy_runner = path
                 .file_name()
@@ -211,8 +486,21 @@ pub fn cleanup_legacy_updater_artifacts(
             if !is_legacy_runner {
                 continue;
             }
-            let ok = if path.is_dir() {
-                fs::remove_dir_all(&path).is_ok()
+            let Ok(ft) = entry
+                .file_type()
+                .or_else(|_| fs::symlink_metadata(&path).map(|m| m.file_type()))
+            else {
+                continue;
+            };
+            // 符号链接仅移除链接本身，绝不跟随指向目录。
+            let ok = if ft.is_symlink() {
+                fs::remove_file(&path).is_ok()
+            } else if ft.is_dir() {
+                remove_dir_bounded_no_follow(
+                    &path,
+                    LEGACY_CLEANUP_MAX_DEPTH,
+                    LEGACY_CLEANUP_MAX_ENTRIES,
+                )
             } else {
                 fs::remove_file(&path).is_ok()
             };
@@ -225,13 +513,21 @@ pub fn cleanup_legacy_updater_artifacts(
     }
 
     let rollback_root = updates_dir.join(ROLLBACK_BACKUP_DIR_NAME);
-    cleaned += cleanup_stale_backup_dirs(&rollback_root, keep_backup_dir);
-    if keep_backup_dir.is_none() {
-        let _ = fs::remove_dir(&rollback_root);
+    let rollback_is_real_dir = fs::symlink_metadata(&rollback_root)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir());
+    if rollback_is_real_dir {
+        cleaned += cleanup_stale_backup_dirs(&rollback_root, keep_backup_dir);
+        if keep_backup_dir.is_none() {
+            let _ = fs::remove_dir(&rollback_root);
+        }
     }
 
     if let Some(target) = target_dir {
-        cleaned += cleanup_rollback_backups(target);
+        let target_is_real_dir = fs::symlink_metadata(target)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir());
+        if target_is_real_dir {
+            cleaned += cleanup_rollback_backups(target);
+        }
     }
 
     cleaned
@@ -265,12 +561,12 @@ pub struct StagedTransactionManifest {
 }
 
 impl StagedTransactionManifest {
-    /// 原子写入 `manifest.json` 到指定路径。
+    /// 原子写入 `manifest.json` 到指定路径（不跟随符号链接并校验体积上限）。
     pub fn write_to_path(&self, path: &Path) -> UpdaterResult<()> {
-        let json = serde_json::to_string_pretty(self).map_err(|err| {
+        let json = serde_json::to_vec_pretty(self).map_err(|err| {
             UpdaterError::Handoff(format!("failed to serialize staged manifest: {err}"))
         })?;
-        write_file_atomic_private(path, json.as_bytes())
+        write_file_atomic_no_follow(path, &json, MAX_STAGED_MANIFEST_BYTES)
     }
 }
 
@@ -311,32 +607,108 @@ impl PendingUpdateHandoff {
         updates_dir.join(PENDING_HANDOFF_FILE_NAME)
     }
 
-    /// 原子落盘 `pending-update.json`。
+    /// 校验结构化字段语法、路径安全边界与时间戳窗口（不依赖磁盘文件存在性）。
+    fn validate_fields(&self) -> UpdaterResult<()> {
+        if self.schema_version != HANDOFF_SCHEMA_VERSION {
+            return Err(UpdaterError::Handoff(format!(
+                "unsupported pending handoff schema version: {}",
+                self.schema_version
+            )));
+        }
+        validate_target_version(&self.target_version)?;
+        validate_path_syntax("staging_dir", &self.staging_dir, true)?;
+        validate_path_syntax("staged_manifest_path", &self.staged_manifest_path, true)?;
+        validate_path_syntax("target_dir", &self.target_dir, true)?;
+        validate_path_syntax("relaunch_exe", &self.relaunch_exe, true)?;
+        validate_path_syntax("updater_binary", &self.updater_binary, true)?;
+        validate_path_syntax("log_file", &self.log_file, true)?;
+
+        if !self.staged_manifest_path.starts_with(&self.staging_dir) {
+            return Err(UpdaterError::Handoff(format!(
+                "staged_manifest_path `{}` must reside inside staging_dir `{}`",
+                self.staged_manifest_path.display(),
+                self.staging_dir.display()
+            )));
+        }
+        if self.created_at_unix_secs == 0 || self.expires_at_unix_secs == 0 {
+            return Err(UpdaterError::Handoff(String::from(
+                "handoff timestamps must be non-zero Unix seconds",
+            )));
+        }
+        if self.expires_at_unix_secs < self.created_at_unix_secs {
+            return Err(UpdaterError::Handoff(String::from(
+                "handoff expires_at_unix_secs precedes created_at_unix_secs",
+            )));
+        }
+        if self.expires_at_unix_secs - self.created_at_unix_secs > MAX_HANDOFF_TTL_SECS {
+            return Err(UpdaterError::Handoff(format!(
+                "handoff TTL exceeds maximum allowed duration ({MAX_HANDOFF_TTL_SECS} seconds)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// 原子落盘 `pending-update.json`（不跟随符号链接并校验字段与体积边界）。
     pub fn persist_atomic(&self, updates_dir: &Path) -> UpdaterResult<PathBuf> {
+        validate_path_syntax("updates_dir", updates_dir, false)?;
+        self.validate_fields()?;
         let path = Self::file_path(updates_dir);
-        let json = serde_json::to_string_pretty(self).map_err(|err| {
+        let json = serde_json::to_vec_pretty(self).map_err(|err| {
             UpdaterError::Handoff(format!("failed to serialize pending handoff: {err}"))
         })?;
-        write_file_atomic_private(&path, json.as_bytes())?;
+        write_file_atomic_no_follow(&path, &json, MAX_PENDING_HANDOFF_BYTES)?;
         Ok(path)
     }
 
-    /// 从 `updates_dir` 读取 `pending-update.json`（若不存在返回 `Ok(None)`）。
+    /// 从 `updates_dir` 有界读取并校验 `pending-update.json`（若不存在返回 `Ok(None)`，绝不跟随符号链接）。
     pub fn load_if_present(updates_dir: &Path) -> UpdaterResult<Option<Self>> {
-        let path = Self::file_path(updates_dir);
-        let raw = match fs::read_to_string(&path) {
-            Ok(content) => content,
+        validate_path_syntax("updates_dir", updates_dir, false)?;
+        match fs::symlink_metadata(updates_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(UpdaterError::Handoff(format!(
+                        "refusing to read handoff state from symlink directory `{}`",
+                        updates_dir.display()
+                    )));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(UpdaterError::Handoff(format!(
+                        "updates_dir is not a directory: `{}`",
+                        updates_dir.display()
+                    )));
+                }
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(UpdaterError::Io(err)),
+        }
+
+        let path = Self::file_path(updates_dir);
+        let Some(raw) = read_bounded_regular_file_utf8(&path, MAX_PENDING_HANDOFF_BYTES)? else {
+            return Ok(None);
         };
         let parsed: Self = serde_json::from_str(&raw).map_err(|err| {
             UpdaterError::Handoff(format!("corrupted pending-update.json: {err}"))
         })?;
+        parsed.validate_fields()?;
         Ok(Some(parsed))
     }
 
-    /// 删除已交接或失效的 `pending-update.json`。
+    /// 删除已交接或失效的 `pending-update.json`（绝不穿越符号链接目录）。
     pub fn remove_if_present(updates_dir: &Path) -> UpdaterResult<()> {
+        validate_path_syntax("updates_dir", updates_dir, false)?;
+        match fs::symlink_metadata(updates_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(UpdaterError::Handoff(format!(
+                        "refusing to remove handoff state inside symlink directory `{}`",
+                        updates_dir.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(UpdaterError::Io(err)),
+        }
+
         let path = Self::file_path(updates_dir);
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
@@ -345,37 +717,85 @@ impl PendingUpdateHandoff {
         }
     }
 
-    /// 校验待应用事务是否合法、未过期且全部必需产物均存在于磁盘。
+    /// 校验待应用事务是否合法、未过期且全部必需产物均以非符号链接形态存在于磁盘。
     pub fn validate(&self, now_unix_secs: u64) -> UpdaterResult<()> {
-        if self.schema_version != HANDOFF_SCHEMA_VERSION {
-            return Err(UpdaterError::Handoff(format!(
-                "unsupported pending handoff schema version: {}",
-                self.schema_version
-            )));
-        }
+        self.validate_fields()?;
         if now_unix_secs > self.expires_at_unix_secs {
             return Err(UpdaterError::Handoff(String::from(
                 "pending update handoff has expired",
             )));
         }
-        if !self.staging_dir.is_dir() {
-            return Err(UpdaterError::Handoff(format!(
+
+        let staging_meta = fs::symlink_metadata(&self.staging_dir).map_err(|_| {
+            UpdaterError::Handoff(format!(
                 "staging directory missing: `{}`",
+                self.staging_dir.display()
+            ))
+        })?;
+        if staging_meta.file_type().is_symlink() || !staging_meta.file_type().is_dir() {
+            return Err(UpdaterError::Handoff(format!(
+                "staging directory must be a non-symlink directory: `{}`",
                 self.staging_dir.display()
             )));
         }
-        if !self.staged_manifest_path.is_file() {
-            return Err(UpdaterError::Handoff(format!(
+
+        let manifest_meta = fs::symlink_metadata(&self.staged_manifest_path).map_err(|_| {
+            UpdaterError::Handoff(format!(
                 "staged manifest missing: `{}`",
+                self.staged_manifest_path.display()
+            ))
+        })?;
+        if manifest_meta.file_type().is_symlink() || !manifest_meta.file_type().is_file() {
+            return Err(UpdaterError::Handoff(format!(
+                "staged manifest must be a regular non-symlink file: `{}`",
                 self.staged_manifest_path.display()
             )));
         }
-        if !self.updater_binary.is_file() {
+        if manifest_meta.len() > MAX_STAGED_MANIFEST_BYTES as u64 {
             return Err(UpdaterError::Handoff(format!(
+                "staged manifest exceeds maximum allowed size ({} > {MAX_STAGED_MANIFEST_BYTES} bytes)",
+                manifest_meta.len()
+            )));
+        }
+
+        let updater_meta = fs::symlink_metadata(&self.updater_binary).map_err(|_| {
+            UpdaterError::Handoff(format!(
                 "external updater binary missing: `{}`",
+                self.updater_binary.display()
+            ))
+        })?;
+        if updater_meta.file_type().is_symlink() || !updater_meta.file_type().is_file() {
+            return Err(UpdaterError::Handoff(format!(
+                "external updater binary must be a regular non-symlink file: `{}`",
                 self.updater_binary.display()
             )));
         }
+
+        if let Ok(target_meta) = fs::symlink_metadata(&self.target_dir)
+            && (target_meta.file_type().is_symlink() || !target_meta.file_type().is_dir())
+        {
+            return Err(UpdaterError::Handoff(format!(
+                "target directory must be a non-symlink directory: `{}`",
+                self.target_dir.display()
+            )));
+        }
+        if let Ok(relaunch_meta) = fs::symlink_metadata(&self.relaunch_exe)
+            && (relaunch_meta.file_type().is_symlink() || relaunch_meta.file_type().is_dir())
+        {
+            return Err(UpdaterError::Handoff(format!(
+                "relaunch executable must not be a symlink or directory: `{}`",
+                self.relaunch_exe.display()
+            )));
+        }
+        if let Ok(log_meta) = fs::symlink_metadata(&self.log_file)
+            && (log_meta.file_type().is_symlink() || log_meta.file_type().is_dir())
+        {
+            return Err(UpdaterError::Handoff(format!(
+                "updater log_file must not be a symlink or directory: `{}`",
+                self.log_file.display()
+            )));
+        }
+
         Ok(())
     }
 
@@ -390,22 +810,25 @@ impl PendingUpdateHandoff {
         wait_timeout_ms: u64,
         backup_dir: &Path,
     ) -> Vec<String> {
-        let mut args = vec![
-            String::from("--wait-pid"),
-            wait_pid.to_string(),
-            String::from("--wait-timeout-ms"),
-            wait_timeout_ms.to_string(),
-            String::from("--manifest"),
-            self.staged_manifest_path.to_string_lossy().into_owned(),
-            String::from("--target-dir"),
-            self.target_dir.to_string_lossy().into_owned(),
-            String::from("--backup-dir"),
-            backup_dir.to_string_lossy().into_owned(),
-            String::from("--relaunch"),
-            self.relaunch_exe.to_string_lossy().into_owned(),
-            String::from("--log-file"),
-            self.log_file.to_string_lossy().into_owned(),
-        ];
+        let mut args = Vec::with_capacity(if self.skip_installer_version_sync {
+            15
+        } else {
+            14
+        });
+        args.push(String::from("--wait-pid"));
+        args.push(wait_pid.to_string());
+        args.push(String::from("--wait-timeout-ms"));
+        args.push(wait_timeout_ms.to_string());
+        args.push(String::from("--manifest"));
+        args.push(self.staged_manifest_path.to_string_lossy().into_owned());
+        args.push(String::from("--target-dir"));
+        args.push(self.target_dir.to_string_lossy().into_owned());
+        args.push(String::from("--backup-dir"));
+        args.push(backup_dir.to_string_lossy().into_owned());
+        args.push(String::from("--relaunch"));
+        args.push(self.relaunch_exe.to_string_lossy().into_owned());
+        args.push(String::from("--log-file"));
+        args.push(self.log_file.to_string_lossy().into_owned());
         if self.skip_installer_version_sync {
             args.push(String::from("--skip-installer-version-sync"));
         }
@@ -521,6 +944,18 @@ pub fn prepare_external_updater_launch(
     wait_timeout_ms: u64,
     known_capability: Option<InstallCapability>,
 ) -> UpdaterResult<ExternalUpdaterLaunchPlan> {
+    if wait_pid == 0 {
+        return Err(UpdaterError::Handoff(String::from(
+            "wait_pid must be greater than 0",
+        )));
+    }
+    if wait_timeout_ms == 0 || wait_timeout_ms > MAX_WAIT_TIMEOUT_MS {
+        return Err(UpdaterError::Handoff(format!(
+            "wait_timeout_ms must be within 1..={MAX_WAIT_TIMEOUT_MS}, got {wait_timeout_ms}"
+        )));
+    }
+    validate_path_syntax("updates_dir", updates_dir, false)?;
+
     let now = current_unix_secs();
     handoff.validate(now)?;
 
@@ -860,6 +1295,157 @@ mod tests {
             handoff.validate(500),
             Err(UpdaterError::Handoff(_))
         ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_if_present_rejects_oversized_file() {
+        let root = unique_dir("oversized-handoff");
+        let updates_dir = root.join("updates");
+        fs::create_dir_all(&updates_dir).unwrap();
+        let oversized = vec![b' '; MAX_PENDING_HANDOFF_BYTES + 1];
+        fs::write(PendingUpdateHandoff::file_path(&updates_dir), oversized).unwrap();
+
+        let err = PendingUpdateHandoff::load_if_present(&updates_dir)
+            .expect_err("oversized pending-update.json must be rejected");
+        assert!(matches!(err, UpdaterError::Handoff(_)));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn handoff_validation_rejects_traversal_nul_and_invalid_time_or_launch_bounds() {
+        let root = unique_dir("field-bounds");
+        let (updates_dir, _target_dir, _updater_bin, base) = make_valid_handoff(&root);
+
+        // 1. 路径穿越 `..` 必须被拒绝
+        let mut traversal = base.clone();
+        traversal.target_dir = root.join("app").join("..").join("escape");
+        assert!(matches!(
+            traversal.persist_atomic(&updates_dir),
+            Err(UpdaterError::Handoff(_))
+        ));
+
+        // 2. NUL 字节路径必须被拒绝
+        let mut nul_path = base.clone();
+        nul_path.log_file = PathBuf::from(format!("{}/bad\0.log", updates_dir.display()));
+        assert!(matches!(
+            nul_path.persist_atomic(&updates_dir),
+            Err(UpdaterError::Handoff(_))
+        ));
+
+        // 3. staged_manifest_path 越出 staging_dir 必须被拒绝
+        let mut escaped_manifest = base.clone();
+        escaped_manifest.staged_manifest_path = root.join("other-manifest.json");
+        assert!(matches!(
+            escaped_manifest.persist_atomic(&updates_dir),
+            Err(UpdaterError::Handoff(_))
+        ));
+
+        // 4. 倒置或超长 TTL 时间戳必须被拒绝
+        let mut inverted = base.clone();
+        inverted.expires_at_unix_secs = inverted.created_at_unix_secs.saturating_sub(1);
+        assert!(matches!(
+            inverted.validate(base.created_at_unix_secs),
+            Err(UpdaterError::Handoff(_))
+        ));
+
+        let mut huge_ttl = base.clone();
+        huge_ttl.expires_at_unix_secs = huge_ttl.created_at_unix_secs + MAX_HANDOFF_TTL_SECS + 1;
+        assert!(matches!(
+            huge_ttl.validate(base.created_at_unix_secs),
+            Err(UpdaterError::Handoff(_))
+        ));
+
+        // 5. 非法启动参数（wait_pid=0 或超限 wait_timeout_ms）必须被拒绝
+        assert!(matches!(
+            prepare_external_updater_launch(
+                &base,
+                &updates_dir,
+                0,
+                DEFAULT_WAIT_TIMEOUT_MS,
+                Some(InstallCapability::WritableUserOrPortable),
+            ),
+            Err(UpdaterError::Handoff(_))
+        ));
+        assert!(matches!(
+            prepare_external_updater_launch(
+                &base,
+                &updates_dir,
+                1234,
+                MAX_WAIT_TIMEOUT_MS + 1,
+                Some(InstallCapability::WritableUserOrPortable),
+            ),
+            Err(UpdaterError::Handoff(_))
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleanup_legacy_runner_enforces_bounded_depth() {
+        let root = unique_dir("bounded-depth");
+        let updates_dir = root.join("updates");
+        let legacy_tmp = updates_dir.join(LEGACY_TMP_DIR_NAME);
+        let mut deep_dir = legacy_tmp.join("runner-deep");
+        for i in 0..=(LEGACY_CLEANUP_MAX_DEPTH + 2) {
+            deep_dir = deep_dir.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&deep_dir).unwrap();
+        let deep_file = deep_dir.join("leaf.txt");
+        fs::write(&deep_file, b"too-deep").unwrap();
+
+        let cleaned = cleanup_legacy_updater_artifacts(&updates_dir, None, None);
+        assert_eq!(cleaned, 0);
+        assert!(deep_file.is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handoff_persist_load_and_cleanup_do_not_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_dir("symlink-guard");
+        let (updates_dir, _target_dir, _updater_bin, handoff) = make_valid_handoff(&root);
+
+        // 1. 目标 pending-update.json 为符号链接时拒绝原子覆写且不修改外部目标
+        let victim_file = root.join("victim.txt");
+        fs::write(&victim_file, b"untouched").unwrap();
+        let handoff_path = PendingUpdateHandoff::file_path(&updates_dir);
+        symlink(&victim_file, &handoff_path).unwrap();
+
+        assert!(matches!(
+            handoff.persist_atomic(&updates_dir),
+            Err(UpdaterError::Handoff(_))
+        ));
+        assert_eq!(fs::read(&victim_file).unwrap(), b"untouched");
+
+        // 2. load_if_present 同样拒绝符号链接文件
+        assert!(matches!(
+            PendingUpdateHandoff::load_if_present(&updates_dir),
+            Err(UpdaterError::Handoff(_))
+        ));
+        let _ = fs::remove_file(&handoff_path);
+
+        // 3. 旧版 runner-* 清理绝不跟随目录符号链接删除外部目录内容
+        let outside_dir = root.join("outside-secret");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_file = outside_dir.join("keep.txt");
+        fs::write(&outside_file, b"secret").unwrap();
+
+        let legacy_tmp = updates_dir.join(LEGACY_TMP_DIR_NAME);
+        fs::create_dir_all(&legacy_tmp).unwrap();
+        let runner_symlink = legacy_tmp.join("runner-symlink-dir");
+        symlink(&outside_dir, &runner_symlink).unwrap();
+
+        let cleaned = cleanup_legacy_updater_artifacts(&updates_dir, None, None);
+        assert_eq!(cleaned, 1);
+        assert!(fs::symlink_metadata(&runner_symlink).is_err());
+        assert!(outside_file.is_file());
+        assert_eq!(fs::read(&outside_file).unwrap(), b"secret");
+
         let _ = fs::remove_dir_all(&root);
     }
 }
