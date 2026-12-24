@@ -445,7 +445,11 @@ impl<S: ReleaseSource, E: ArchiveExtractor> UpdaterEngine<S, E> {
                     },
                 ]
             }
-            InstallLayout::ExternalUpdater(_) => unreachable!("external updater handled earlier"),
+            InstallLayout::ExternalUpdater(_) => {
+                return Err(UpdateError::ExternalUpdater(String::from(
+                    "external updater layout must be handled via external staging path",
+                )));
+            }
         };
 
         apply_swaps_transactionally(&swaps)

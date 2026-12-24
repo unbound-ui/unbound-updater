@@ -27,6 +27,98 @@ const MAX_JSON_SCAN_DEPTH: usize = 64;
 /// 轻量 JSON 扫描器允许的单个字符串解码后最大字节数（256 KiB）。
 const MAX_JSON_STRING_BYTES: usize = 256 * 1024;
 
+/// `GitHubReleaseSource::download_bytes` 经系统 `curl` 下载允许的最大响应体积（256 MiB）。
+const MAX_CURL_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+
+/// `curl` 允许的最大 3xx 重定向跳数。
+const MAX_CURL_REDIRECTS: &str = "10";
+
+/// 校验 GitHub 仓库标识（严格限制为 `owner/repo` 两段安全 ASCII 字符，防止路径/查询注入）。
+fn validate_github_repo(repo: &str) -> UpdateResult<()> {
+    let trimmed = repo.trim();
+    if trimmed.is_empty() || trimmed.len() > 200 || trimmed != repo {
+        return Err(UpdateError::Transport(format!(
+            "invalid GitHub repository slug `{repo}`"
+        )));
+    }
+    let Some((owner, name)) = trimmed.split_once('/') else {
+        return Err(UpdateError::Transport(format!(
+            "GitHub repository slug must be `owner/repo`: `{repo}`"
+        )));
+    };
+    if name.contains('/') || owner.is_empty() || name.is_empty() {
+        return Err(UpdateError::Transport(format!(
+            "GitHub repository slug must contain exactly two segments: `{repo}`"
+        )));
+    }
+    let valid_segment = |seg: &str| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if !valid_segment(owner) || !valid_segment(name) {
+        return Err(UpdateError::Transport(format!(
+            "GitHub repository slug contains unsafe characters: `{repo}`"
+        )));
+    }
+    Ok(())
+}
+
+/// 校验传递给系统 `curl` 的 `User-Agent` 不含控制字符（防止 HTTP 头注入）。
+fn validate_curl_user_agent(user_agent: &str) -> UpdateResult<()> {
+    if user_agent.is_empty() || user_agent.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(UpdateError::Transport(String::from(
+            "invalid User-Agent: must be non-empty without ASCII control characters",
+        )));
+    }
+    Ok(())
+}
+
+/// 校验传递给系统 `curl` 的 URL 仅允许 `http://` 或 `https://`，拒绝前导 `-`、空白与控制字符，
+/// 并返回对应的重定向协议白名单（`https://` 严禁降级至 `http://`）。
+fn validate_curl_url(url: &str) -> UpdateResult<&'static str> {
+    if url.is_empty() || url.starts_with('-') || url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(UpdateError::Transport(format!(
+            "invalid download URL for curl: `{url}`"
+        )));
+    }
+    let (rest, proto_redir) = if let Some(after) = url
+        .get(..8)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        .map(|_| &url[8..])
+    {
+        (after, "=https")
+    } else if let Some(after) = url
+        .get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        .map(|_| &url[7..])
+    {
+        (after, "=http,https")
+    } else {
+        return Err(UpdateError::Transport(format!(
+            "unsupported download URL scheme (expected http:// or https://): `{url}`"
+        )));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(UpdateError::Transport(format!(
+            "invalid download URL authority: `{url}`"
+        )));
+    }
+    Ok(proto_redir)
+}
+
+/// 判断重定向终点是否仍属于 `https://github.com/` 域内。
+fn is_https_github_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed
+        .get(..19)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://github.com/"))
+}
+
 /// GitHub Release 下的单个发布资产条目。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseAsset {
@@ -260,6 +352,8 @@ impl GitHubReleaseSource {
 
     /// 通过 HTTP 重定向探测最新稳定版标签，供不校验资产列表的旧版调用路径使用。
     fn fetch_latest_stable_via_redirect(&self, repo: &str) -> Option<ReleaseMetadata> {
+        validate_github_repo(repo).ok()?;
+        validate_curl_user_agent(&self.user_agent).ok()?;
         let latest_url = format!("https://github.com/{repo}/releases/latest");
         let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
         let null_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
@@ -269,6 +363,12 @@ impl GitHubReleaseSource {
         let output = Command::new(curl_bin)
             .args([
                 "-fsSLI",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--max-redirs",
+                MAX_CURL_REDIRECTS,
                 "--connect-timeout",
                 &connect_timeout,
                 "--max-time",
@@ -279,6 +379,7 @@ impl GitHubReleaseSource {
                 null_sink,
                 "-w",
                 "%{url_effective}",
+                "--",
                 &latest_url,
             ])
             .output()
@@ -287,6 +388,9 @@ impl GitHubReleaseSource {
             return None;
         }
         let final_url = String::from_utf8_lossy(&output.stdout);
+        if !is_https_github_url(&final_url) {
+            return None;
+        }
         let tag = extract_tag_from_redirect_url(&final_url)?;
         ReleaseMetadata::github(repo, &tag, false).ok()
     }
@@ -294,6 +398,7 @@ impl GitHubReleaseSource {
 
 impl ReleaseSource for GitHubReleaseSource {
     fn list_releases(&self, repo: &str) -> UpdateResult<Vec<ReleaseMetadata>> {
+        validate_github_repo(repo)?;
         let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=20");
         let bytes = self.download_bytes(&api_url)?;
         if bytes.len() > MAX_RELEASES_JSON_BYTES {
@@ -311,6 +416,7 @@ impl ReleaseSource for GitHubReleaseSource {
         repo: &str,
         policy: &VersionPolicy,
     ) -> UpdateResult<ReleaseMetadata> {
+        validate_github_repo(repo)?;
         if policy.channel == ReleaseChannel::Stable
             && let Some(meta) = self.fetch_latest_stable_via_redirect(repo)
             && policy.accepts_release(&meta)
@@ -327,18 +433,30 @@ impl ReleaseSource for GitHubReleaseSource {
     }
 
     fn download_bytes(&self, url: &str) -> UpdateResult<Vec<u8>> {
+        let proto_redir = validate_curl_url(url)?;
+        validate_curl_user_agent(&self.user_agent)?;
         let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
         let connect_timeout = self.connect_timeout_secs.to_string();
         let max_time = self.download_timeout_secs.to_string();
+        let max_filesize = MAX_CURL_DOWNLOAD_BYTES.to_string();
         let output = Command::new(curl_bin)
             .args([
                 "-fsSL",
+                "--proto",
+                "=http,https",
+                "--proto-redir",
+                proto_redir,
+                "--max-redirs",
+                MAX_CURL_REDIRECTS,
+                "--max-filesize",
+                &max_filesize,
                 "--connect-timeout",
                 &connect_timeout,
                 "--max-time",
                 &max_time,
                 "-H",
                 &format!("User-Agent: {}", self.user_agent),
+                "--",
                 url,
             ])
             .output()
@@ -352,6 +470,12 @@ impl ReleaseSource for GitHubReleaseSource {
                 "`{curl_bin}` exited with {}: {}",
                 output.status,
                 stderr.trim()
+            )));
+        }
+        if (output.stdout.len() as u64) > MAX_CURL_DOWNLOAD_BYTES {
+            return Err(UpdateError::Transport(format!(
+                "download response size {} exceeds maximum allowed {MAX_CURL_DOWNLOAD_BYTES} bytes",
+                output.stdout.len()
             )));
         }
         Ok(output.stdout)
@@ -1125,5 +1249,73 @@ mod tests {
             releases[0].assets[0].browser_download_url,
             "https://example.com/app-linux.tar.gz"
         );
+    }
+
+    #[test]
+    fn validate_github_repo_rejects_traversal_query_and_invalid_slugs() {
+        assert!(validate_github_repo("unbound-ui/unbound-updater").is_ok());
+        assert!(validate_github_repo("org.name/repo_1-2.3").is_ok());
+
+        for bad in [
+            "",
+            "single-segment",
+            "owner/repo/extra",
+            "../evil",
+            "owner/..",
+            "owner/repo?per_page=1",
+            "owner/repo#frag",
+            "owner/repo@evil",
+            "owner/repo\n",
+            " owner/repo",
+        ] {
+            assert!(
+                validate_github_repo(bad).is_err(),
+                "expected invalid repo slug `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_curl_url_and_user_agent_reject_injection_and_unsafe_schemes() {
+        assert_eq!(
+            validate_curl_url("https://github.com/org/repo/releases/download/v1/app.zip").unwrap(),
+            "=https"
+        );
+        assert_eq!(
+            validate_curl_url("http://127.0.0.1:8080/app.zip").unwrap(),
+            "=http,https"
+        );
+
+        for bad_url in [
+            "",
+            "-K",
+            "--config=/etc/passwd",
+            "file:///etc/passwd",
+            "gopher://127.0.0.1:6379/_INFO",
+            "https://user:pass@github.com/a",
+            "https://github.com/a\r\nX-Injected: 1",
+            "https://github.com/a b",
+            "https:///missing-host",
+        ] {
+            assert!(
+                validate_curl_url(bad_url).is_err(),
+                "expected unsafe curl URL `{bad_url}` to be rejected"
+            );
+        }
+
+        assert!(validate_curl_user_agent("unbound-updater/1.0").is_ok());
+        assert!(validate_curl_user_agent("").is_err());
+        assert!(validate_curl_user_agent("ua\r\nX-Bad: 1").is_err());
+        assert!(validate_curl_user_agent("ua\0nul").is_err());
+
+        assert!(is_https_github_url(
+            "https://github.com/unbound-ui/unbound-updater/releases/tag/v1.0.0"
+        ));
+        assert!(!is_https_github_url(
+            "http://github.com/unbound-ui/unbound-updater/releases/tag/v1.0.0"
+        ));
+        assert!(!is_https_github_url(
+            "https://evil.example/releases/tag/v1.0.0"
+        ));
     }
 }

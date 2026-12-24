@@ -207,15 +207,15 @@ fn cmd_pack_manifest(args: &[String]) -> UpdateResult<()> {
             "--release-notes-file" => {
                 let raw = next_value(args, &mut i, flag)?;
                 let path = PathBuf::from(validate_non_empty_value(raw, flag)?);
-                validate_input_file_size(
+                let bytes = read_bounded_bytes(
                     &path,
                     unbound_updater_core::manifest::MAX_RELEASE_NOTES_BYTES as u64,
                     flag,
                     false,
                 )?;
-                let content = std::fs::read_to_string(&path).map_err(|err| {
+                let content = String::from_utf8(bytes).map_err(|err| {
                     UpdateError::InvalidManifest(format!(
-                        "failed to read --release-notes-file `{}`: {err}",
+                        "--release-notes-file `{}` is not valid UTF-8: {err}",
                         path.display()
                     ))
                 })?;

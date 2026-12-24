@@ -14,12 +14,20 @@ use crate::error::{UpdateError, UpdateResult};
 
 /// ZIP End of Central Directory 签名（小端 `0x06054b50`）。
 const ZIP_EOCD_SIG: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
+/// ZIP64 End of Central Directory Locator 签名（小端 `0x07064b50`）。
+const ZIP64_EOCD_LOCATOR_SIG: [u8; 4] = [0x50, 0x4b, 0x06, 0x07];
 /// ZIP Central Directory File Header 签名（小端 `0x02014b50`）。
 const ZIP_CD_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
 /// ZIP EOCD 最小固定长度（22 字节）与最大注释长度（65535 字节）之和。
 const ZIP_EOCD_MAX_SEARCH_BYTES: u64 = 22 + 65_535;
 /// ZIP Central Directory 预检上限（32 MiB），防止恶意畸形头触发内存耗尽。
 const ZIP_MAX_CD_BYTES: u64 = 32 * 1024 * 1024;
+/// 归档预检与落盘审计允许的最大条目数上限，防止超多条目引发内存或句柄耗尽。
+const MAX_ARCHIVE_ENTRIES: usize = 65_536;
+/// ZIP 预检允许的累计解压体积硬上限（2 GiB），提前阻断 Zip Bomb。
+const MAX_ARCHIVE_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// 解压目录树审计允许的最大嵌套深度，防止极端深目录触发递归栈溢出。
+const MAX_EXTRACTED_TREE_DEPTH: usize = 64;
 
 /// 常见发布资产归档格式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,10 +68,36 @@ fn has_windows_drive_prefix(s: &str) -> bool {
     bytes.len() >= 2 && bytes[1] == b':'
 }
 
-/// 校验归档或清单中的相对路径是否安全（禁止空路径、控制字符、绝对路径、盘符前缀及 `..` 目录穿越）。
+/// 检查单个路径段是否命中 Windows 保留设备名（如 `CON`、`NUL.txt`、`COM1`、`LPT9`）
+/// 或包含会被 Win32 静默剥离的尾部点号/空格。
+#[inline]
+fn is_unsafe_windows_segment(segment: &str) -> bool {
+    if segment.ends_with('.') || segment.ends_with(' ') {
+        return true;
+    }
+    let stem = segment.split('.').next().unwrap_or(segment);
+    let len = stem.len();
+    if !(3..=4).contains(&len) || !stem.is_ascii() {
+        return false;
+    }
+    if len == 3 {
+        stem.eq_ignore_ascii_case("CON")
+            || stem.eq_ignore_ascii_case("PRN")
+            || stem.eq_ignore_ascii_case("AUX")
+            || stem.eq_ignore_ascii_case("NUL")
+    } else {
+        let bytes = stem.as_bytes();
+        let last = bytes[3];
+        matches!(last, b'1'..=b'9')
+            && (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
+    }
+}
+
+/// 校验归档或清单中的相对路径是否安全（禁止空路径、控制字符、绝对路径、盘符前缀、
+/// Windows 保留设备名及 `..` 目录穿越）。
 #[must_use]
 pub fn is_safe_relative_path(raw: &str) -> bool {
-    if has_control_chars(raw) {
+    if has_control_chars(raw) || raw.ends_with(' ') {
         return false;
     }
     let trimmed = raw.trim();
@@ -84,7 +118,7 @@ pub fn sanitize_relative_path(path: &Path) -> Option<PathBuf> {
     for component in path.components() {
         match component {
             Component::Normal(part) => {
-                // 兼容在非 Windows 平台上检测 Windows 盘符风格前缀（如 `C:\evil`）与控制字符
+                // 兼容在非 Windows 平台上检测 Windows 盘符风格前缀（如 `C:\evil`）、保留设备名与控制字符
                 let part_str = part.to_string_lossy();
                 if has_control_chars(&part_str) || has_windows_drive_prefix(&part_str) {
                     return None;
@@ -94,12 +128,18 @@ pub fn sanitize_relative_path(path: &Path) -> Option<PathBuf> {
                         if sub.is_empty() || sub == "." {
                             continue;
                         }
-                        if sub == ".." || has_windows_drive_prefix(sub) {
+                        if sub == ".."
+                            || has_windows_drive_prefix(sub)
+                            || is_unsafe_windows_segment(sub)
+                        {
                             return None;
                         }
                         out.push(sub);
                     }
                 } else {
+                    if is_unsafe_windows_segment(&part_str) {
+                        return None;
+                    }
                     out.push(part);
                 }
             }
@@ -135,15 +175,32 @@ fn validate_archive_entry_path(raw: &str) -> UpdateResult<()> {
 }
 
 /// 递归审计解压落盘目录树（使用 `symlink_metadata` 绝不跟随软链），
-/// 阻断任何符号链接、硬链之外的特殊设备文件或越界路径组件。
+/// 阻断任何符号链接、硬链之外的特殊设备文件、越界路径组件及超深/超多条目目录树。
 pub fn validate_extracted_tree(dest_dir: &Path) -> UpdateResult<()> {
-    validate_extracted_tree_recursive(dest_dir, dest_dir)
+    let mut entry_count = 0usize;
+    validate_extracted_tree_recursive(dest_dir, dest_dir, 0, &mut entry_count)
 }
 
-fn validate_extracted_tree_recursive(root: &Path, current: &Path) -> UpdateResult<()> {
+fn validate_extracted_tree_recursive(
+    root: &Path,
+    current: &Path,
+    depth: usize,
+    entry_count: &mut usize,
+) -> UpdateResult<()> {
+    if depth > MAX_EXTRACTED_TREE_DEPTH {
+        return Err(UpdateError::UnsafePath(format!(
+            "extracted archive directory depth exceeds maximum allowed {MAX_EXTRACTED_TREE_DEPTH}"
+        )));
+    }
     let entries = fs::read_dir(current)?;
     for entry in entries {
         let entry = entry?;
+        *entry_count = entry_count.saturating_add(1);
+        if *entry_count > MAX_ARCHIVE_ENTRIES {
+            return Err(UpdateError::Extract(format!(
+                "extracted archive exceeds maximum allowed entry count ({MAX_ARCHIVE_ENTRIES})"
+            )));
+        }
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)?;
         let file_type = meta.file_type();
@@ -163,17 +220,39 @@ fn validate_extracted_tree_recursive(root: &Path, current: &Path) -> UpdateResul
         }
 
         if file_type.is_dir() {
-            validate_extracted_tree_recursive(root, &path)?;
+            validate_extracted_tree_recursive(root, &path, depth + 1, entry_count)?;
         }
+    }
+    Ok(())
+}
+
+/// 防止相对路径以 `-` 开头时被外部 CLI 工具误解析为命令行选项。
+fn safe_cli_path(path: &Path) -> PathBuf {
+    if path.is_relative() && path.to_str().is_some_and(|raw| raw.starts_with('-')) {
+        Path::new(".").join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// 校验归档文件自身必须为非符号链接的普通文件，阻断符号链接重定向读取。
+fn ensure_regular_non_symlink_archive(archive_path: &Path) -> UpdateResult<()> {
+    let meta = fs::symlink_metadata(archive_path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(UpdateError::UnsafePath(format!(
+            "archive path must be a regular non-symlink file: {}",
+            archive_path.display()
+        )));
     }
     Ok(())
 }
 
 /// 解压前通过 `tar -tzf` 与 `tar -tvzf` 预检 `.tar.gz` / `.tgz` 归档中的路径与条目类型。
 fn preflight_validate_tar_gz(archive_path: &Path) -> UpdateResult<()> {
+    let safe_archive = safe_cli_path(archive_path);
     let list_out = Command::new("tar")
         .args(["-tzf"])
-        .arg(archive_path)
+        .arg(&safe_archive)
         .output()
         .map_err(|err| UpdateError::Extract(format!("failed to invoke `tar -tzf`: {err}")))?;
     if !list_out.status.success() {
@@ -183,10 +262,17 @@ fn preflight_validate_tar_gz(archive_path: &Path) -> UpdateResult<()> {
         )));
     }
     let list_text = String::from_utf8_lossy(&list_out.stdout);
+    let mut entry_count = 0usize;
     for line in list_text.lines() {
         let trimmed = line.trim_end_matches('\r');
         if trimmed.is_empty() {
             continue;
+        }
+        entry_count = entry_count.saturating_add(1);
+        if entry_count > MAX_ARCHIVE_ENTRIES {
+            return Err(UpdateError::Extract(format!(
+                "tar archive exceeds maximum allowed entry count ({MAX_ARCHIVE_ENTRIES})"
+            )));
         }
         validate_archive_entry_path(trimmed)?;
     }
@@ -194,7 +280,7 @@ fn preflight_validate_tar_gz(archive_path: &Path) -> UpdateResult<()> {
     // 预检条目类型：阻断符号链接（l）、硬链接（h）及设备/管道节点（b/c/p）
     let verbose_out = Command::new("tar")
         .args(["-tvzf"])
-        .arg(archive_path)
+        .arg(&safe_archive)
         .output()
         .map_err(|err| UpdateError::Extract(format!("failed to invoke `tar -tvzf`: {err}")))?;
     if !verbose_out.status.success() {
@@ -262,9 +348,23 @@ fn preflight_validate_zip(archive_path: &Path) -> UpdateResult<()> {
     let cd_size = u32::from_le_bytes([eocd[12], eocd[13], eocd[14], eocd[15]]);
     let cd_offset = u32::from_le_bytes([eocd[16], eocd[17], eocd[18], eocd[19]]);
 
-    // ZIP64 哨兵值交由解压后目录树审计兜底，避免误伤合法超大归档
+    // 仅当 EOCD 紧邻前方存在合法 ZIP64 EOCD Locator 签名时放行 ZIP64 哨兵值，
+    // 防止攻击者在普通小 ZIP 中伪造 u16::MAX / u32::MAX 哨兵以绕过预检。
     if total_entries == u16::MAX || cd_size == u32::MAX || cd_offset == u32::MAX {
-        return Ok(());
+        let has_zip64_locator =
+            eocd_idx >= 20 && tail[eocd_idx - 20..eocd_idx - 16] == ZIP64_EOCD_LOCATOR_SIG;
+        if has_zip64_locator {
+            return Ok(());
+        }
+        return Err(UpdateError::Extract(
+            "invalid zip archive: ZIP64 sentinel without valid ZIP64 EOCD locator".to_string(),
+        ));
+    }
+
+    if usize::from(total_entries) > MAX_ARCHIVE_ENTRIES {
+        return Err(UpdateError::Extract(format!(
+            "zip archive exceeds maximum allowed entry count ({total_entries} > {MAX_ARCHIVE_ENTRIES})"
+        )));
     }
 
     let cd_size_u64 = u64::from(cd_size);
@@ -284,6 +384,7 @@ fn preflight_validate_zip(archive_path: &Path) -> UpdateResult<()> {
     file.read_exact(&mut cd)?;
 
     let mut pos = 0usize;
+    let mut total_uncompressed: u64 = 0;
     for _ in 0..total_entries {
         if pos + 46 > cd.len() || cd[pos..pos + 4] != ZIP_CD_SIG {
             return Err(UpdateError::Extract(
@@ -291,6 +392,14 @@ fn preflight_validate_zip(archive_path: &Path) -> UpdateResult<()> {
             ));
         }
         let version_made_by = u16::from_le_bytes([cd[pos + 4], cd[pos + 5]]);
+        let uncompressed_size =
+            u32::from_le_bytes([cd[pos + 24], cd[pos + 25], cd[pos + 26], cd[pos + 27]]);
+        total_uncompressed = total_uncompressed.saturating_add(u64::from(uncompressed_size));
+        if total_uncompressed > MAX_ARCHIVE_UNCOMPRESSED_BYTES {
+            return Err(UpdateError::Extract(format!(
+                "zip archive total uncompressed size exceeds maximum allowed {MAX_ARCHIVE_UNCOMPRESSED_BYTES} bytes"
+            )));
+        }
         let name_len = u16::from_le_bytes([cd[pos + 28], cd[pos + 29]]) as usize;
         let extra_len = u16::from_le_bytes([cd[pos + 30], cd[pos + 31]]) as usize;
         let comment_len = u16::from_le_bytes([cd[pos + 32], cd[pos + 33]]) as usize;
@@ -353,44 +462,61 @@ pub trait ArchiveExtractor {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemArchiveExtractor;
 
+/// 可解压的受支持归档格式（已排除 `RawBinary`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtractableFormat {
+    TarGz,
+    Zip,
+}
+
 impl ArchiveExtractor for SystemArchiveExtractor {
     fn extract(&self, archive_path: &Path, dest_dir: &Path) -> UpdateResult<()> {
+        ensure_regular_non_symlink_archive(archive_path)?;
+
         let file_name = archive_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
-        let format = ArchiveFormat::from_asset_name(file_name);
-
-        // 1. 解压前预检：在触发系统解压进程前拦截目录穿越、软链与特殊节点
-        match format {
-            ArchiveFormat::TarGz => preflight_validate_tar_gz(archive_path)?,
-            ArchiveFormat::Zip => preflight_validate_zip(archive_path)?,
+        let format = match ArchiveFormat::from_asset_name(file_name) {
+            ArchiveFormat::TarGz => ExtractableFormat::TarGz,
+            ArchiveFormat::Zip => ExtractableFormat::Zip,
             ArchiveFormat::RawBinary => {
                 return Err(UpdateError::Extract(format!(
                     "cannot extract raw binary asset `{file_name}` as archive"
                 )));
             }
+        };
+
+        // 1. 解压前预检：在触发系统解压进程前拦截目录穿越、软链、Zip Bomb 与特殊节点
+        match format {
+            ExtractableFormat::TarGz => preflight_validate_tar_gz(archive_path)?,
+            ExtractableFormat::Zip => preflight_validate_zip(archive_path)?,
         }
 
         fs::create_dir_all(dest_dir)?;
+        let safe_archive = safe_cli_path(archive_path);
+        let safe_dest = safe_cli_path(dest_dir);
 
         let status = match format {
-            ArchiveFormat::TarGz => Command::new("tar")
+            ExtractableFormat::TarGz => Command::new("tar")
                 .args(["-xzf"])
-                .arg(archive_path)
+                .arg(&safe_archive)
                 .arg("-C")
-                .arg(dest_dir)
+                .arg(&safe_dest)
                 .status()
                 .map_err(|err| UpdateError::Extract(format!("failed to invoke `tar`: {err}")))?,
-            ArchiveFormat::Zip => {
+            ExtractableFormat::Zip => {
                 if cfg!(windows) {
-                    let archive = archive_path.display().to_string().replace('\'', "''");
-                    let dest = dest_dir.display().to_string().replace('\'', "''");
-                    let script = format!(
-                        "Expand-Archive -LiteralPath '{archive}' -DestinationPath '{dest}' -Force"
-                    );
+                    // 通过环境变量传递路径，彻底避免 PowerShell 单引号或 Unicode 智能引号转义注入
                     Command::new("powershell")
-                        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                        .args([
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-Command",
+                            "Expand-Archive -LiteralPath $env:UNBOUND_ARCHIVE_PATH -DestinationPath $env:UNBOUND_DEST_DIR -Force",
+                        ])
+                        .env("UNBOUND_ARCHIVE_PATH", archive_path)
+                        .env("UNBOUND_DEST_DIR", dest_dir)
                         .status()
                         .map_err(|err| {
                             UpdateError::Extract(format!("failed to invoke `powershell`: {err}"))
@@ -398,17 +524,17 @@ impl ArchiveExtractor for SystemArchiveExtractor {
                 } else {
                     match Command::new("unzip")
                         .args(["-oq"])
-                        .arg(archive_path)
+                        .arg(&safe_archive)
                         .arg("-d")
-                        .arg(dest_dir)
+                        .arg(&safe_dest)
                         .status()
                     {
                         Ok(status) => status,
                         Err(_) => Command::new("tar")
                             .args(["-xf"])
-                            .arg(archive_path)
+                            .arg(&safe_archive)
                             .arg("-C")
-                            .arg(dest_dir)
+                            .arg(&safe_dest)
                             .status()
                             .map_err(|err| {
                                 UpdateError::Extract(format!(
@@ -418,7 +544,6 @@ impl ArchiveExtractor for SystemArchiveExtractor {
                     }
                 }
             }
-            ArchiveFormat::RawBinary => unreachable!("raw binary rejected before extraction"),
         };
 
         if !status.success() {
@@ -678,6 +803,123 @@ mod tests {
         assert!(
             matches!(err, UpdateError::UnsafePath(_)),
             "expected UnsafePath from tree audit, got {err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn path_validation_rejects_windows_reserved_device_names_and_trailing_dots_or_spaces() {
+        for bad in [
+            "CON",
+            "con.txt",
+            "PRN",
+            "aux.dll",
+            "NUL",
+            "nul.exe",
+            "COM1",
+            "com9.bin",
+            "LPT1",
+            "lpt9.dat",
+            "sub/NUL.txt",
+            "dir\\COM3",
+            "bin/file.",
+            "bin/file ",
+            "sub./app.bin",
+        ] {
+            assert!(
+                !is_safe_relative_path(bad),
+                "expected `{bad}` to be rejected as unsafe path"
+            );
+        }
+
+        for good in [
+            "console.exe",
+            "COM10.bin",
+            "null.txt",
+            ".hidden",
+            "bin/app.v2.exe",
+            "assets/icon-1.png",
+        ] {
+            assert!(
+                is_safe_relative_path(good),
+                "expected `{good}` to be accepted as safe path"
+            );
+        }
+    }
+
+    #[test]
+    fn zip_preflight_rejects_forged_zip64_sentinel_and_uncompressed_bomb() {
+        let root = unique_temp_dir("zip_sentinel_bomb");
+
+        // 1. 伪造 ZIP64 哨兵（无 ZIP64 EOCD Locator）必须被拒绝，防止绕过预检
+        let mut forged = build_minimal_zip(&[("ok.txt", b"hello", 3 << 8, 0o100_644 << 16)]);
+        let eocd_start = forged.len() - 22;
+        forged[eocd_start + 12..eocd_start + 16].copy_from_slice(&u32::MAX.to_le_bytes());
+        let forged_zip = root.join("forged_zip64.zip");
+        fs::write(&forged_zip, forged).unwrap();
+        let err = SystemArchiveExtractor
+            .extract(&forged_zip, &root.join("out_forged"))
+            .unwrap_err();
+        assert!(
+            matches!(err, UpdateError::Extract(ref msg) if msg.contains("ZIP64 sentinel")),
+            "expected Extract error for forged ZIP64 sentinel, got {err:?}"
+        );
+
+        // 2. 伪造超大未压缩体积（单条目声明 3 GiB，超过 2 GiB 上限）必须在解压前拦截
+        let mut bomb = build_minimal_zip(&[("bomb.bin", b"tiny", 3 << 8, 0o100_644 << 16)]);
+        // 定位 Central Directory 条目偏移（Local File Header = 30 + 8 + 4 = 42）
+        let cd_pos = 30 + "bomb.bin".len() + "tiny".len();
+        assert_eq!(&bomb[cd_pos..cd_pos + 4], &ZIP_CD_SIG);
+        let three_gib: u32 = 3 * 1024 * 1024 * 1024;
+        bomb[cd_pos + 24..cd_pos + 28].copy_from_slice(&three_gib.to_le_bytes());
+        let bomb_zip = root.join("bomb.zip");
+        fs::write(&bomb_zip, bomb).unwrap();
+        let err = SystemArchiveExtractor
+            .extract(&bomb_zip, &root.join("out_bomb"))
+            .unwrap_err();
+        assert!(
+            matches!(err, UpdateError::Extract(ref msg) if msg.contains("uncompressed size")),
+            "expected Extract error for zip bomb, got {err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_rejects_symlink_archive_path_and_deep_tree_depth() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_temp_dir("symlink_and_depth");
+        let real_zip = root.join("real.zip");
+        fs::write(
+            &real_zip,
+            build_minimal_zip(&[("ok.txt", b"ok", 3 << 8, 0o100_644 << 16)]),
+        )
+        .unwrap();
+        let link_zip = root.join("link.zip");
+        symlink(&real_zip, &link_zip).unwrap();
+
+        let err = SystemArchiveExtractor
+            .extract(&link_zip, &root.join("out_link"))
+            .unwrap_err();
+        assert!(
+            matches!(err, UpdateError::UnsafePath(_)),
+            "expected UnsafePath for symlink archive path, got {err:?}"
+        );
+
+        // 构造超过 MAX_EXTRACTED_TREE_DEPTH 的嵌套目录树
+        let deep_root = root.join("deep");
+        let mut cur = deep_root.clone();
+        for i in 0..=(MAX_EXTRACTED_TREE_DEPTH + 2) {
+            cur = cur.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&cur).unwrap();
+        let err = validate_extracted_tree(&deep_root).unwrap_err();
+        assert!(
+            matches!(err, UpdateError::UnsafePath(ref msg) if msg.contains("depth exceeds")),
+            "expected UnsafePath for excessive tree depth, got {err:?}"
         );
 
         let _ = fs::remove_dir_all(&root);

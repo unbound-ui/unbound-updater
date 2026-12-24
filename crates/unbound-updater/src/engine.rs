@@ -21,10 +21,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use unbound_updater_core::{
-    ArchiveExtractor, DEFAULT_MAX_OUTPUT_BYTES, ManifestSignatureVerifier, PlanAction,
-    ReleaseChannel, SemVer, SystemArchiveExtractor, UpdateError, UpdateManifest, UpdatePlan,
-    apply_delta, decompress_bytes, is_safe_relative_path, parse_github_releases_json, plan_update,
-    sha256_file, sha256_file_and_len, sha256_hex, verify_sha256,
+    ArchiveExtractor, ChecksumVerifier, DEFAULT_MAX_OUTPUT_BYTES, ManifestSignatureVerifier,
+    PlanAction, ReleaseChannel, SemVer, SystemArchiveExtractor, UpdateError, UpdateManifest,
+    UpdatePlan, apply_delta, decompress_bytes, is_safe_relative_path, parse_github_releases_json,
+    plan_update, sha256_file, sha256_file_and_len, sha256_hex, verify_sha256,
 };
 
 use crate::discovery::{
@@ -48,7 +48,9 @@ use crate::local_package::{
     LocalPackageStageReport, LocalPackageStageRequest, inspect_and_verify_local_package,
 };
 use crate::network::mirror::{MirrorHealthTracker, build_rewrite_candidates_with_health};
-use crate::network::profile::{ResolvedDownloadConcurrency, SharedNetworkProfile};
+use crate::network::profile::{
+    ResolvedDownloadConcurrency, SharedNetworkProfile, read_file_bounded_no_symlink,
+};
 use crate::network::transport::{
     DEFAULT_MIN_CHUNKED_BYTES, DownloadChunkCallback, FileDownloadResponse,
     GlobalConcurrencyBudget, HttpDownloadResponse, MAX_DOWNLOAD_CONNECTIONS, MirrorHttpClient,
@@ -308,6 +310,45 @@ pub fn version_downloads_dir(updates_dir: &Path, version: &str) -> PathBuf {
 #[must_use]
 pub fn version_staging_dir(updates_dir: &Path, version: &str) -> PathBuf {
     updates_dir.join("staging").join(version)
+}
+
+/// 从整包下载 URL 中提取安全单段归档文件名（剥离 `?query` / `#fragment`，拒绝目录穿越、
+/// 反斜杠、控制字符与 Windows 保留设备名；非法时回退默认安全名 `full-package.tar.gz`）。
+fn sanitize_full_package_archive_name(url: &str) -> &str {
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    let candidate = without_query.rsplit('/').next().unwrap_or("");
+    if !candidate.is_empty()
+        && !candidate.contains('\\')
+        && !candidate.contains('/')
+        && is_safe_relative_path(candidate)
+    {
+        candidate
+    } else {
+        "full-package.tar.gz"
+    }
+}
+
+/// 以不跟随符号链接的方式重建隔离暂存目录，防止符号链接劫持删改外部目录。
+fn recreate_clean_staging_dir(staging_dir: &Path) -> UpdaterResult<()> {
+    match fs::symlink_metadata(staging_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(UpdaterError::CoreUpdate(UpdateError::UnsafePath(format!(
+                    "refusing to clean symlink staging directory `{}`",
+                    staging_dir.display()
+                ))));
+            }
+            if meta.file_type().is_dir() {
+                fs::remove_dir_all(staging_dir)?;
+            } else {
+                fs::remove_file(staging_dir)?;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(UpdaterError::Io(err)),
+    }
+    fs::create_dir_all(staging_dir)?;
+    Ok(())
 }
 
 /// 增量下载体积与节省流量统计（供 UI 展示）。
@@ -1815,14 +1856,20 @@ impl UpdateCoordinator {
                                                 &dl_req,
                                                 Some(&mut chunk_cb),
                                             )?;
-                                            let patch_bytes = fs::read(&resp.dest_path)?;
+                                            let (patch_bytes, _, _) = read_file_bounded_no_symlink(
+                                                &resp.dest_path,
+                                                DEFAULT_MAX_OUTPUT_BYTES,
+                                            )?;
                                             verify_sha256(
                                                 &delta.patch_url,
                                                 &patch_bytes,
                                                 &delta.patch_sha256,
                                             )?;
                                             let local_path = req.app_dir.join(path);
-                                            let old_bytes = fs::read(&local_path)?;
+                                            let (old_bytes, _, _) = read_file_bounded_no_symlink(
+                                                &local_path,
+                                                DEFAULT_MAX_OUTPUT_BYTES,
+                                            )?;
                                             let reconstructed =
                                                 apply_delta(&old_bytes, &patch_bytes)?;
                                             verify_sha256(
@@ -1999,10 +2046,7 @@ impl UpdateCoordinator {
 
         // 仅在全部下载校验完成后重建隔离暂存目录（绝不影响 updates/downloads/<version>/）
         let staging_dir = version_staging_dir(&req.updates_dir, &manifest.version);
-        if staging_dir.exists() {
-            fs::remove_dir_all(&staging_dir)?;
-        }
-        fs::create_dir_all(&staging_dir)?;
+        recreate_clean_staging_dir(&staging_dir)?;
 
         let mut staged_entries = Vec::with_capacity(prepared_files.len());
         for (path, content, expected_sha, executable) in prepared_files {
@@ -2081,7 +2125,8 @@ impl UpdateCoordinator {
 
         let resp =
             fetcher.download_to_file_resumable(&file.archive_url, &dl_req, Some(&mut chunk_cb))?;
-        let raw_bytes = fs::read(&resp.dest_path)?;
+        let (raw_bytes, _, _) =
+            read_file_bounded_no_symlink(&resp.dest_path, DEFAULT_MAX_OUTPUT_BYTES)?;
         verify_sha256(&file.archive_url, &raw_bytes, &file.archive_sha256)?;
 
         let decoded = match file.compression.as_str() {
@@ -2126,12 +2171,7 @@ impl UpdateCoordinator {
             },
         );
 
-        let archive_name = fallback
-            .url
-            .rsplit('/')
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("full-package.tar.gz");
+        let archive_name = sanitize_full_package_archive_name(&fallback.url);
         let cached_archive_path = downloads_dir.join(archive_name);
         let fallback_concurrency = req.concurrency.unwrap_or_default();
         let fallback_max = fallback_concurrency.max_connections();
@@ -2192,8 +2232,15 @@ impl UpdateCoordinator {
                 target_version: fallback.target_version.clone(),
             },
         );
-        let archive_bytes = fs::read(&resp.dest_path)?;
-        verify_sha256(&fallback.url, &archive_bytes, &fallback.expected_sha256)?;
+        // 拒绝符号链接并采用 O(1) 固定内存流式 SHA-256 校验整包，消除大包整文件读入内存的 OOM 风险
+        let archive_meta = fs::symlink_metadata(&resp.dest_path)?;
+        if archive_meta.file_type().is_symlink() || !archive_meta.file_type().is_file() {
+            return Err(UpdaterError::CoreUpdate(UpdateError::UnsafePath(format!(
+                "refusing to verify symlink or non-regular full package `{}`",
+                resp.dest_path.display()
+            ))));
+        }
+        ChecksumVerifier::verify_file(&fallback.url, &resp.dest_path, &fallback.expected_sha256)?;
 
         self.set_phase_if_active(
             job_id,
@@ -2204,9 +2251,7 @@ impl UpdateCoordinator {
         );
 
         let staging_dir = version_staging_dir(&req.updates_dir, &fallback.target_version);
-        if staging_dir.exists() {
-            fs::remove_dir_all(&staging_dir)?;
-        }
+        recreate_clean_staging_dir(&staging_dir)?;
         let extract_dir = staging_dir.join("extracted");
         fs::create_dir_all(&extract_dir)?;
 
@@ -2348,10 +2393,7 @@ impl UpdateCoordinator {
             ));
 
             let staging_dir = version_staging_dir(&req.updates_dir, &verified.target_version);
-            if staging_dir.exists() {
-                fs::remove_dir_all(&staging_dir)?;
-            }
-            fs::create_dir_all(&staging_dir)?;
+            recreate_clean_staging_dir(&staging_dir)?;
 
             let mut staged_entries = Vec::with_capacity(verified.files.len());
             let mut staged_paths = Vec::with_capacity(verified.files.len());
@@ -4760,6 +4802,58 @@ mod tests {
             "expected UnsafePath when symlink exists in extracted dir, got {err:?}"
         );
         assert!(entries.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_full_package_archive_name_strips_query_and_blocks_unsafe_names() {
+        assert_eq!(
+            sanitize_full_package_archive_name(
+                "https://cdn.example.com/releases/app-v2.tar.gz?token=abc#frag"
+            ),
+            "app-v2.tar.gz"
+        );
+        assert_eq!(
+            sanitize_full_package_archive_name("https://cdn.example.com/releases/app.zip"),
+            "app.zip"
+        );
+        for bad in [
+            "https://cdn.example.com/..",
+            "https://cdn.example.com/CON.zip",
+            "https://cdn.example.com/sub\\..\\evil.zip",
+            "https://cdn.example.com/",
+        ] {
+            assert_eq!(
+                sanitize_full_package_archive_name(bad),
+                "full-package.tar.gz",
+                "expected safe fallback for `{bad}`"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recreate_clean_staging_dir_refuses_symlink_without_mutating_target() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "unbound_staging_symlink_guard_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let target = root.join("precious");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("keep.txt"), b"keep").unwrap();
+        let staging_link = root.join("staging_v1");
+        symlink(&target, &staging_link).unwrap();
+
+        let err = recreate_clean_staging_dir(&staging_link).unwrap_err();
+        assert!(
+            matches!(err, UpdaterError::CoreUpdate(UpdateError::UnsafePath(_))),
+            "expected UnsafePath for symlink staging dir, got {err:?}"
+        );
+        assert_eq!(fs::read(target.join("keep.txt")).unwrap(), b"keep");
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -8,13 +8,14 @@
 //! - 供 CLI 与 CI 发布流水线复用的 `pack_manifest` 打包与 `verify_manifest_assets` 校验实现。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::archive::{is_safe_relative_path, sanitize_relative_path};
-use crate::checksum::{ChecksumVerifier, sha256_file, sha256_hex};
+use crate::checksum::{ChecksumVerifier, sha256_file, sha256_file_and_len, sha256_hex};
 use crate::delta::{
     DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_PATCH_THRESHOLD, DELTA_ALGORITHM_V1, apply_delta,
     compress_bytes, decompress_bytes, generate_delta_with_threshold,
@@ -1005,6 +1006,38 @@ fn execute_staged_plan<S: ReleaseSource>(
     })
 }
 
+/// 以不跟随符号链接且严格受限于 `max_bytes` 的方式读取本地普通文件，防止符号链接劫持与 OOM。
+fn read_regular_file_bounded(path: &Path, max_bytes: usize, label: &str) -> UpdateResult<Vec<u8>> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(UpdateError::UnsafePath(format!(
+            "refusing to read symlink or non-regular {label}: `{}`",
+            path.display()
+        )));
+    }
+    let file_len = meta.len();
+    if file_len > max_bytes as u64 {
+        return Err(UpdateError::InvalidManifest(format!(
+            "{label} `{}` size {file_len} exceeds maximum allowed {max_bytes} bytes",
+            path.display()
+        )));
+    }
+    let file = File::open(path)?;
+    let initial_cap = usize::try_from(file_len)
+        .unwrap_or(max_bytes)
+        .min(max_bytes);
+    let mut buf = Vec::with_capacity(initial_cap);
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(UpdateError::InvalidManifest(format!(
+            "{label} `{}` grew beyond maximum allowed {max_bytes} bytes while reading",
+            path.display()
+        )));
+    }
+    Ok(buf)
+}
+
 fn try_reconstruct_via_delta<S: ReleaseSource>(
     source: &S,
     local_path: &Path,
@@ -1017,7 +1050,8 @@ fn try_reconstruct_via_delta<S: ReleaseSource>(
             delta.algorithm
         )));
     }
-    let old_bytes = fs::read(local_path)?;
+    let old_bytes =
+        read_regular_file_bounded(local_path, DEFAULT_MAX_OUTPUT_BYTES, "local baseline file")?;
     ChecksumVerifier::verify_bytes(&delta.target_path, &old_bytes, &delta.from_sha256)?;
     let patch_bytes = source.download_bytes(&delta.patch_url)?;
     ChecksumVerifier::verify_bytes(&delta.patch_url, &patch_bytes, &delta.patch_sha256)?;
@@ -1128,6 +1162,13 @@ pub struct PackManifestReport {
     pub removed_files: usize,
 }
 
+/// `pack_manifest` 支持的单文件压缩模式（提前解析以消除运行时分支兜底）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackCompression {
+    None,
+    Lz,
+}
+
 /// 扫描应用目录并结合历史清单/基线目录生成增量清单、单文件资产与滑动窗口差分补丁。
 pub fn pack_manifest(opts: &PackManifestOptions) -> UpdateResult<PackManifestReport> {
     SemVer::parse(&opts.version)?;
@@ -1142,12 +1183,15 @@ pub fn pack_manifest(opts: &PackManifestOptions) -> UpdateResult<PackManifestRep
             "asset_base_url must not be empty",
         )));
     }
-    if !matches!(opts.compression.as_str(), "none" | "lz") {
-        return Err(UpdateError::InvalidManifest(format!(
-            "unsupported compression `{}` (expected `none` or `lz`)",
-            opts.compression
-        )));
-    }
+    let pack_compression = match opts.compression.as_str() {
+        "none" => PackCompression::None,
+        "lz" => PackCompression::Lz,
+        other => {
+            return Err(UpdateError::InvalidManifest(format!(
+                "unsupported compression `{other}` (expected `none` or `lz`)"
+            )));
+        }
+    };
 
     fs::create_dir_all(&opts.out_dir)?;
     if let Some(parent) = opts.out_manifest.parent()
@@ -1156,10 +1200,17 @@ pub fn pack_manifest(opts: &PackManifestOptions) -> UpdateResult<PackManifestRep
         fs::create_dir_all(parent)?;
     }
 
-    // 1. 加载并按语义化版本降序排列全部历史清单
-    let mut prev_manifests = Vec::new();
+    // 1. 加载并按语义化版本降序排列全部历史清单（拒绝软链并强制体积上限）
+    let mut prev_manifests = Vec::with_capacity(opts.prev_manifests.len());
     for path in &opts.prev_manifests {
-        let raw = fs::read_to_string(path)?;
+        let raw_bytes =
+            read_regular_file_bounded(path, MAX_MANIFEST_JSON_BYTES, "previous manifest")?;
+        let raw = String::from_utf8(raw_bytes).map_err(|err| {
+            UpdateError::InvalidManifest(format!(
+                "previous manifest `{}` is not valid UTF-8: {err}",
+                path.display()
+            ))
+        })?;
         let parsed = UpdateManifest::from_json(&raw)?;
         prev_manifests.push(parsed);
     }
@@ -1169,29 +1220,26 @@ pub fn pack_manifest(opts: &PackManifestOptions) -> UpdateResult<PackManifestRep
         vb.cmp(&va)
     });
 
-    // 构建不可变文件复用索引：(path, sha256, compression) -> 历史 ManifestFile
-    let mut reusable_by_key: BTreeMap<(String, String, String), ManifestFile> = BTreeMap::new();
+    // 构建不可变文件复用索引：按相对路径分桶，热路径查询零 String 克隆
+    let mut reusable_by_path: BTreeMap<&str, Vec<&ManifestFile>> = BTreeMap::new();
     for hist in &prev_manifests {
         for f in &hist.files {
-            reusable_by_key
-                .entry((
-                    f.path.clone(),
-                    f.sha256.to_ascii_lowercase(),
-                    f.compression.clone(),
-                ))
-                .or_insert_with(|| f.clone());
+            reusable_by_path.entry(f.path.as_str()).or_default().push(f);
         }
     }
 
-    // 构建历史基线文件内容索引：(path, sha256) -> 本地基线文件路径
-    let mut prev_file_index: BTreeMap<(String, String), PathBuf> = BTreeMap::new();
+    // 构建历史基线文件内容索引：按相对路径分桶，热路径查询零 String 克隆
+    let mut prev_file_index: BTreeMap<String, Vec<(String, PathBuf)>> = BTreeMap::new();
     for dir in &opts.prev_dirs {
         if !dir.is_dir() {
             continue;
         }
         for (rel, full_path) in collect_files_sorted(dir)? {
             let digest = sha256_file(&full_path)?;
-            prev_file_index.entry((rel, digest)).or_insert(full_path);
+            let bucket = prev_file_index.entry(rel).or_default();
+            if !bucket.iter().any(|(existing, _)| existing == &digest) {
+                bucket.push((digest, full_path));
+            }
         }
     }
 
@@ -1220,7 +1268,8 @@ pub fn pack_manifest(opts: &PackManifestOptions) -> UpdateResult<PackManifestRep
         let component = infer_component(rel_path);
         component_ids.insert(component.clone());
 
-        let raw_bytes = fs::read(full_path)?;
+        let raw_bytes =
+            read_regular_file_bounded(full_path, DEFAULT_MAX_OUTPUT_BYTES, "package source file")?;
         let sha256 = sha256_hex(&raw_bytes);
         let size = raw_bytes.len() as u64;
         let executable = is_executable_file(full_path);
@@ -1228,37 +1277,55 @@ pub fn pack_manifest(opts: &PackManifestOptions) -> UpdateResult<PackManifestRep
         let is_immutable =
             immutable_set.contains(component.as_str()) || immutable_set.contains(rel_path.as_str());
 
-        let (archive_url, archive_sha256, archive_size, compression, reused) = if is_immutable
-            && let Some(prev) =
-                reusable_by_key.get(&(rel_path.clone(), sha256.clone(), opts.compression.clone()))
-        {
-            reused_files += 1;
-            (
-                prev.archive_url.clone(),
-                prev.archive_sha256.clone(),
-                prev.archive_size,
-                prev.compression.clone(),
-                true,
-            )
+        let reused_prev = if is_immutable {
+            reusable_by_path.get(rel_path.as_str()).and_then(|entries| {
+                entries.iter().copied().find(|prev| {
+                    prev.compression == opts.compression
+                        && prev.sha256.eq_ignore_ascii_case(&sha256)
+                })
+            })
         } else {
-            let archive_bytes = match opts.compression.as_str() {
-                "none" => raw_bytes.clone(),
-                "lz" => compress_bytes(&raw_bytes),
-                _ => unreachable!("validated above"),
-            };
-            let archive_sha = sha256_hex(&archive_bytes);
-            let archive_sz = archive_bytes.len() as u64;
-            let asset_name = make_file_asset_name(rel_path, &archive_sha, &opts.compression);
-            fs::write(opts.out_dir.join(&asset_name), &archive_bytes)?;
-            emitted_files += 1;
-            (
-                format!("{base_url}/{asset_name}"),
-                archive_sha,
-                archive_sz,
-                opts.compression.clone(),
-                false,
-            )
+            None
         };
+
+        let (archive_url, archive_sha256, archive_size, compression, reused) =
+            if let Some(prev) = reused_prev {
+                reused_files += 1;
+                (
+                    prev.archive_url.clone(),
+                    prev.archive_sha256.clone(),
+                    prev.archive_size,
+                    prev.compression.clone(),
+                    true,
+                )
+            } else {
+                // `none` 压缩模式直接复用原始字节与已计算摘要，消除整文件克隆与二次 SHA-256 计算
+                let (archive_sha, archive_sz) = match pack_compression {
+                    PackCompression::None => {
+                        let asset_name = make_file_asset_name(rel_path, &sha256, &opts.compression);
+                        fs::write(opts.out_dir.join(&asset_name), &raw_bytes)?;
+                        (sha256.clone(), size)
+                    }
+                    PackCompression::Lz => {
+                        let archive_bytes = compress_bytes(&raw_bytes);
+                        let archive_sha = sha256_hex(&archive_bytes);
+                        let archive_sz = archive_bytes.len() as u64;
+                        let asset_name =
+                            make_file_asset_name(rel_path, &archive_sha, &opts.compression);
+                        fs::write(opts.out_dir.join(&asset_name), &archive_bytes)?;
+                        (archive_sha, archive_sz)
+                    }
+                };
+                let asset_name = make_file_asset_name(rel_path, &archive_sha, &opts.compression);
+                emitted_files += 1;
+                (
+                    format!("{base_url}/{asset_name}"),
+                    archive_sha,
+                    archive_sz,
+                    opts.compression.clone(),
+                    false,
+                )
+            };
 
         files.push(ManifestFile {
             path: rel_path.clone(),
@@ -1292,10 +1359,15 @@ pub fn pack_manifest(opts: &PackManifestOptions) -> UpdateResult<PackManifestRep
             if from_sha == sha256 || !seen_from_hashes.insert(from_sha.clone()) {
                 continue;
             }
-            let Some(old_path) = prev_file_index.get(&(rel_path.clone(), from_sha.clone())) else {
+            let Some(old_path) = prev_file_index
+                .get(rel_path.as_str())
+                .and_then(|bucket| bucket.iter().find(|(d, _)| d == &from_sha))
+                .map(|(_, path)| path)
+            else {
                 continue;
             };
-            let old_bytes = fs::read(old_path)?;
+            let old_bytes =
+                read_regular_file_bounded(old_path, DEFAULT_MAX_OUTPUT_BYTES, "baseline file")?;
             match generate_delta_with_threshold(
                 &old_bytes,
                 &raw_bytes,
@@ -1384,6 +1456,8 @@ pub fn pack_manifest(opts: &PackManifestOptions) -> UpdateResult<PackManifestRep
 }
 
 /// 校验清单及 `assets_dir` 中存在的对应资产文件的大小与 SHA-256 完整性，返回成功校验的资产数量。
+///
+/// 采用 O(1) 固定内存流式哈希并严格拒绝符号链接资产与越界文件名。
 pub fn verify_manifest_assets(manifest: &UpdateManifest, assets_dir: &Path) -> UpdateResult<usize> {
     manifest.validate()?;
     let mut verified = 0usize;
@@ -1391,16 +1465,13 @@ pub fn verify_manifest_assets(manifest: &UpdateManifest, assets_dir: &Path) -> U
     for file in &manifest.files {
         if let Some(asset_name) = extract_url_basename(&file.archive_url) {
             let candidate = assets_dir.join(asset_name);
-            if candidate.is_file() {
-                let bytes = fs::read(&candidate)?;
-                if bytes.len() as u64 != file.archive_size {
-                    return Err(UpdateError::InvalidManifest(format!(
-                        "asset size mismatch for `{asset_name}`: expected {}, actual {}",
-                        file.archive_size,
-                        bytes.len()
-                    )));
-                }
-                ChecksumVerifier::verify_bytes(asset_name, &bytes, &file.archive_sha256)?;
+            if verify_single_asset_streaming(
+                &candidate,
+                asset_name,
+                file.archive_size,
+                &file.archive_sha256,
+                "asset",
+            )? {
                 verified += 1;
             }
         }
@@ -1409,22 +1480,57 @@ pub fn verify_manifest_assets(manifest: &UpdateManifest, assets_dir: &Path) -> U
     for delta in &manifest.deltas {
         if let Some(asset_name) = extract_url_basename(&delta.patch_url) {
             let candidate = assets_dir.join(asset_name);
-            if candidate.is_file() {
-                let bytes = fs::read(&candidate)?;
-                if bytes.len() as u64 != delta.patch_size {
-                    return Err(UpdateError::InvalidManifest(format!(
-                        "patch size mismatch for `{asset_name}`: expected {}, actual {}",
-                        delta.patch_size,
-                        bytes.len()
-                    )));
-                }
-                ChecksumVerifier::verify_bytes(asset_name, &bytes, &delta.patch_sha256)?;
+            if verify_single_asset_streaming(
+                &candidate,
+                asset_name,
+                delta.patch_size,
+                &delta.patch_sha256,
+                "patch",
+            )? {
                 verified += 1;
             }
         }
     }
 
     Ok(verified)
+}
+
+/// 以流式零整文件分配方式校验单个资产文件（若不存在返回 `Ok(false)`；若为符号链接直接拒绝）。
+fn verify_single_asset_streaming(
+    candidate: &Path,
+    asset_name: &str,
+    expected_size: u64,
+    expected_sha256: &str,
+    kind_label: &str,
+) -> UpdateResult<bool> {
+    let meta = match fs::symlink_metadata(candidate) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(UpdateError::UnsafePath(format!(
+            "refusing to verify symlink {kind_label} `{asset_name}`"
+        )));
+    }
+    if !meta.file_type().is_file() {
+        return Ok(false);
+    }
+    let (actual_sha, actual_len) = sha256_file_and_len(candidate)?;
+    if actual_len != expected_size {
+        return Err(UpdateError::InvalidManifest(format!(
+            "{kind_label} size mismatch for `{asset_name}`: expected {expected_size}, actual {actual_len}"
+        )));
+    }
+    let expected = expected_sha256.trim().to_ascii_lowercase();
+    if actual_sha != expected {
+        return Err(UpdateError::ChecksumMismatch {
+            asset: asset_name.to_string(),
+            expected,
+            actual: actual_sha,
+        });
+    }
+    Ok(true)
 }
 
 fn validate_manifest_path(raw: &str) -> UpdateResult<String> {
@@ -1581,7 +1687,11 @@ fn make_delta_asset_name(rel_path: &str, from_sha: &str, target_sha: &str) -> St
 fn extract_url_basename(url: &str) -> Option<&str> {
     let clean = url.split(['?', '#']).next().unwrap_or(url);
     let name = clean.rsplit('/').next()?;
-    if name.is_empty() { None } else { Some(name) }
+    if name.is_empty() || name.contains('\\') || !is_safe_relative_path(name) {
+        None
+    } else {
+        Some(name)
+    }
 }
 
 /// 使用标准库 `SystemTime` 生成零依赖 RFC 3339 UTC 时间戳（Howard Hinnant 历法转换算法）。
@@ -1808,5 +1918,87 @@ mod tests {
             matches!(&err, UpdateError::InvalidManifest(msg) if msg.contains("delta count for `bin/app` exceeds safety limit")),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[test]
+    fn extract_url_basename_rejects_traversal_and_reserved_names() {
+        assert_eq!(
+            extract_url_basename("https://example.com/releases/app.bin?sig=abc#top"),
+            Some("app.bin")
+        );
+        assert_eq!(extract_url_basename("https://example.com/.."), None);
+        assert_eq!(extract_url_basename("https://example.com/CON.txt"), None);
+        assert_eq!(
+            extract_url_basename("https://example.com/sub\\..\\evil"),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_manifest_assets_uses_streaming_check_and_rejects_symlink_asset() {
+        use std::os::unix::fs::symlink;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "unbound_manifest_verify_stream_{}_{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let payload = b"streaming-verified-asset-payload";
+        let digest = sha256_hex(payload);
+        let asset_name = "app-v1.bin";
+        let asset_path = root.join(asset_name);
+        fs::write(&asset_path, payload).unwrap();
+
+        let manifest = UpdateManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            version: String::from("1.0.0"),
+            channel: String::from("stable"),
+            platform: String::from("linux-x64"),
+            published_at: String::from("2026-12-24T00:00:00Z"),
+            full_package: None,
+            components: vec![ComponentSpec {
+                id: String::from("bin"),
+                immutable: false,
+            }],
+            files: vec![ManifestFile {
+                path: String::from("bin/app"),
+                sha256: digest.clone(),
+                size: payload.len() as u64,
+                executable: true,
+                component: String::from("bin"),
+                archive_url: format!("https://example.com/{asset_name}"),
+                archive_sha256: digest,
+                archive_size: payload.len() as u64,
+                compression: String::from("none"),
+            }],
+            deltas: Vec::new(),
+            removed_files: Vec::new(),
+            min_launcher_version: None,
+            release_notes: None,
+            signature_ed25519_hex: None,
+        };
+
+        assert_eq!(verify_manifest_assets(&manifest, &root).unwrap(), 1);
+
+        // 将资产替换为符号链接后必须被拒绝
+        let outside = root.join("outside.bin");
+        fs::write(&outside, payload).unwrap();
+        fs::remove_file(&asset_path).unwrap();
+        symlink(&outside, &asset_path).unwrap();
+
+        let err = verify_manifest_assets(&manifest, &root).unwrap_err();
+        assert!(
+            matches!(err, UpdateError::UnsafePath(_)),
+            "expected UnsafePath for symlink asset, got {err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
