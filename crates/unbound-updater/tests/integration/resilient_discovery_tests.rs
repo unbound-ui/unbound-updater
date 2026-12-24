@@ -123,6 +123,7 @@ fn make_signed_manifest_json(
         deltas: Vec::new(),
         removed_files: Vec::new(),
         min_launcher_version: None,
+        release_notes: None,
         signature_ed25519_hex: None,
     };
     let payload = manifest.canonical_signing_bytes();
@@ -756,6 +757,7 @@ fn manifest_sha256_mismatch_fails_closed_without_full_package_fallback() {
             source: DiscoverySource::ChannelIndex,
             index_sequence: Some(42),
             manifest_sha256: Some("d".repeat(64)),
+            release_notes: None,
         })),
         manifest_bytes: manifest_json.into_bytes(),
         fallback_hits: Arc::clone(&fallback_hits),
@@ -913,6 +915,7 @@ fn unsigned_stable_discovery_succeeds_via_latest_manifest_when_api_fails() {
         deltas: Vec::new(),
         removed_files: Vec::new(),
         min_launcher_version: None,
+        release_notes: None,
         signature_ed25519_hex: None,
     };
     let latest_url = spawn_single_response_server(
@@ -974,6 +977,7 @@ fn stable_discovery_races_latest_manifest_and_api_concurrently() {
         deltas: Vec::new(),
         removed_files: Vec::new(),
         min_launcher_version: None,
+        release_notes: None,
         signature_ed25519_hex: None,
     };
 
@@ -1090,6 +1094,7 @@ fn signed_stable_discovery_rejects_unsigned_latest_manifest_fail_closed() {
         deltas: Vec::new(),
         removed_files: Vec::new(),
         min_launcher_version: None,
+        release_notes: None,
         signature_ed25519_hex: None,
     };
 

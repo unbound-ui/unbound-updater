@@ -37,6 +37,9 @@ pub const MAX_MANIFEST_FILES: usize = 16_384;
 /// 单个目标文件允许关联的最大差分补丁数量（覆盖滑动窗口历史版本）。
 pub const MAX_DELTAS_PER_FILE: usize = 64;
 
+/// 单个清单允许携带的发布说明最大字节数（64 KiB，防恶意超大文本）。
+pub const MAX_RELEASE_NOTES_BYTES: usize = 64 * 1024;
+
 static DELTA_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 全量兜底包元信息。
@@ -130,6 +133,8 @@ pub struct UpdateManifest {
     pub removed_files: Vec<String>,
     /// 可选最低兼容启动器语义化版本号（双轨更新兼容门禁，缺省为 `None`）。
     pub min_launcher_version: Option<String>,
+    /// 可选版本发布说明（Markdown 或纯文本，供启动器展示更新日志）。
+    pub release_notes: Option<String>,
     /// 可选 Ed25519 十六进制签名（128 位十六进制字符串，对应 64 字节签名）。
     pub signature_ed25519_hex: Option<String>,
 }
@@ -293,6 +298,8 @@ impl UpdateManifest {
         }
 
         let min_launcher_version = optional_string(&map, "min_launcher_version")?;
+        let release_notes =
+            optional_string(&map, "release_notes")?.filter(|notes| !notes.trim().is_empty());
         let signature_ed25519_hex = optional_string(&map, "signature_ed25519_hex")?;
 
         let manifest = Self {
@@ -307,6 +314,7 @@ impl UpdateManifest {
             deltas,
             removed_files,
             min_launcher_version,
+            release_notes,
             signature_ed25519_hex,
         };
         manifest.validate()?;
@@ -460,6 +468,15 @@ impl UpdateManifest {
             SemVer::parse(min_launcher).map_err(|err| {
                 UpdateError::InvalidManifest(format!("invalid min_launcher_version: {err}"))
             })?;
+        }
+
+        if let Some(notes) = &self.release_notes
+            && notes.len() > MAX_RELEASE_NOTES_BYTES
+        {
+            return Err(UpdateError::InvalidManifest(format!(
+                "manifest release_notes length {} exceeds safety limit {MAX_RELEASE_NOTES_BYTES}",
+                notes.len()
+            )));
         }
 
         if let Some(sig) = &self.signature_ed25519_hex {
@@ -631,6 +648,15 @@ impl UpdateManifest {
             root.push((
                 String::from("min_launcher_version"),
                 JsonValue::String(min_launcher.clone()),
+            ));
+        }
+
+        if let Some(notes) = &self.release_notes
+            && !notes.trim().is_empty()
+        {
+            root.push((
+                String::from("release_notes"),
+                JsonValue::String(notes.clone()),
             ));
         }
 
@@ -1051,6 +1077,8 @@ pub struct PackManifestOptions {
     pub full_package: Option<FullPackage>,
     /// 可选最低兼容启动器语义化版本号（写入 `UpdateManifest.min_launcher_version`）。
     pub min_launcher_version: Option<String>,
+    /// 可选版本发布说明（写入 `UpdateManifest.release_notes`）。
+    pub release_notes: Option<String>,
     /// 生成的单文件归档与差分补丁输出目录。
     pub out_dir: PathBuf,
     /// 生成的 `update-manifest.json` 输出路径。
@@ -1074,6 +1102,7 @@ impl Default for PackManifestOptions {
             compression: String::from("none"),
             full_package: None,
             min_launcher_version: None,
+            release_notes: None,
             out_dir: PathBuf::new(),
             out_manifest: PathBuf::new(),
         }
@@ -1333,6 +1362,10 @@ pub fn pack_manifest(opts: &PackManifestOptions) -> UpdateResult<PackManifestRep
         deltas,
         removed_files: removed_files.clone(),
         min_launcher_version: opts.min_launcher_version.clone(),
+        release_notes: opts
+            .release_notes
+            .clone()
+            .filter(|notes| !notes.trim().is_empty()),
         signature_ed25519_hex: None,
     };
     manifest.validate()?;
@@ -1625,6 +1658,8 @@ mod tests {
             files,
             deltas,
             removed_files: Vec::new(),
+            min_launcher_version: None,
+            release_notes: None,
             signature_ed25519_hex: None,
         }
     }

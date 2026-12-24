@@ -339,6 +339,8 @@ pub struct DiscoveredRelease {
     pub index_sequence: Option<u64>,
     /// 若来自静态通道索引且声明了清单摘要，记录预期 SHA-256。
     pub manifest_sha256: Option<String>,
+    /// 可选版本发布说明（来自 GitHub Release `body` 或清单 `release_notes`）。
+    pub release_notes: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -371,6 +373,8 @@ struct PersistedReleaseMetadata {
     download_base_url: String,
     #[serde(default)]
     assets: Vec<PersistedReleaseAsset>,
+    #[serde(default)]
+    release_notes: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -405,6 +409,7 @@ impl PersistedReleaseMetadata {
                     size: a.size,
                 })
                 .collect(),
+            release_notes: meta.release_notes.clone(),
         }
     }
 
@@ -422,6 +427,7 @@ impl PersistedReleaseMetadata {
                 .into_iter()
                 .map(|a| ReleaseAsset::new(a.name, a.browser_download_url, a.size))
                 .collect(),
+            release_notes: self.release_notes.filter(|notes| !notes.trim().is_empty()),
         })
     }
 }
@@ -710,6 +716,7 @@ pub fn select_ready_release_for_platform(
         source: DiscoverySource::GitHubApi,
         index_sequence: None,
         manifest_sha256: None,
+        release_notes: selected.release_notes.clone(),
     }))
 }
 
@@ -1450,6 +1457,7 @@ fn resolve_discovered_from_channel_index(
         source: DiscoverySource::ChannelIndex,
         index_sequence: Some(index.sequence),
         manifest_sha256: asset.manifest_sha256.clone(),
+        release_notes: None,
     }))
 }
 
@@ -1734,6 +1742,7 @@ fn fetch_and_verify_latest_platform_manifest(
         source: DiscoverySource::LatestPlatformManifest,
         index_sequence: None,
         manifest_sha256: None,
+        release_notes: manifest.release_notes.clone(),
     }))
 }
 

@@ -653,6 +653,8 @@ pub struct UpdateCheckSummary {
     pub download_links: UpdateDownloadLinks,
     /// 可选最低薄启动器版本要求（来自清单 `min_launcher_version`）。
     pub min_launcher_version: Option<String>,
+    /// 可选版本发布说明（优先取清单 `release_notes`，缺省回退 GitHub Release `body`）。
+    pub release_notes: Option<String>,
 }
 
 /// 隔离暂存与延迟重启就绪报告。
@@ -1249,17 +1251,19 @@ impl UpdateCoordinator {
 
         let result = (|| -> UpdaterResult<UpdateCheckSummary> {
             ensure_not_paused_or_cancelled(&handle)?;
-            let (effective_req, expected_manifest_sha256) =
-                match resolve_request_via_discovery(fetcher, req, &handle) {
-                    Ok(Some(resolved)) => resolved,
-                    Ok(None) => return Ok(build_up_to_date_summary(req)),
-                    Err(err) => {
-                        if err.is_security_or_integrity_error() {
-                            self.invalidate_manifest_cache_for_request(req);
-                        }
-                        return Err(err);
+            let resolved_discovery = match resolve_request_via_discovery(fetcher, req, &handle) {
+                Ok(Some(resolved)) => resolved,
+                Ok(None) => return Ok(build_up_to_date_summary(req)),
+                Err(err) => {
+                    if err.is_security_or_integrity_error() {
+                        self.invalidate_manifest_cache_for_request(req);
                     }
-                };
+                    return Err(err);
+                }
+            };
+            let effective_req = resolved_discovery.request;
+            let expected_manifest_sha256 = resolved_discovery.expected_manifest_sha256;
+            let discovered_release_notes = resolved_discovery.release_notes;
             ensure_not_paused_or_cancelled(&handle)?;
             let manifest = match fetch_and_verify_manifest(
                 fetcher,
@@ -1322,6 +1326,7 @@ impl UpdateCoordinator {
                 install_capability,
                 download_links,
                 min_launcher_version: manifest.min_launcher_version,
+                release_notes: manifest.release_notes.or(discovered_release_notes),
             })
         })();
 
@@ -1421,30 +1426,31 @@ impl UpdateCoordinator {
 
         let run_full_discovery_and_stage = || -> UpdaterResult<StagedUpdateReport> {
             ensure_not_paused_or_cancelled(&handle)?;
-            let (effective_req, expected_manifest_sha256) =
-                match resolve_request_via_discovery(fetcher, req, &handle) {
-                    Ok(Some(resolved)) => resolved,
-                    Ok(None) => {
-                        if let Some(ref fallback) = req.full_package_fallback {
-                            return self.stage_from_full_package(
-                                fetcher, extractor, req, fallback, capability, &handle,
-                            );
-                        }
-                        return Err(UpdaterError::http_status(
-                            format!(
-                                "no asset-ready release found for platform `{}`",
-                                req.target_platform
-                            ),
-                            404,
-                        ));
+            let resolved_discovery = match resolve_request_via_discovery(fetcher, req, &handle) {
+                Ok(Some(resolved)) => resolved,
+                Ok(None) => {
+                    if let Some(ref fallback) = req.full_package_fallback {
+                        return self.stage_from_full_package(
+                            fetcher, extractor, req, fallback, capability, &handle,
+                        );
                     }
-                    Err(err) => {
-                        if err.is_security_or_integrity_error() {
-                            self.invalidate_manifest_cache_for_request(req);
-                        }
-                        return Err(err);
+                    return Err(UpdaterError::http_status(
+                        format!(
+                            "no asset-ready release found for platform `{}`",
+                            req.target_platform
+                        ),
+                        404,
+                    ));
+                }
+                Err(err) => {
+                    if err.is_security_or_integrity_error() {
+                        self.invalidate_manifest_cache_for_request(req);
                     }
-                };
+                    return Err(err);
+                }
+            };
+            let effective_req = resolved_discovery.request;
+            let expected_manifest_sha256 = resolved_discovery.expected_manifest_sha256;
             ensure_not_paused_or_cancelled(&handle)?;
             match fetch_and_verify_manifest(
                 fetcher,
@@ -2588,13 +2594,23 @@ fn cache_artifact_path(downloads_dir: &Path, expected_sha256: &str, logical_name
     downloads_dir.join(file_name)
 }
 
+struct ResolvedDiscoveryRequest {
+    request: IncrementalUpdateRequest,
+    expected_manifest_sha256: Option<String>,
+    release_notes: Option<String>,
+}
+
 fn resolve_request_via_discovery(
     fetcher: &dyn ArtifactFetcher,
     req: &IncrementalUpdateRequest,
     handle: &ActiveJobHandle,
-) -> UpdaterResult<Option<(IncrementalUpdateRequest, Option<String>)>> {
+) -> UpdaterResult<Option<ResolvedDiscoveryRequest>> {
     if req.manifest_url_override.is_some() {
-        return Ok(Some((req.clone(), None)));
+        return Ok(Some(ResolvedDiscoveryRequest {
+            request: req.clone(),
+            expected_manifest_sha256: None,
+            release_notes: None,
+        }));
     }
     let Some(repo) = req
         .github_repo
@@ -2602,7 +2618,11 @@ fn resolve_request_via_discovery(
         .map(str::trim)
         .filter(|r| !r.is_empty())
     else {
-        return Ok(Some((req.clone(), None)));
+        return Ok(Some(ResolvedDiscoveryRequest {
+            request: req.clone(),
+            expected_manifest_sha256: None,
+            release_notes: None,
+        }));
     };
 
     let high_water_store = req
@@ -2629,7 +2649,11 @@ fn resolve_request_via_discovery(
     let mut resolved = req.clone();
     resolved.asset_base_url = discovered.asset_base_url;
     resolved.manifest_url_override = Some(discovered.manifest_url);
-    Ok(Some((resolved, discovered.manifest_sha256)))
+    Ok(Some(ResolvedDiscoveryRequest {
+        request: resolved,
+        expected_manifest_sha256: discovered.manifest_sha256,
+        release_notes: discovered.release_notes,
+    }))
 }
 
 fn build_up_to_date_summary(req: &IncrementalUpdateRequest) -> UpdateCheckSummary {
@@ -2648,6 +2672,7 @@ fn build_up_to_date_summary(req: &IncrementalUpdateRequest) -> UpdateCheckSummar
         install_capability: detect_install_capability(&req.app_dir),
         download_links: UpdateDownloadLinks::default(),
         min_launcher_version: None,
+        release_notes: None,
     }
 }
 
@@ -3396,6 +3421,7 @@ mod tests {
             ],
             removed_files: Vec::new(),
             min_launcher_version: None,
+            release_notes: None,
             signature_ed25519_hex: None,
         };
 
@@ -3922,6 +3948,7 @@ mod tests {
             deltas: Vec::new(),
             removed_files: Vec::new(),
             min_launcher_version: None,
+            release_notes: None,
             signature_ed25519_hex: Some("a".repeat(128)),
         };
         let manifest_bytes = manifest.to_json_pretty().into_bytes();
@@ -4017,6 +4044,7 @@ mod tests {
             deltas: Vec::new(),
             removed_files: Vec::new(),
             min_launcher_version: None,
+            release_notes: None,
             signature_ed25519_hex: None,
         };
 
@@ -4204,6 +4232,7 @@ mod tests {
             removed_files: Vec::new(),
             full_package: None,
             min_launcher_version: None,
+            release_notes: None,
             signature_ed25519_hex: None,
         };
         inner = inner.insert(
@@ -4513,6 +4542,7 @@ mod tests {
             removed_files: Vec::new(),
             full_package: None,
             min_launcher_version: None,
+            release_notes: None,
             signature_ed25519_hex: None,
         };
 
