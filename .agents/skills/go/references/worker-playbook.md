@@ -11,7 +11,7 @@
 
 - 动工建分支前，一律通过 `gh-issue-ops.mjs create-issue`（或 `create-ticket`，**严禁**裸调 `gh issue create`）完成零网络本地 Fail-Fast 预检与建单（子单传 `--sub-ticket`，未定稿 QA 草稿才传 `--draft`）。
 - 建单后立即执行 `verify-spec --spec <N>` 或 `verify-issue --issue <N> --expect-status "In progress"`，或对既有裸 Issue 原地规范化（保留 `## 原始想法`、禁含具体源码路径、主受管标签、`--assignee @me` 与状态 `In progress`）。
-- 批量建 Spec + 子工单、原生挂链、状态流转（`In progress` / `In review` / `Done`）与 `verify-spec` 必须在**单次带 `set -e` 的聚合脚本**中一步完成，严禁串行调 `gh`。
+- 批量建 Spec + 子工单、原生挂链、状态流转（`In progress` / `In review` / `Done`）与 `verify-spec` 必须在**单次带 `set -e` 的聚合脚本**中一步完成，严禁串行调 `gh`。跨阶段/多波次项目通过 `ensure-milestone` 与父单 `--milestone` 划分波次（子单经 `create-issue --parent` / `link-sub-issue` 自动继承），并通过 `gh-issue-ops.mjs frontier --milestone "<标题>"`（或 `--spec <N>`）确定性拉取可领前沿工单。
 
 ## 3. `Implementer` / `Fixer` — 并发纯写码与推前强制 Rebase
 
@@ -44,5 +44,4 @@
 
 - 将 PR 转为 Ready for Review 并按仓库线性策略（优先 `rebase`/`squash`）合并进默认分支（多 PR 波次走带 `set -e` 的单次聚合脚本）。
 - **合后强核验**：必须先确认 `gh pr view <N> --json state,mergedAt -q '.state == "MERGED"'`（或 REST `.merged == true`），再关闭主 Issue 与切 `Done`。
-- 执行 `gh-issue-ops.mjs cleanup-merged-branches --pr <N>` 清理已合并子工单远端分支，并确认 `verify-issue --issue <N> --expect-status Done`（或 `verify-spec --spec <N>`）通过。
-
+- 执行 `gh-issue-ops.mjs cleanup-merged-branches --pr <N>` 清理已合并子工单远端分支，并确认 `verify-issue --issue <N> --expect-status Done`（或 `verify-spec --spec <N>`）通过。若所在阶段/波次 Milestone 的 open Issue 已清零，顺手执行 `gh-issue-ops.mjs close-milestone --milestone "<标题>"` 收口。

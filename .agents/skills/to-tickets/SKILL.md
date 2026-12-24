@@ -70,12 +70,12 @@ issue tracker 与标签词汇表应当已经提供给你；如果没有，请提
 - **本地文件** → 按依赖顺序（阻塞者在前）从 `01` 开始编号，在 `.scratch/<feature-slug>/issues/<NN>-<slug>.md` 下为每张工单写一个独立文件。每个文件中的 `Blocked by` 列出它依赖的编号/标题。使用下方的本地工单模板：每张工单一个文件，绝不合并成单一文件。
 - **GitHub issue tracker** → 按依赖顺序（阻塞者在前）逐个创建 issue，优先使用 `node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs create-issue --title "..." --body-file <path> --labels ticket:<type> --sub-ticket`（写前执行零网络本地 Fail-Fast 预检，硬校验 `[i/N]`、`## Parent`、`## What to build`、`## Acceptance criteria`、至少 1 条 `- [ ]`/`- [x]` 任务项及零具体源码文件路径），然后**必须**调用 `gh-issue-ops.mjs` 完成以下 5 步：
   1. 用 `ensure-labels --issue <child> --labels ticket:<type>` 贴上对应 `ticket:<type>` 标签（**不要**贴 `ready-for-agent` 或 `enhancement`/`documentation` 等默认噪音标签）。
-  2. 如果源头是父 spec issue，对每张子工单执行 `link-sub-issue --parent <spec> --child <child>`。强制读回校验，**禁止静默降级**为正文 `Part of #N`。
+  2. 如果源头是父 spec issue，对每张子工单执行 `link-sub-issue --parent <spec> --child <child>`（若父 spec 挂有 Milestone，脚本会自动继承给未挂 Milestone 的子单；若单份 spec 跨多个施工波次，可在 `create-issue` 或 `set-milestone` 中按波次显式指定 `--milestone "<Wave>"`）。强制读回校验，**禁止静默降级**为正文 `Part of #N`。
   3. 对每条依赖边执行 `link-blocked-by --child <child> --blocker <b1,b2>`。强制读回校验，**禁止退化**为仅写正文 `## Blocked by`。
   4. 全部工单创建并挂链校验通过后，执行 `set-status --issue <spec,t1,t2,...> --status "Todo"` 将 **父 spec 与所有子工单** 统一转为 `Todo`（**严禁**提前批量设为 `In progress`）。
-  5. 结束前执行 `verify-spec --spec <spec>` 确认 100% 完整：Spec 7 节与编号用户故事、非 `Backlog` 父单必含子单、子单 `[i/N]` 序号与分母 `N` 一致、工单 3 节与 `- [ ]`/`- [x]` 验收项、正文零具体源码路径、原生父子/阻塞关系、标签与 `Todo` 状态全部通过。
+  5. 结束前执行 `verify-spec --spec <spec>` 确认 100% 完整：Spec 7 节与编号用户故事、非 `Backlog` 父单必含子单、子单 `[i/N]` 序号与分母 `N` 一致、工单 3 节与 `- [ ]`/`- [x]` 验收项、正文零具体源码路径、原生父子/阻塞关系、Milestone 完整性（父 spec 有 Milestone 时子单不可漏挂）、标签与 `Todo` 状态全部通过。
 
-按**前沿（frontier）**推进：所有阻塞者都已完成的工单（`blocked_by == 0`）即可认领。对于纯线性链条，就是从上到下依次推进。
+按**前沿（frontier）**推进：运行 `gh-issue-ops.mjs frontier --spec <spec>`（或 `--milestone "<Wave>"`）直接获取所有阻塞者已完成的工单（`blocked_by == 0`）。对于纯线性链条，就是从上到下依次推进。
 
 **不要**关闭父 issue 或改写其正文（状态按上文转为 `Todo` 除外）。
 

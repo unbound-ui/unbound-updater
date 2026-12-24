@@ -21,7 +21,7 @@ issue tracker 与标签词汇表应当已经提供给你；如果没有，请提
    - **标题规范**：统一使用 `spec(<scope>): <简明标题>`（若关联 ADR 可选附 `（ADR-XXXX）`）；**禁止**把 `Q1, Q2` 等内部追问编号写进标题。
    - **写前本地预检与创建**：优先调用 `node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs create-issue --title "..." --body-file <path> --labels spec --status "Backlog"`，在写 GitHub 前完成零网络本地预检（硬校验 7 节二级标题、至少 1 条编号用户故事及正文零具体源码文件路径）。仅未定稿的 QA 归集草稿 Spec 允许传 `--draft`；定稿 Spec 必须不带 `--draft` 通过 `verify-issue` / `verify-spec`。
    - **原地升级**：如果本次对话源自一个已有的想法 issue（或用户传入了 issue 编号/URL），必须**原地更新**该 issue（`gh issue edit <n> --title ... --body ...`）——按规范重写标题、替换为标准 spec 正文，并在 `## 补充说明` 中保留原想法要点；**绝不**另建重复 issue。
-   - **标签与状态**：调用 `node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs ensure-labels --issue <n> --labels spec` 贴上 `spec` 标签（**不要**贴 `ready-for-agent` 或 `enhancement` 等默认噪音标签），并通过 `gh-issue-ops.mjs set-status --issue <n> --status "Backlog"` 保持原生状态为 `Backlog`，待 `/to-tickets` 拆单后再转为 `Todo`。
+   - **标签、状态与可选 Milestone**：调用 `node .agents/skills/setup-matt-pocock-skills/scripts/gh-issue-ops.mjs ensure-labels --issue <n> --labels spec` 贴上 `spec` 标签（**不要**贴 `ready-for-agent` 或 `enhancement` 等默认噪音标签），并通过 `gh-issue-ops.mjs set-status --issue <n> --status "Backlog"` 保持原生状态为 `Backlog`，待 `/to-tickets` 拆单后再转为 `Todo`。若项目按阶段/波次启用了 Milestone（如 `M1: Wave 1`），建单时传 `--milestone "<标题>"`（原地升级时用 `set-milestone` 补挂），后续子工单将自动继承；中小型单特性仓库不设 Milestone，零额外负担。
 
 <spec-template>
 

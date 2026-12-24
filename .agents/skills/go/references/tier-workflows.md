@@ -4,13 +4,13 @@
 
 进入 **C 档**（迷雾/大型架构变更）时，`go` 显式覆写 `wayfinder` 的全部 **4 处停步点**（“只做规划不直接施工”、“制图后停下”、“每次会话绝不解决超过一张工单”、“`grilling`/`prototype` HITL 停步”）：
 
-1. 派发全新上下文 **Planner 子代理**（只传 `wayfinder/SKILL.md` 路径与上下文指针；Planner 首步自读技能并向 Commander 发起反向请示确认后再发布）绘制 `wayfinder:map` 与首批子工单，发布后**不停步**，立即进入持续前沿循环直至 `Not yet specified` 全部毕业且所有子工单关闭：
+1. 派发全新上下文 **Planner 子代理**（只传 `wayfinder/SKILL.md` 路径与上下文指针；Planner 首步自读技能并向 Commander 发起反向请示确认后再发布）绘制 `wayfinder:map`（跨阶段项目顺手用 `gh-issue-ops.mjs ensure-milestone` 创建并挂载阶段 Milestone，如 `M0: 架构定调`）与首批子工单，发布后**不停步**，立即基于 `gh-issue-ops.mjs frontier --map <map>`（或 `--milestone "<标题>"`）进入持续前沿循环直至 `Not yet specified` 全部毕业且所有子工单关闭：
    - **`wayfinder:research`** → 并发 **调研子 Agent（Researcher）**（按模块打包为 2–3 个研究包），将带引用结论沉淀至一次性 `research/<name>` 笔记/分支；
    - **`wayfinder:prototype`** → **原型子 Agent（Prototyper）** 构建一次性 Spike / Benchmark（重型编译与基准按 `verify-routing` 路由至 Dagu 或远程 CI）并记录量化证据；
    - **`wayfinder:grilling`** → 触发**对抗式双代理 Grill（`Griller Subagent ↔ Commander`）**（严禁在同一上下文内自问自答）；
    - **`wayfinder:task`** → **AFK 任务子 Agent** 独立完成前置解锁动作并记录产出事实（仅命中硬熔断时暂停上报）。
 2. 每完成一张工单即发布解决评论、关闭工单、向 `Decisions so far` 追加指针、毕业新清晰的迷雾，并立刻派发下一波前沿工单。
-3. 迷雾清零且全部决策工单关闭后，无缝派发全新 **Planner** 进入 `to-spec` + `to-tickets` → `implement-spec` 并发实现与强制直合。
+3. 迷雾清零且全部决策工单关闭后，调用 `gh-issue-ops.mjs close-milestone` 收口阶段 Milestone，随即无缝派发全新 **Planner** 进入 `to-spec` + `to-tickets`（多波次并行施工时按波次挂载 `M1: Wave 1` 等 Milestone）→ `implement-spec` 并发实现与强制直合。
 
 ## 2. Q 档：串行分片 QA 巡检、唯一草稿 Spec 归集与合后终验
 

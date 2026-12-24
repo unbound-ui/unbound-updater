@@ -21,7 +21,7 @@ description: >-
 | :--- | :--- | :--- |
 | **归属账号 / 组织** | 结合上下文推断或询问（个人账号或所属组织） | 组织（如 `unbound-ui`、`DuntingProject`、`ChahuProject`）或个人账号 |
 | **仓库命名** | 全小写 `kebab-case`（如 `unbound-installer`） | 任意合法 GitHub 仓库名 |
-| **可见性** | 开源工具/库默认 `public`；闭源业务默认 `private` | `public`（开源）/ `private`（私有；私有仓建议追加 `ci-worker` 层） |
+| **可见性** | 开源工具/库默认 `public`；闭源业务默认 `private` | `public`（开源）/ `private`（私有；自动追加 `ci-worker` 层、清理本仓所有 `.github/workflows/*.yml` 以免消耗私有仓分钟数、保留 `test-partitions.toml` 与 `ci-worker.toml` 并登记到 `<owner>/ci-worker` 的 `TARGET_REPOS`） |
 | **技术栈与模板层** | 纯 Rust 单仓：`common,just,gate,ci,agent,rust,rust-ci,vscode` | 多 crate 工作区改用 `rust-workspace`；非 Rust 仓省略 `rust*` |
 | **Rust 工具链与测试** | **`nightly` + `edition = "2024"` + `cargo-nextest`（强制默认）** | 仅在强兼容要求时指定 `stable` 或固定版本号 |
 | **语言规范** | **英文代码 + 中文注释 + 中文提交**（`--skill-lang zh --commit-zh`） | 中文编程加 `--chinese`；纯英文项目用 `--skill-lang en --no-commit-zh` |
@@ -54,6 +54,8 @@ python3 .agents/skills/repo-create/scripts/create-repo.py \
 - `--no-commit-zh`：改为英文提交规范。
 - `--output <父目录>`：本地生成仓库的父目录（默认当前目录）。
 - `--templates-dir <目录>` / `--cli <可执行文件路径>`：源码态调试时显式指定模板目录与 `pengj-templates-cli` 路径。
+- `--no-ci-worker` / `--ci-worker-repo <owner/repo>` / `--keep-local-workflows`（兼容别名 `--keep-local-gate`）：控制私有仓自动接入 `ci-worker` 行为（默认 `--visibility private` 自动追加 `ci-worker` 层、注册到 `<owner>/ci-worker` 的 `TARGET_REPOS`，并清理本仓所有 `.github/workflows/*.yml` 避免消耗私有仓 Actions 分钟数）。
+- `--register-ci-worker-only`：面向已有老仓（如刚执行完 `pengj-templates-cli apply`），跳过建仓与脚手架，仅将 `<owner>/<name>` 一键注册到 `<owner>/ci-worker` 的 `TARGET_REPOS`。
 - `--dry-run`：只打印建仓计划与将执行的步骤，不改动远端与本地文件。
 
 ## 3. 建仓后验收
