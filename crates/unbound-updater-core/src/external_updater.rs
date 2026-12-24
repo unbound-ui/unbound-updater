@@ -13,8 +13,8 @@
 use std::collections::BTreeSet;
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::Command;
 use std::process::ExitCode;
@@ -22,12 +22,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::archive::{is_safe_relative_path, sanitize_relative_path};
-use crate::checksum::ChecksumVerifier;
 use crate::error::{UpdateError, UpdateResult};
 use crate::json::{JsonValue, parse_json};
 use crate::layout::{
-    FileReplacement, FileTransactionOptions, TransactionFs, apply_file_transaction_with_fs,
-    apply_single_package_transaction_with_fs, cleanup_rollback_backups,
+    FileReplacement, FileTransactionOptions, MAX_TRANSACTION_FILES, STREAM_IO_BUFFER_BYTES,
+    TransactionFs, apply_file_transaction_with_fs, apply_single_package_transaction_with_fs,
+    cleanup_rollback_backups, verify_file_sha256_streaming, verify_file_sha256_streaming_with_buf,
 };
 
 /// 暂存多文件事务清单协议版本号。
@@ -40,7 +40,19 @@ pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_LOCK_RETRY_COUNT: u32 = 20;
 /// 单文件 `rename` 遇占锁竞争时的默认初始退避间隔（毫秒）。
 pub const DEFAULT_LOCK_RETRY_INTERVAL_MS: u64 = 250;
+/// 暂存事务清单 JSON 文本允许的最大字节数（8 MiB）。
+pub const MAX_STAGED_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
+/// 暂存事务清单允许的最大待替换文件条目数。
+pub const MAX_STAGED_MANIFEST_ENTRIES: usize = 16_384;
+/// 暂存事务清单允许的最大待删除文件条目数。
+pub const MAX_STAGED_MANIFEST_REMOVED_FILES: usize = 16_384;
+/// 暂存事务清单中单条路径允许的最大字节长度。
+pub const MAX_STAGED_PATH_BYTES: usize = 4_096;
+/// 暂存事务清单中单条路径允许的最大目录层级深度。
+pub const MAX_STAGED_PATH_DEPTH: usize = 64;
 
+const MAX_TARGET_VERSION_BYTES: usize = 256;
+const MAX_INSTALLER_RECEIPT_BYTES: usize = 4 * 1024 * 1024;
 const PID_POLL_INTERVAL_MS: u64 = 50;
 
 static RECEIPT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -119,9 +131,9 @@ pub struct StagedTransactionManifest {
 }
 
 impl StagedTransactionManifest {
-    /// 从磁盘读取并解析暂存事务清单 JSON。
+    /// 从磁盘读取并解析暂存事务清单 JSON（受 [`MAX_STAGED_MANIFEST_BYTES`] 硬上限保护）。
     pub fn from_file(path: &Path) -> UpdateResult<Self> {
-        let raw = fs::read_to_string(path).map_err(|err| {
+        let raw = read_bounded_utf8_file(path, MAX_STAGED_MANIFEST_BYTES).map_err(|err| {
             UpdateError::InvalidManifest(format!(
                 "failed to read staged manifest `{}`: {err}",
                 path.display()
@@ -182,6 +194,13 @@ impl StagedTransactionManifest {
 
 /// 解析并校验暂存事务清单 JSON 文本。
 pub fn parse_staged_manifest(raw: &str) -> UpdateResult<StagedTransactionManifest> {
+    if raw.len() > MAX_STAGED_MANIFEST_BYTES {
+        return Err(UpdateError::InvalidManifest(format!(
+            "staged manifest size {} bytes exceeds limit {MAX_STAGED_MANIFEST_BYTES} bytes",
+            raw.len()
+        )));
+    }
+
     let parsed = parse_json(raw).map_err(|err| {
         UpdateError::InvalidManifest(format!("malformed staged manifest JSON: {err}"))
     })?;
@@ -215,19 +234,57 @@ pub fn parse_staged_manifest(raw: &str) -> UpdateResult<StagedTransactionManifes
             "`target_version` must not be empty",
         )));
     }
+    if target_version.len() > MAX_TARGET_VERSION_BYTES
+        || target_version.chars().any(char::is_control)
+    {
+        return Err(UpdateError::InvalidManifest(String::from(
+            "`target_version` is invalid or exceeds maximum length",
+        )));
+    }
 
     let entries_raw = root
         .get("entries")
         .ok_or_else(|| UpdateError::InvalidManifest(String::from("missing `entries`")))?
         .as_array()
         .map_err(|err| UpdateError::InvalidManifest(format!("`entries`: {err}")))?;
+    if entries_raw.len() > MAX_STAGED_MANIFEST_ENTRIES {
+        return Err(UpdateError::InvalidManifest(format!(
+            "staged manifest entries count {} exceeds limit {MAX_STAGED_MANIFEST_ENTRIES}",
+            entries_raw.len()
+        )));
+    }
+
+    let removed_raw = match root.get("removed_files") {
+        Some(val) => {
+            let arr = val
+                .as_array()
+                .map_err(|err| UpdateError::InvalidManifest(format!("`removed_files`: {err}")))?;
+            if arr.len() > MAX_STAGED_MANIFEST_REMOVED_FILES {
+                return Err(UpdateError::InvalidManifest(format!(
+                    "staged manifest removed_files count {} exceeds limit {MAX_STAGED_MANIFEST_REMOVED_FILES}",
+                    arr.len()
+                )));
+            }
+            Some(arr)
+        }
+        None => None,
+    };
+
+    let removed_len = removed_raw.map_or(0, <[JsonValue]>::len);
+    let total_ops = entries_raw.len().saturating_add(removed_len);
+    if total_ops > MAX_TRANSACTION_FILES {
+        return Err(UpdateError::InvalidManifest(format!(
+            "staged manifest total operations {total_ops} exceeds limit {MAX_TRANSACTION_FILES}"
+        )));
+    }
 
     let mut entries = Vec::with_capacity(entries_raw.len());
+    let mut seen_entry_paths: BTreeSet<PathBuf> = BTreeSet::new();
     for (idx, item) in entries_raw.iter().enumerate() {
         let obj = item
             .as_object_map()
             .map_err(|err| UpdateError::InvalidManifest(format!("`entries[{idx}]`: {err}")))?;
-        let relative_path = obj
+        let relative_raw = obj
             .get("relative_path")
             .ok_or_else(|| {
                 UpdateError::InvalidManifest(format!("missing `entries[{idx}].relative_path`"))
@@ -235,10 +292,12 @@ pub fn parse_staged_manifest(raw: &str) -> UpdateResult<StagedTransactionManifes
             .as_str()
             .map_err(|err| {
                 UpdateError::InvalidManifest(format!("`entries[{idx}].relative_path`: {err}"))
-            })?
-            .to_string();
-        if !is_safe_relative_path(&relative_path) {
-            return Err(UpdateError::UnsafePath(relative_path));
+            })?;
+        let normalized_rel = validate_staged_relative_path(relative_raw)?;
+        if !seen_entry_paths.insert(normalized_rel) {
+            return Err(UpdateError::InvalidManifest(format!(
+                "duplicate destination path in manifest: `{relative_raw}`"
+            )));
         }
 
         let staged_raw = obj
@@ -250,22 +309,17 @@ pub fn parse_staged_manifest(raw: &str) -> UpdateResult<StagedTransactionManifes
             .map_err(|err| {
                 UpdateError::InvalidManifest(format!("`entries[{idx}].staged_path`: {err}"))
             })?;
-        if staged_raw.trim().is_empty() {
-            return Err(UpdateError::InvalidManifest(format!(
-                "`entries[{idx}].staged_path` must not be empty"
-            )));
-        }
+        let staged_path = validate_staged_source_path(staged_raw, idx)?;
 
-        let sha256 = obj
+        let sha256_raw = obj
             .get("sha256")
             .ok_or_else(|| {
                 UpdateError::InvalidManifest(format!("missing `entries[{idx}].sha256`"))
             })?
             .as_str()
             .map_err(|err| UpdateError::InvalidManifest(format!("`entries[{idx}].sha256`: {err}")))?
-            .trim()
-            .to_ascii_lowercase();
-        if !is_valid_sha256_hex(&sha256) {
+            .trim();
+        if !is_valid_sha256_hex(sha256_raw) {
             return Err(UpdateError::InvalidManifest(format!(
                 "`entries[{idx}].sha256` must be a 64-character hex string"
             )));
@@ -279,25 +333,25 @@ pub fn parse_staged_manifest(raw: &str) -> UpdateResult<StagedTransactionManifes
         };
 
         entries.push(StagedReplacementEntry {
-            relative_path,
-            staged_path: PathBuf::from(staged_raw),
-            sha256,
+            relative_path: relative_raw.to_string(),
+            staged_path,
+            sha256: sha256_raw.to_ascii_lowercase(),
             executable,
         });
     }
 
-    let removed_files = match root.get("removed_files") {
-        Some(val) => {
-            let arr = val
-                .as_array()
-                .map_err(|err| UpdateError::InvalidManifest(format!("`removed_files`: {err}")))?;
+    let removed_files = match removed_raw {
+        Some(arr) => {
             let mut out = Vec::with_capacity(arr.len());
             for (idx, item) in arr.iter().enumerate() {
                 let raw_path = item.as_str().map_err(|err| {
                     UpdateError::InvalidManifest(format!("`removed_files[{idx}]`: {err}"))
                 })?;
-                if !is_safe_relative_path(raw_path) {
-                    return Err(UpdateError::UnsafePath(raw_path.to_string()));
+                let normalized_rel = validate_staged_relative_path(raw_path)?;
+                if seen_entry_paths.contains(&normalized_rel) {
+                    return Err(UpdateError::InvalidManifest(format!(
+                        "path appears in both entries and removed_files: `{raw_path}`"
+                    )));
                 }
                 out.push(raw_path.to_string());
             }
@@ -318,6 +372,105 @@ pub fn parse_staged_manifest(raw: &str) -> UpdateResult<StagedTransactionManifes
         entries,
         removed_files,
     })
+}
+
+/// 严格校验暂存清单内的相对目标路径，拦截路径穿越、控制字符、冒号（盘符/ADS）与超深目录。
+fn validate_staged_relative_path(raw: &str) -> UpdateResult<PathBuf> {
+    if raw.is_empty()
+        || raw.len() > MAX_STAGED_PATH_BYTES
+        || raw != raw.trim()
+        || raw.chars().any(|c| c == '\0' || c.is_control() || c == ':')
+        || !is_safe_relative_path(raw)
+    {
+        return Err(UpdateError::UnsafePath(raw.to_string()));
+    }
+    let Some(safe) = sanitize_relative_path(Path::new(raw)) else {
+        return Err(UpdateError::UnsafePath(raw.to_string()));
+    };
+    if safe.components().count() > MAX_STAGED_PATH_DEPTH {
+        return Err(UpdateError::UnsafePath(raw.to_string()));
+    }
+    Ok(safe)
+}
+
+/// 校验暂存源路径（允许绝对路径或相对 `manifest.json` 目录的安全相对路径，一律拒绝 `..` 与控制字符）。
+fn validate_staged_source_path(raw: &str, idx: usize) -> UpdateResult<PathBuf> {
+    if raw.trim().is_empty() {
+        return Err(UpdateError::InvalidManifest(format!(
+            "`entries[{idx}].staged_path` must not be empty"
+        )));
+    }
+    if raw.len() > MAX_STAGED_PATH_BYTES {
+        return Err(UpdateError::InvalidManifest(format!(
+            "`entries[{idx}].staged_path` exceeds max length {MAX_STAGED_PATH_BYTES} bytes"
+        )));
+    }
+    if raw != raw.trim()
+        || raw.chars().any(|c| c == '\0' || c.is_control())
+        || raw.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        return Err(UpdateError::UnsafePath(raw.to_string()));
+    }
+
+    let bytes = raw.as_bytes();
+    let is_windows_drive_abs = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    let is_abs = raw.starts_with('/') || raw.starts_with('\\') || is_windows_drive_abs;
+
+    if is_abs {
+        // 绝对路径中除 Windows 盘符冒号外，一律禁止出现额外冒号（拦截 NTFS ADS）
+        let rest_after_prefix = if is_windows_drive_abs { &raw[2..] } else { raw };
+        if rest_after_prefix.contains(':') {
+            return Err(UpdateError::UnsafePath(raw.to_string()));
+        }
+        let mut depth = 0usize;
+        for comp in Path::new(raw).components() {
+            match comp {
+                Component::ParentDir => return Err(UpdateError::UnsafePath(raw.to_string())),
+                Component::Normal(_) => {
+                    depth += 1;
+                    if depth > MAX_STAGED_PATH_DEPTH {
+                        return Err(UpdateError::UnsafePath(raw.to_string()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        return Ok(PathBuf::from(raw));
+    }
+
+    validate_staged_relative_path(raw)?;
+    Ok(PathBuf::from(raw))
+}
+
+/// 以字节硬上限有界读取 UTF-8 文本文件，避免异常大文件触发内存放大。
+fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> io::Result<String> {
+    let file = fs::File::open(path)?;
+    let meta_len = file.metadata().ok().map(|m| m.len());
+    if let Some(len) = meta_len
+        && len > max_bytes as u64
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file size {len} bytes exceeds limit {max_bytes} bytes"),
+        ));
+    }
+    let cap = meta_len
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(max_bytes));
+    let mut bytes = Vec::with_capacity(cap);
+    let read_limit = (max_bytes as u64).saturating_add(1);
+    file.take(read_limit).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file size exceeds limit {max_bytes} bytes"),
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("invalid UTF-8: {err}")))
 }
 
 /// 外部更新器运行模式。
@@ -959,16 +1112,22 @@ fn wait_for_pids(
 
     let mut waited_ms = 0u64;
     loop {
-        let alive: Vec<u32> = pids
-            .iter()
-            .copied()
-            .filter(|&pid| runtime.is_process_alive(pid))
-            .collect();
-        if alive.is_empty() {
+        let mut any_alive = false;
+        for &pid in pids {
+            if runtime.is_process_alive(pid) {
+                any_alive = true;
+            }
+        }
+        if !any_alive {
             logger.info("wait-pid", "all waited processes exited");
             return Ok(());
         }
         if waited_ms >= timeout_ms {
+            let alive: Vec<u32> = pids
+                .iter()
+                .copied()
+                .filter(|&pid| runtime.is_process_alive(pid))
+                .collect();
             return Err(UpdateError::ExternalUpdater(format!(
                 "timed out after {timeout_ms}ms waiting for process(es) {alive:?} to exit"
             )));
@@ -1051,16 +1210,22 @@ fn apply_manifest_mode(
         removals.push(dest);
     }
 
-    // 动盘前先行对所有待替换文件进行存在性与 SHA-256 校验
-    for rep in &replacements {
+    // 动盘前先行使用共享固定缓冲区流式完成全部待替换文件的存在性与 SHA-256 校验，
+    // 校验通过后清空 expected_sha256 以避免事务层重复全量读取哈希
+    let mut hash_buf = vec![0u8; STREAM_IO_BUFFER_BYTES];
+    for rep in &mut replacements {
         if !rep.staged.is_file() {
             return Err(UpdateError::MissingArtifact(
                 rep.staged.display().to_string(),
             ));
         }
-        if let Some(expected) = &rep.expected_sha256 {
-            let label = rep.dest.display().to_string();
-            ChecksumVerifier::verify_file(&label, &rep.staged, expected)?;
+        if let Some(expected) = rep.expected_sha256.take() {
+            verify_file_sha256_streaming_with_buf(
+                &rep.dest,
+                &rep.staged,
+                &expected,
+                &mut hash_buf,
+            )?;
         }
     }
 
@@ -1108,9 +1273,8 @@ fn apply_single_package_mode(
         ));
     }
 
-    // 动盘前严格校验单包 SHA-256
-    let pkg_label = package_path.display().to_string();
-    ChecksumVerifier::verify_file(&pkg_label, package_path, expected_sha256)?;
+    // 动盘前使用固定缓冲区流式严格校验单包 SHA-256
+    verify_file_sha256_streaming(package_path, package_path, expected_sha256)?;
 
     let target_file = resolve_single_package_target(args, package_path)?;
     if target_file == package_path {
@@ -1175,16 +1339,19 @@ fn resolve_single_package_target(
 }
 
 fn resolve_target_path(target_dir: &Path, raw: &Path) -> UpdateResult<PathBuf> {
+    let raw_str = raw.to_string_lossy();
+    if raw_str.chars().any(|c| c == '\0' || c.is_control())
+        || raw_str.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        return Err(UpdateError::UnsafePath(raw_str.into_owned()));
+    }
     if raw.is_absolute() {
+        if raw.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(UpdateError::UnsafePath(raw_str.into_owned()));
+        }
         return Ok(raw.to_path_buf());
     }
-    let raw_str = raw.to_string_lossy();
-    if !is_safe_relative_path(&raw_str) {
-        return Err(UpdateError::UnsafePath(raw_str.into_owned()));
-    }
-    let Some(safe) = sanitize_relative_path(raw) else {
-        return Err(UpdateError::UnsafePath(raw_str.into_owned()));
-    };
+    let safe = validate_staged_relative_path(&raw_str)?;
     Ok(target_dir.join(safe))
 }
 
@@ -1557,7 +1724,7 @@ fn sync_installer_metadata(
         return (false, false);
     }
 
-    let raw = match fs::read_to_string(&receipt_path) {
+    let raw = match read_bounded_utf8_file(&receipt_path, MAX_INSTALLER_RECEIPT_BYTES) {
         Ok(content) => content,
         Err(err) => {
             logger.warn(
@@ -1814,4 +1981,202 @@ fn system_update_arp_display_version(
     _version: &str,
 ) -> Result<bool, String> {
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checksum::sha256_hex;
+
+    static UNIT_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct UnitTempDir(PathBuf);
+
+    impl UnitTempDir {
+        fn new(label: &str) -> Self {
+            let seq = UNIT_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "pengj-updater-ext-unit-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for UnitTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sample_sha() -> String {
+        sha256_hex(b"sample-payload")
+    }
+
+    #[test]
+    fn parse_staged_manifest_rejects_oversized_input_and_oversized_file() {
+        let huge = " ".repeat(MAX_STAGED_MANIFEST_BYTES + 1);
+        let err = parse_staged_manifest(&huge)
+            .expect_err("manifest exceeding MAX_STAGED_MANIFEST_BYTES must fail");
+        assert!(matches!(err, UpdateError::InvalidManifest(_)));
+
+        let tmp = UnitTempDir::new("oversized-file");
+        let file_path = tmp.path().join("manifest.json");
+        fs::write(&file_path, huge.as_bytes()).expect("write oversized manifest");
+        let file_err = StagedTransactionManifest::from_file(&file_path)
+            .expect_err("from_file must reject oversized manifest before parsing");
+        assert!(matches!(file_err, UpdateError::InvalidManifest(_)));
+    }
+
+    #[test]
+    fn parse_staged_manifest_rejects_entry_and_removal_count_overflow() {
+        let sha = sample_sha();
+        let mut entries = String::new();
+        for idx in 0..=MAX_STAGED_MANIFEST_ENTRIES {
+            if idx > 0 {
+                entries.push(',');
+            }
+            entries.push_str(&format!(
+                r#"{{"relative_path":"f{idx}.bin","staged_path":"s/{idx}.bin","sha256":"{sha}"}}"#
+            ));
+        }
+        // 构造一个紧凑但条目数超限的 JSON（确认体积未超 8 MiB，纯因条目数被拦截）
+        let raw_entries_overflow = format!(
+            r#"{{"schema_version":1,"target_version":"2.0.0","entries":[{entries}],"removed_files":[]}}"#
+        );
+        assert!(raw_entries_overflow.len() <= MAX_STAGED_MANIFEST_BYTES);
+        let err = parse_staged_manifest(&raw_entries_overflow)
+            .expect_err("entries count exceeding limit must fail");
+        assert!(matches!(err, UpdateError::InvalidManifest(_)));
+
+        let mut removals = String::new();
+        for idx in 0..=MAX_STAGED_MANIFEST_REMOVED_FILES {
+            if idx > 0 {
+                removals.push(',');
+            }
+            removals.push_str(&format!(r#""r{idx}.bin""#));
+        }
+        let raw_removals_overflow = format!(
+            r#"{{"schema_version":1,"target_version":"2.0.0","entries":[],"removed_files":[{removals}]}}"#
+        );
+        assert!(raw_removals_overflow.len() <= MAX_STAGED_MANIFEST_BYTES);
+        let rem_err = parse_staged_manifest(&raw_removals_overflow)
+            .expect_err("removed_files count exceeding limit must fail");
+        assert!(matches!(rem_err, UpdateError::InvalidManifest(_)));
+    }
+
+    #[test]
+    fn parse_staged_manifest_rejects_unsafe_relative_and_staged_paths() {
+        let sha = sample_sha();
+        let bad_relative_paths = [
+            "../escape.bin",
+            r"..\\escape.bin",
+            "/etc/passwd",
+            r"\\server\\share\\app.exe",
+            r"C:\\evil.exe",
+            "bin/app.exe:ads",
+            "  bin/app.exe",
+            r"bin/app\u0000.exe",
+            r"bin/app\n.exe",
+        ];
+        for bad in bad_relative_paths {
+            let raw = format!(
+                r#"{{"schema_version":1,"target_version":"1.2.3","entries":[{{"relative_path":"{bad}","staged_path":"files/app.bin","sha256":"{sha}"}}],"removed_files":[]}}"#
+            );
+            let err = parse_staged_manifest(&raw)
+                .expect_err(&format!("unsafe relative_path `{bad}` must be rejected"));
+            assert!(
+                matches!(err, UpdateError::UnsafePath(_)),
+                "expected UnsafePath for `{bad}`, got {err:?}"
+            );
+        }
+
+        let bad_staged_paths = [
+            "../outside/app.bin",
+            "files/../../outside.bin",
+            "/tmp/staging/../../etc/passwd",
+            r"C:\\staging\\..\\evil.exe",
+            "files/app.bin:stream",
+            r"files/app\u0000.bin",
+            r"files/app\r.bin",
+            "  files/app.bin",
+        ];
+        for bad in bad_staged_paths {
+            let raw = format!(
+                r#"{{"schema_version":1,"target_version":"1.2.3","entries":[{{"relative_path":"bin/app.bin","staged_path":"{bad}","sha256":"{sha}"}}],"removed_files":[]}}"#
+            );
+            let err = parse_staged_manifest(&raw)
+                .expect_err(&format!("unsafe staged_path `{bad}` must be rejected"));
+            assert!(
+                matches!(err, UpdateError::UnsafePath(_)),
+                "expected UnsafePath for staged_path `{bad}`, got {err:?}"
+            );
+        }
+
+        // 超深目录层级拒绝
+        let too_deep = (0..=MAX_STAGED_PATH_DEPTH)
+            .map(|i| format!("d{i}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        let raw_deep = format!(
+            r#"{{"schema_version":1,"target_version":"1.2.3","entries":[{{"relative_path":"{too_deep}","staged_path":"files/app.bin","sha256":"{sha}"}}],"removed_files":[]}}"#
+        );
+        let deep_err = parse_staged_manifest(&raw_deep).expect_err("over-deep path must fail");
+        assert!(matches!(deep_err, UpdateError::UnsafePath(_)));
+    }
+
+    #[test]
+    fn parse_staged_manifest_rejects_duplicates_overlaps_and_invalid_version() {
+        let sha = sample_sha();
+        let dup_raw = format!(
+            r#"{{"schema_version":1,"target_version":"2.0.0","entries":[
+                {{"relative_path":"bin/app","staged_path":"files/a.bin","sha256":"{sha}"}},
+                {{"relative_path":"./bin/app","staged_path":"files/b.bin","sha256":"{sha}"}}
+            ],"removed_files":[]}}"#
+        );
+        assert!(matches!(
+            parse_staged_manifest(&dup_raw),
+            Err(UpdateError::InvalidManifest(_))
+        ));
+
+        let overlap_raw = format!(
+            r#"{{"schema_version":1,"target_version":"2.0.0","entries":[
+                {{"relative_path":"bin/app","staged_path":"files/a.bin","sha256":"{sha}"}}
+            ],"removed_files":["./bin/app"]}}"#
+        );
+        assert!(matches!(
+            parse_staged_manifest(&overlap_raw),
+            Err(UpdateError::InvalidManifest(_))
+        ));
+
+        let bad_ver = format!(
+            r#"{{"schema_version":1,"target_version":"2.0.0\nmalicious","entries":[
+                {{"relative_path":"bin/app","staged_path":"files/a.bin","sha256":"{sha}"}}
+            ],"removed_files":[]}}"#
+        );
+        assert!(matches!(
+            parse_staged_manifest(&bad_ver),
+            Err(UpdateError::InvalidManifest(_))
+        ));
+    }
+
+    #[test]
+    fn parse_staged_manifest_accepts_valid_relative_and_absolute_staged_paths() {
+        let sha = sample_sha();
+        let raw = format!(
+            r#"{{"schema_version":1,"target_version":"2.1.0","entries":[
+                {{"relative_path":"bin/app","staged_path":"files/app.bin","sha256":"{sha}","executable":true}},
+                {{"relative_path":"assets/data.bin","staged_path":"/tmp/staging/data.bin","sha256":"{sha}"}}
+            ],"removed_files":["legacy/old.dll"]}}"#
+        );
+        let manifest = parse_staged_manifest(&raw).expect("valid manifest should parse");
+        assert_eq!(manifest.entries.len(), 2);
+        assert_eq!(manifest.removed_files, vec!["legacy/old.dll"]);
+    }
 }

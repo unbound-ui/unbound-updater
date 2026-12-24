@@ -23,13 +23,12 @@
 //!   下次更新前通过 [`cleanup_stale_backup_dirs`] / [`cleanup_rollback_backups`] 延迟清理。
 
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::checksum::ChecksumVerifier;
 use crate::error::{UpdateError, UpdateResult};
 
 /// 跨卷回落时在目标安装根目录下使用的单一隐藏备份目录名。
@@ -40,6 +39,14 @@ pub const CROSS_DEVICE_STAGING_DIR_NAME: &str = ".update-staging";
 pub const DEFAULT_TX_LOCK_RETRY_COUNT: u32 = 5;
 /// 默认单文件 `rename` 遇占锁时的初始退避间隔（毫秒）。
 pub const DEFAULT_TX_LOCK_RETRY_INTERVAL_MS: u64 = 50;
+/// 单次原子文件事务允许处理的替换与删除文件总数硬上限。
+pub const MAX_TRANSACTION_FILES: usize = 16_384;
+/// 目录复制与目录树清理允许的最大递归层级深度。
+pub const MAX_DIR_TRAVERSAL_DEPTH: usize = 64;
+/// 跨设备流式复制与 SHA-256 流式校验使用的固定缓冲区大小（64 KiB）。
+pub const STREAM_IO_BUFFER_BYTES: usize = 64 * 1024;
+
+const MAX_COPY_DIR_FILES: usize = 65_536;
 
 static BACKUP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -385,7 +392,10 @@ pub(crate) fn apply_file_transaction_with_fs(
     options: &FileTransactionOptions,
     fs_ops: &dyn TransactionFs,
 ) -> UpdateResult<AtomicTransactionResult> {
-    // 第一阶段：动盘前完成全部暂存文件的存在性与目标 SHA-256 预校验
+    validate_transaction_file_count(replacements.len(), removals.len())?;
+
+    // 第一阶段：动盘前完成全部暂存文件的存在性与目标 SHA-256 固定缓冲流式预校验
+    let mut hash_buf: Option<Vec<u8>> = None;
     for rep in replacements {
         if !rep.staged.is_file() {
             return Err(UpdateError::MissingArtifact(
@@ -393,8 +403,8 @@ pub(crate) fn apply_file_transaction_with_fs(
             ));
         }
         if let Some(expected) = &rep.expected_sha256 {
-            let label = rep.dest.display().to_string();
-            ChecksumVerifier::verify_file(&label, &rep.staged, expected)?;
+            let buf = hash_buf.get_or_insert_with(|| vec![0u8; STREAM_IO_BUFFER_BYTES]);
+            verify_file_sha256_streaming_with_buf(&rep.dest, &rep.staged, expected, buf)?;
         }
     }
 
@@ -425,8 +435,7 @@ pub(crate) fn apply_single_package_transaction_with_fs(
     if !staged.is_file() {
         return Err(UpdateError::MissingArtifact(staged.display().to_string()));
     }
-    let label = dest.display().to_string();
-    ChecksumVerifier::verify_file(&label, staged, expected_sha256)?;
+    verify_file_sha256_streaming(dest, staged, expected_sha256)?;
 
     let entries = [SwapEntry {
         staged: staged.to_path_buf(),
@@ -435,6 +444,22 @@ pub(crate) fn apply_single_package_transaction_with_fs(
     }];
     let post_verify = [Some(expected_sha256)];
     apply_transaction_internal(&entries, &[], &post_verify, options, fs_ops)
+}
+
+fn validate_transaction_file_count(
+    replacements_len: usize,
+    removals_len: usize,
+) -> UpdateResult<()> {
+    let total = replacements_len.saturating_add(removals_len);
+    if total > MAX_TRANSACTION_FILES {
+        return Err(UpdateError::InstallFailed {
+            message: format!(
+                "transaction file count {total} exceeds limit {MAX_TRANSACTION_FILES}"
+            ),
+            rolled_back: true,
+        });
+    }
+    Ok(())
 }
 
 /// 事务性执行一组文件/目录原子替换；任意一步失败时自动逆序回滚此前所有已替换目标。
@@ -505,20 +530,6 @@ impl BackupState {
         }
     }
 
-    fn ensure_fallback_dir(&mut self) -> &Path {
-        if self.fallback_dir.is_none() {
-            let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
-            self.fallback_dir = Some(
-                self.target_root
-                    .join(FALLBACK_ROLLBACK_DIR_NAME)
-                    .join(format!("run-{}-{seq}", std::process::id())),
-            );
-        }
-        self.fallback_dir
-            .as_deref()
-            .expect("fallback dir initialized")
-    }
-
     /// 将目标路径移入独立备份目录（保持原始相对路径与文件名）；若外部备份目录跨卷则自动回落至同卷隐藏子目录。
     fn move_to_backup(
         &mut self,
@@ -529,9 +540,9 @@ impl BackupState {
         total_retries: &mut u32,
     ) -> io::Result<PathBuf> {
         if !self.using_fallback
-            && let Some(ext_root) = self.external_dir.clone()
+            && let Some(ext_root) = self.external_dir.as_deref()
         {
-            let backup_path = build_preserved_path(&ext_root, &self.target_root, dest);
+            let backup_path = build_preserved_path(ext_root, &self.target_root, dest);
             if let Some(parent) = backup_path.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -545,7 +556,9 @@ impl BackupState {
                 total_retries,
             ) {
                 Ok(()) => {
-                    self.used_dir = Some(ext_root);
+                    if self.used_dir.is_none() {
+                        self.used_dir = self.external_dir.clone();
+                    }
                     return Ok(backup_path);
                 }
                 Err(err) if is_cross_device_error(&err) => {
@@ -556,8 +569,13 @@ impl BackupState {
             }
         }
 
-        let fb_root = self.ensure_fallback_dir().to_path_buf();
-        let backup_path = build_preserved_path(&fb_root, &self.target_root, dest);
+        let fb_root = self.fallback_dir.get_or_insert_with(|| {
+            let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+            self.target_root
+                .join(FALLBACK_ROLLBACK_DIR_NAME)
+                .join(format!("run-{}-{seq}", std::process::id()))
+        });
+        let backup_path = build_preserved_path(fb_root, &self.target_root, dest);
         if let Some(parent) = backup_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -570,13 +588,15 @@ impl BackupState {
             fs_ops,
             total_retries,
         )?;
-        self.used_dir = Some(fb_root);
+        if self.used_dir.as_deref() != self.fallback_dir.as_deref() {
+            self.used_dir = self.fallback_dir.clone();
+        }
         Ok(backup_path)
     }
 
     fn cleanup_if_empty_fallback(&self) {
         if let Some(fb) = &self.fallback_dir {
-            let _ = fs::remove_dir_all(fb);
+            let _ = remove_dir_all_bounded(fb, MAX_DIR_TRAVERSAL_DEPTH);
             let parent = self.target_root.join(FALLBACK_ROLLBACK_DIR_NAME);
             let _ = fs::remove_dir(&parent);
         }
@@ -590,6 +610,7 @@ fn apply_transaction_internal(
     options: &FileTransactionOptions,
     fs_ops: &dyn TransactionFs,
 ) -> UpdateResult<AtomicTransactionResult> {
+    validate_transaction_file_count(entries.len(), removals.len())?;
     if entries.is_empty() && removals.is_empty() {
         return Ok(AtomicTransactionResult {
             replaced_paths: Vec::new(),
@@ -606,6 +627,7 @@ fn apply_transaction_internal(
 
     let mut backup_state = BackupState::new(target_root.clone(), options.backup_dir.clone());
     let mut cross_dev_staging_run: Option<PathBuf> = None;
+    let mut io_buf: Option<Vec<u8>> = None;
     let mut committed: Vec<CommittedOp> = Vec::with_capacity(entries.len() + removals.len());
     let mut replaced_paths = Vec::with_capacity(entries.len());
     let mut removed_paths = Vec::with_capacity(removals.len());
@@ -654,6 +676,7 @@ fn apply_transaction_internal(
             entry,
             &target_root,
             &mut cross_dev_staging_run,
+            &mut io_buf,
             options,
             fs_ops,
             &mut total_retries,
@@ -685,9 +708,9 @@ fn apply_transaction_internal(
         }
 
         if let Some(Some(expected)) = post_verify_sha256.get(idx) {
-            let dest_label = entry.dest.display().to_string();
+            let buf = io_buf.get_or_insert_with(|| vec![0u8; STREAM_IO_BUFFER_BYTES]);
             if let Err(verify_err) =
-                ChecksumVerifier::verify_file(&dest_label, &entry.dest, expected)
+                verify_file_sha256_streaming_with_buf(&entry.dest, &entry.dest, expected, buf)
             {
                 cleanup_path(&entry.dest, entry.kind);
                 let mut current_ok = true;
@@ -760,12 +783,12 @@ fn apply_transaction_internal(
     // 第四阶段：默认延迟保留备份目录；仅在显式开启 `cleanup_backup_on_commit` 时立即清理
     let reported_backup_dir = if options.cleanup_backup_on_commit {
         if let Some(ref dir) = backup_state.used_dir {
-            let _ = fs::remove_dir_all(dir);
+            let _ = remove_dir_all_bounded(dir, MAX_DIR_TRAVERSAL_DEPTH);
         }
         backup_state.cleanup_if_empty_fallback();
         None
     } else {
-        backup_state.used_dir.clone()
+        backup_state.used_dir
     };
 
     Ok(AtomicTransactionResult {
@@ -782,6 +805,7 @@ fn install_staged_entry(
     entry: &SwapEntry,
     target_root: &Path,
     cross_dev_staging_run: &mut Option<PathBuf>,
+    io_buf: &mut Option<Vec<u8>>,
     options: &FileTransactionOptions,
     fs_ops: &dyn TransactionFs,
     total_retries: &mut u32,
@@ -821,13 +845,22 @@ fn install_staged_entry(
             }
             cleanup_path(&staged_copy, entry.kind);
 
-            match entry.kind {
+            let buf = io_buf.get_or_insert_with(|| vec![0u8; STREAM_IO_BUFFER_BYTES]);
+            let copy_res = match entry.kind {
                 SwapKind::Executable | SwapKind::RegularFile => {
-                    fs::copy(&entry.staged, &staged_copy)?;
+                    copy_file_streaming(&entry.staged, &staged_copy, buf).map(|_| ())
                 }
-                SwapKind::Directory => {
-                    copy_dir_recursive(&entry.staged, &staged_copy)?;
-                }
+                SwapKind::Directory => copy_dir_bounded(
+                    &entry.staged,
+                    &staged_copy,
+                    MAX_DIR_TRAVERSAL_DEPTH,
+                    MAX_COPY_DIR_FILES,
+                    buf,
+                ),
+            };
+            if let Err(copy_err) = copy_res {
+                cleanup_path(&staged_copy, entry.kind);
+                return Err(copy_err);
             }
             #[cfg(unix)]
             if entry.kind == SwapKind::Executable {
@@ -911,13 +944,15 @@ fn infer_target_root(entries: &[SwapEntry], removals: &[PathBuf]) -> PathBuf {
     };
     let mut common: Vec<Component<'_>> = first.components().collect();
     for path in parents {
-        let comps: Vec<Component<'_>> = path.components().collect();
         let shared = common
             .iter()
-            .zip(comps.iter())
-            .take_while(|(a, b)| a == b)
+            .zip(path.components())
+            .take_while(|(a, b)| *a == b)
             .count();
         common.truncate(shared);
+        if common.is_empty() {
+            break;
+        }
     }
     if common.is_empty() {
         first.to_path_buf()
@@ -928,29 +963,364 @@ fn infer_target_root(entries: &[SwapEntry], removals: &[PathBuf]) -> PathBuf {
 
 fn cleanup_cross_dev_staging(target_root: &Path, run_dir: Option<&Path>) {
     if let Some(dir) = run_dir {
-        let _ = fs::remove_dir_all(dir);
+        let _ = remove_dir_all_bounded(dir, MAX_DIR_TRAVERSAL_DEPTH);
         let parent = target_root.join(CROSS_DEVICE_STAGING_DIR_NAME);
         let _ = fs::remove_dir(&parent);
     }
 }
 
-/// 递归复制目录树（跳过符号链接以防安装目录指向外部敏感路径）。
-fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            copy_dir_recursive(&from, &to)?;
-        } else if file_type.is_symlink() {
-            continue;
-        } else {
-            fs::copy(&from, &to)?;
+/// 使用固定缓冲区流式复制单个文件（降低大二进制跨卷更新时的峰值内存占用）。
+fn copy_file_streaming(src: &Path, dst: &Path, buf: &mut [u8]) -> io::Result<u64> {
+    let mut reader = fs::File::open(src)?;
+    let src_perms = reader.metadata()?.permissions();
+    let mut writer = fs::File::create(dst)?;
+    let mut total = 0u64;
+    loop {
+        match reader.read(buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                writer.write_all(&buf[..n])?;
+                total = total.saturating_add(n as u64);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    writer.flush()?;
+    let _ = fs::set_permissions(dst, src_perms);
+    Ok(total)
+}
+
+/// 有界深度与文件数上限的目录树复制（显式栈遍历并跳过符号链接，复用固定 I/O 缓冲区）。
+fn copy_dir_bounded(
+    src: &Path,
+    dst: &Path,
+    max_depth: usize,
+    max_files: usize,
+    io_buf: &mut [u8],
+) -> io::Result<()> {
+    let mut stack: Vec<(PathBuf, PathBuf, usize)> = vec![(src.to_path_buf(), dst.to_path_buf(), 0)];
+    let mut copied_files = 0usize;
+
+    while let Some((cur_src, cur_dst, depth)) = stack.pop() {
+        if depth > max_depth {
+            return Err(io::Error::other(format!(
+                "directory copy depth exceeded limit ({max_depth}) at `{}`",
+                cur_src.display()
+            )));
+        }
+        fs::create_dir_all(&cur_dst)?;
+        for entry in fs::read_dir(&cur_src)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() {
+                continue;
+            }
+            let from = entry.path();
+            let to = cur_dst.join(entry.file_name());
+            if file_type.is_dir() {
+                let next_depth = depth + 1;
+                if next_depth > max_depth {
+                    return Err(io::Error::other(format!(
+                        "directory copy depth exceeded limit ({max_depth}) at `{}`",
+                        from.display()
+                    )));
+                }
+                stack.push((from, to, next_depth));
+            } else {
+                copied_files += 1;
+                if copied_files > max_files {
+                    return Err(io::Error::other(format!(
+                        "directory copy file count exceeded limit ({max_files})"
+                    )));
+                }
+                copy_file_streaming(&from, &to, io_buf)?;
+            }
         }
     }
     Ok(())
+}
+
+/// 有界递归深度的目录树删除（不跟随符号链接，使用显式栈避免栈溢出）。
+fn remove_dir_all_bounded(root: &Path, max_depth: usize) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(root) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return fs::remove_file(root);
+    }
+
+    let mut stack: Vec<(PathBuf, usize, bool)> = vec![(root.to_path_buf(), 0, false)];
+    while let Some((dir, depth, expanded)) = stack.pop() {
+        if expanded {
+            fs::remove_dir(&dir)?;
+            continue;
+        }
+        if depth > max_depth {
+            return Err(io::Error::other(format!(
+                "directory cleanup depth exceeded limit ({max_depth}) at `{}`",
+                dir.display()
+            )));
+        }
+        stack.push((dir.clone(), depth, true));
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            let child = entry.path();
+            if file_type.is_symlink() || !file_type.is_dir() {
+                fs::remove_file(&child)?;
+            } else {
+                let next_depth = depth + 1;
+                if next_depth > max_depth {
+                    return Err(io::Error::other(format!(
+                        "directory cleanup depth exceeded limit ({max_depth}) at `{}`",
+                        child.display()
+                    )));
+                }
+                stack.push((child, next_depth, false));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 零第三方依赖的增量流式 FIPS 180-4 SHA-256 哈希器（仅占常数级内存）。
+struct StreamingSha256 {
+    state: [u32; 8],
+    block: [u8; 64],
+    block_len: usize,
+    total_bytes: u64,
+}
+
+impl StreamingSha256 {
+    const fn new() -> Self {
+        Self {
+            state: [
+                0x6a09_e667,
+                0xbb67_ae85,
+                0x3c6e_f372,
+                0xa54f_f53a,
+                0x510e_527f,
+                0x9b05_688c,
+                0x1f83_d9ab,
+                0x5be0_cd19,
+            ],
+            block: [0u8; 64],
+            block_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+
+        if self.block_len > 0 {
+            let take = (64 - self.block_len).min(data.len());
+            self.block[self.block_len..self.block_len + take].copy_from_slice(&data[..take]);
+            self.block_len += take;
+            data = &data[take..];
+            if self.block_len == 64 {
+                Self::compress_block(&mut self.state, &self.block);
+                self.block_len = 0;
+            }
+        }
+
+        let (chunks, rest) = data.as_chunks::<64>();
+        for chunk in chunks {
+            Self::compress_block(&mut self.state, chunk);
+        }
+
+        if !rest.is_empty() {
+            self.block[..rest.len()].copy_from_slice(rest);
+            self.block_len = rest.len();
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.block[self.block_len] = 0x80;
+        self.block_len += 1;
+
+        if self.block_len > 56 {
+            self.block[self.block_len..64].fill(0);
+            Self::compress_block(&mut self.state, &self.block);
+            self.block_len = 0;
+        }
+        self.block[self.block_len..56].fill(0);
+        self.block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress_block(&mut self.state, &self.block);
+
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            for shift in (0..8).rev() {
+                let nibble = ((word >> (shift * 4)) & 0x0f) as usize;
+                out.push(HEX[nibble] as char);
+            }
+        }
+        out
+    }
+
+    fn compress_block(h: &mut [u32; 8], chunk: &[u8; 64]) {
+        const K: [u32; 64] = [
+            0x428a_2f98,
+            0x7137_4491,
+            0xb5c0_fbcf,
+            0xe9b5_dba5,
+            0x3956_c25b,
+            0x59f1_11f1,
+            0x923f_82a4,
+            0xab1c_5ed5,
+            0xd807_aa98,
+            0x1283_5b01,
+            0x2431_85be,
+            0x550c_7dc3,
+            0x72be_5d74,
+            0x80de_b1fe,
+            0x9bdc_06a7,
+            0xc19b_f174,
+            0xe49b_69c1,
+            0xefbe_4786,
+            0x0fc1_9dc6,
+            0x240c_a1cc,
+            0x2de9_2c6f,
+            0x4a74_84aa,
+            0x5cb0_a9dc,
+            0x76f9_88da,
+            0x983e_5152,
+            0xa831_c66d,
+            0xb003_27c8,
+            0xbf59_7fc7,
+            0xc6e0_0bf3,
+            0xd5a7_9147,
+            0x06ca_6351,
+            0x1429_2967,
+            0x27b7_0a85,
+            0x2e1b_2138,
+            0x4d2c_6dfc,
+            0x5338_0d13,
+            0x650a_7354,
+            0x766a_0abb,
+            0x81c2_c92e,
+            0x9272_2c85,
+            0xa2bf_e8a1,
+            0xa81a_664b,
+            0xc24b_8b70,
+            0xc76c_51a3,
+            0xd192_e819,
+            0xd699_0624,
+            0xf40e_3585,
+            0x106a_a070,
+            0x19a4_c116,
+            0x1e37_6c08,
+            0x2748_774c,
+            0x34b0_bcb5,
+            0x391c_0cb3,
+            0x4ed8_aa4a,
+            0x5b9c_ca4f,
+            0x682e_6ff3,
+            0x748f_82ee,
+            0x78a5_636f,
+            0x84c8_7814,
+            0x8cc7_0208,
+            0x90be_fffa,
+            0xa450_6ceb,
+            0xbef9_a3f7,
+            0xc671_78f2,
+        ];
+
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+}
+
+/// 使用固定缓冲区流式计算本地文件 SHA-256 并与预期摘要比对（零全量读入内存）。
+pub(crate) fn verify_file_sha256_streaming(
+    asset_path: &Path,
+    file_path: &Path,
+    expected_hex: &str,
+) -> UpdateResult<String> {
+    let mut buf = vec![0u8; STREAM_IO_BUFFER_BYTES];
+    verify_file_sha256_streaming_with_buf(asset_path, file_path, expected_hex, &mut buf)
+}
+
+/// 复用调用方提供的固定缓冲区流式校验本地文件 SHA-256（批量校验时仅分配一次缓冲）。
+pub(crate) fn verify_file_sha256_streaming_with_buf(
+    asset_path: &Path,
+    file_path: &Path,
+    expected_hex: &str,
+    buf: &mut [u8],
+) -> UpdateResult<String> {
+    let mut file = fs::File::open(file_path)?;
+    let mut hasher = StreamingSha256::new();
+    loop {
+        match file.read(buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(UpdateError::Io(err)),
+        }
+    }
+    let actual = hasher.finalize_hex();
+    let expected_trimmed = expected_hex.trim();
+    if !actual.eq_ignore_ascii_case(expected_trimmed) {
+        return Err(UpdateError::ChecksumMismatch {
+            asset: asset_path.display().to_string(),
+            expected: expected_trimmed.to_ascii_lowercase(),
+            actual,
+        });
+    }
+    Ok(actual)
 }
 
 /// 逆序回滚所有已提交的替换与删除条目。
@@ -1020,7 +1390,7 @@ fn cleanup_path(path: &Path, kind: SwapKind) {
             let _ = fs::remove_file(path);
         }
         SwapKind::Directory => {
-            let _ = fs::remove_dir_all(path);
+            let _ = remove_dir_all_bounded(path, MAX_DIR_TRAVERSAL_DEPTH);
         }
     }
 }
@@ -1053,8 +1423,11 @@ pub fn cleanup_old_backups(dir: &Path, target_name: &str) -> usize {
             continue;
         }
         let path = entry.path();
-        let ok = if path.is_dir() {
-            fs::remove_dir_all(&path).is_ok()
+        let is_real_dir = entry
+            .file_type()
+            .is_ok_and(|ft| !ft.is_symlink() && ft.is_dir());
+        let ok = if is_real_dir {
+            remove_dir_all_bounded(&path, MAX_DIR_TRAVERSAL_DEPTH).is_ok()
         } else {
             fs::remove_file(&path).is_ok()
         };
@@ -1095,8 +1468,11 @@ pub fn cleanup_stale_backup_dirs(backup_parent: &Path, keep_dir: Option<&Path>) 
         {
             continue;
         }
-        let ok = if path.is_dir() {
-            fs::remove_dir_all(&path).is_ok()
+        let is_real_dir = entry
+            .file_type()
+            .is_ok_and(|ft| !ft.is_symlink() && ft.is_dir());
+        let ok = if is_real_dir {
+            remove_dir_all_bounded(&path, MAX_DIR_TRAVERSAL_DEPTH).is_ok()
         } else {
             fs::remove_file(&path).is_ok()
         };
@@ -1470,5 +1846,117 @@ mod tests {
         assert_eq!(mock_perm.sleeps.lock().unwrap().len(), 2);
         assert_eq!(fs::read(&file_a).unwrap(), b"a-v2");
         assert_eq!(fs::read(&file_b).unwrap(), b"b-v2");
+    }
+
+    #[test]
+    fn streaming_sha256_matches_reference_across_block_and_buffer_boundaries() {
+        let tmp = TestTempDir::new("streaming-sha256");
+        let sizes = [
+            0usize,
+            1,
+            55,
+            56,
+            63,
+            64,
+            65,
+            127,
+            128,
+            STREAM_IO_BUFFER_BYTES - 1,
+            STREAM_IO_BUFFER_BYTES,
+            STREAM_IO_BUFFER_BYTES + 1,
+            STREAM_IO_BUFFER_BYTES * 2 + 137,
+        ];
+        let mut buf = vec![0u8; STREAM_IO_BUFFER_BYTES];
+        for &size in &sizes {
+            let payload: Vec<u8> = (0..size)
+                .map(|i| u8::try_from((i * 31 + 17) % 251).expect("byte"))
+                .collect();
+            let expected = sha256_hex(&payload);
+            let file_path = write_test_file(tmp.path(), &format!("blob-{size}.bin"), &payload);
+
+            let actual = verify_file_sha256_streaming_with_buf(
+                &file_path,
+                &file_path,
+                &expected.to_ascii_uppercase(),
+                &mut buf,
+            )
+            .expect("streaming sha256 must match reference");
+            assert_eq!(actual, expected, "mismatch for size={size}");
+        }
+
+        let sample = write_test_file(tmp.path(), "mismatch.bin", b"hello-streaming");
+        let err = verify_file_sha256_streaming(&sample, &sample, &"0".repeat(64))
+            .expect_err("wrong digest must return ChecksumMismatch");
+        assert!(matches!(err, UpdateError::ChecksumMismatch { .. }));
+    }
+
+    #[test]
+    fn transaction_rejects_file_count_exceeding_hard_limit_without_disk_mutation() {
+        let tmp = TestTempDir::new("tx-limit");
+        let removals: Vec<PathBuf> = (0..=MAX_TRANSACTION_FILES)
+            .map(|idx| tmp.path().join(format!("item-{idx}.bin")))
+            .collect();
+        let err = apply_file_transaction(&[], &removals)
+            .expect_err("transaction exceeding MAX_TRANSACTION_FILES must fail");
+        assert!(matches!(
+            err,
+            UpdateError::InstallFailed {
+                rolled_back: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn remove_dir_all_bounded_enforces_depth_limit() {
+        let tmp = TestTempDir::new("bounded-remove");
+        let nested_root = tmp.path().join("deep");
+        let mut cur = nested_root.clone();
+        for level in 0..5 {
+            cur = cur.join(format!("d{level}"));
+        }
+        fs::create_dir_all(&cur).expect("create nested dirs");
+        write_test_file(&cur, "leaf.txt", b"payload");
+
+        let err = remove_dir_all_bounded(&nested_root, 3)
+            .expect_err("depth exceeding max_depth must fail");
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(nested_root.exists());
+
+        remove_dir_all_bounded(&nested_root, 5).expect("depth within limit must succeed");
+        assert!(!nested_root.exists());
+    }
+
+    #[test]
+    fn copy_dir_bounded_enforces_depth_and_file_count_and_streams_large_files() {
+        let tmp = TestTempDir::new("bounded-copy");
+        let src_dir = tmp.path().join("src");
+        let dst_dir = tmp.path().join("dst");
+        let mut cur = src_dir.clone();
+        for level in 0..4 {
+            cur = cur.join(format!("l{level}"));
+        }
+        let large_payload: Vec<u8> = (0..(STREAM_IO_BUFFER_BYTES + 2048))
+            .map(|i| u8::try_from(i % 251).expect("byte"))
+            .collect();
+        write_test_file(&cur, "large.bin", &large_payload);
+
+        let mut io_buf = vec![0u8; STREAM_IO_BUFFER_BYTES];
+        let depth_err = copy_dir_bounded(&src_dir, &dst_dir, 2, 100, &mut io_buf)
+            .expect_err("copy exceeding max_depth must fail");
+        assert_eq!(depth_err.kind(), io::ErrorKind::Other);
+
+        let dst_dir2 = tmp.path().join("dst-limit");
+        let count_err = copy_dir_bounded(&src_dir, &dst_dir2, 8, 0, &mut io_buf)
+            .expect_err("copy exceeding max_files must fail");
+        assert_eq!(count_err.kind(), io::ErrorKind::Other);
+
+        let dst_ok = tmp.path().join("dst-ok");
+        copy_dir_bounded(&src_dir, &dst_ok, 8, 100, &mut io_buf)
+            .expect("bounded streaming copy should succeed");
+        assert_eq!(
+            fs::read(dst_ok.join("l0/l1/l2/l3/large.bin")).unwrap(),
+            large_payload
+        );
     }
 }
