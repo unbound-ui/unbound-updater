@@ -15,7 +15,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
@@ -76,6 +76,42 @@ pub const MIN_MANUAL_DOWNLOAD_THREADS: u8 = 1;
 pub const MAX_DOWNLOAD_THREADS: u8 = 16;
 /// 自适应模式显式配置非零上限时的最小值。
 pub const MIN_ADAPTIVE_MAX_DOWNLOAD_THREADS: u8 = 2;
+/// 网络配置文件（TOML/JSON）单次读取、导入与持久化允许的最大字节数（512 KiB）。
+pub const MAX_NETWORK_PROFILE_BYTES: usize = 512 * 1024;
+/// 单个网络档案允许的最大镜像规则总数。
+pub const MAX_MIRROR_RULES: usize = 128;
+/// 单条镜像规则允许的最大源匹配模式数量。
+pub const MAX_MIRROR_RULE_MATCH_PATTERNS: usize = 32;
+/// 代理 `no_proxy` 列表允许的最大条目数。
+pub const MAX_NO_PROXY_ENTRIES: usize = 256;
+/// `seeded_builtin_ids` 集合允许的最大条目数。
+pub const MAX_SEEDED_BUILTIN_IDS: usize = 128;
+/// 单条镜像规则 ID 允许的最大字节长度。
+pub const MAX_MIRROR_RULE_ID_LEN: usize = 128;
+/// 单条镜像规则名称允许的最大字节长度。
+pub const MAX_MIRROR_RULE_NAME_LEN: usize = 256;
+/// 单条镜像规则目标地址/模板允许的最大字节长度。
+pub const MAX_MIRROR_RULE_TARGET_LEN: usize = 2048;
+/// 单条镜像规则匹配模式允许的最大字节长度。
+pub const MAX_MIRROR_PATTERN_LEN: usize = 512;
+/// 单条 `no_proxy` 规则允许的最大字节长度。
+pub const MAX_NO_PROXY_ENTRY_LEN: usize = 256;
+/// 手动代理主机名允许的最大字节长度（RFC 1035 上限）。
+pub const MAX_PROXY_HOST_LEN: usize = 255;
+/// 手动代理认证字段（用户名/密码）允许的最大字节长度。
+pub const MAX_PROXY_AUTH_FIELD_LEN: usize = 512;
+
+#[derive(Serialize)]
+struct RedactedNetworkProfileRef<'a> {
+    schema_version: u32,
+    proxy: NetworkProxyConfig,
+    download: NetworkDownloadConfig,
+    mirror_routing_mode: MirrorRoutingMode,
+    mirror_rules: &'a [UrlMirrorRule],
+    builtin_mirrors_seeded: bool,
+    seeded_builtin_ids: &'a BTreeSet<String>,
+    remote_mirrors_revision: u64,
+}
 
 /// 下载并发控制模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -452,88 +488,131 @@ impl SharedNetworkProfile {
             )));
         }
 
-        let disabled_builtin_ids: HashSet<String> = self
-            .mirror_rules
-            .iter()
-            .filter(|rule| rule.is_builtin_github_mirror() && !rule.enabled)
-            .map(|rule| rule.id.clone())
-            .collect();
-        let custom_rules: Vec<UrlMirrorRule> = self
-            .mirror_rules
-            .iter()
-            .filter(|rule| !rule.is_builtin_github_mirror())
-            .cloned()
-            .collect();
+        let mut disabled_builtin_ids = HashSet::new();
+        let mut custom_count = 0usize;
+        for rule in &self.mirror_rules {
+            if rule.is_builtin_github_mirror() {
+                if !rule.enabled {
+                    disabled_builtin_ids.insert(rule.id.as_str());
+                }
+            } else {
+                custom_count += 1;
+            }
+        }
 
-        let mut next_builtins = Vec::with_capacity(catalog.mirrors.len());
+        let total_rules = catalog.mirrors.len().saturating_add(custom_count);
+        if total_rules > MAX_MIRROR_RULES {
+            return Err(UpdaterError::InvalidConfig(format!(
+                "applying remote mirror catalog would exceed max mirror rules ({total_rules} > {MAX_MIRROR_RULES})"
+            )));
+        }
+
+        let mut next_rules = Vec::with_capacity(total_rules);
         let mut next_seeded_ids = self.seeded_builtin_ids.clone();
         for rule in &catalog.mirrors {
             let mut updated = rule.clone();
             updated.last_latency_ms = None;
-            if disabled_builtin_ids.contains(&updated.id) {
+            if disabled_builtin_ids.contains(updated.id.as_str()) {
                 updated.enabled = false;
             }
             next_seeded_ids.insert(updated.id.clone());
-            next_builtins.push(updated);
+            next_rules.push(updated);
         }
+        next_rules.extend(
+            self.mirror_rules
+                .iter()
+                .filter(|rule| !rule.is_builtin_github_mirror())
+                .cloned(),
+        );
 
-        let applied_count = next_builtins.len();
-        let mut candidate = self.clone();
-        candidate.mirror_rules = next_builtins;
-        candidate.mirror_rules.extend(custom_rules);
-        candidate.remote_mirrors_revision = catalog.revision;
-        candidate.schema_version = NETWORK_PROFILE_SCHEMA_VERSION;
-        candidate.builtin_mirrors_seeded = true;
-        candidate.seeded_builtin_ids = next_seeded_ids;
+        let applied_count = catalog.mirrors.len();
+        let candidate = Self {
+            schema_version: NETWORK_PROFILE_SCHEMA_VERSION,
+            proxy: self.proxy.clone(),
+            download: self.download,
+            mirror_routing_mode: self.mirror_routing_mode,
+            mirror_rules: next_rules,
+            builtin_mirrors_seeded: true,
+            seeded_builtin_ids: next_seeded_ids,
+            remote_mirrors_revision: catalog.revision,
+        };
         candidate.validate()?;
 
         *self = candidate;
         Ok(applied_count)
     }
 
+    fn redacted_serialize_view(&self) -> RedactedNetworkProfileRef<'_> {
+        RedactedNetworkProfileRef {
+            schema_version: self.schema_version,
+            proxy: self.proxy.redacted_clone(),
+            download: self.download,
+            mirror_routing_mode: self.mirror_routing_mode,
+            mirror_rules: &self.mirror_rules,
+            builtin_mirrors_seeded: self.builtin_mirrors_seeded,
+            seeded_builtin_ids: &self.seeded_builtin_ids,
+            remote_mirrors_revision: self.remote_mirrors_revision,
+        }
+    }
+
     /// 导出为脱敏 TOML 文本（已剥离代理密码）。
     pub fn export_toml_redacted(&self) -> UpdaterResult<String> {
-        toml::to_string_pretty(&self.redacted_for_export()).map_err(|err| {
-            UpdaterError::InvalidConfig(format!("failed to serialize profile as TOML: {err}"))
-        })
+        let serialized =
+            toml::to_string_pretty(&self.redacted_serialize_view()).map_err(|err| {
+                UpdaterError::InvalidConfig(format!("failed to serialize profile as TOML: {err}"))
+            })?;
+        check_profile_payload_len(serialized.len(), "serialized TOML network profile")?;
+        Ok(serialized)
     }
 
     /// 导出为脱敏 JSON 文本（已剥离代理密码）。
     pub fn export_json_redacted(&self) -> UpdaterResult<String> {
-        serde_json::to_string_pretty(&self.redacted_for_export()).map_err(|err| {
-            UpdaterError::InvalidConfig(format!("failed to serialize profile as JSON: {err}"))
-        })
+        let serialized =
+            serde_json::to_string_pretty(&self.redacted_serialize_view()).map_err(|err| {
+                UpdaterError::InvalidConfig(format!("failed to serialize profile as JSON: {err}"))
+            })?;
+        check_profile_payload_len(serialized.len(), "serialized JSON network profile")?;
+        Ok(serialized)
     }
 
     /// 序列化为用于本地 `0600` 受保护磁盘持久化的完整 TOML 文本。
     pub fn to_toml_persisted(&self) -> UpdaterResult<String> {
-        toml::to_string_pretty(self).map_err(|err| {
+        let serialized = toml::to_string_pretty(self).map_err(|err| {
             UpdaterError::InvalidConfig(format!("failed to serialize profile for disk: {err}"))
-        })
+        })?;
+        check_profile_payload_len(serialized.len(), "serialized network profile")?;
+        Ok(serialized)
     }
 
-    /// 从 TOML 文本解析网络档案（自动执行 v1 → v2 迁移与一次性内置镜像播种）。
+    /// 从 TOML 文本解析网络档案（强制体积上限校验，自动执行 Schema 迁移与一次性内置镜像播种）。
     pub fn from_toml_str(raw: &str) -> UpdaterResult<Self> {
+        check_profile_payload_len(raw.len(), "TOML network profile")?;
         let mut profile: Self = toml::from_str(raw).map_err(|err| {
             UpdaterError::InvalidConfig(format!("failed to parse TOML network profile: {err}"))
         })?;
         profile.validate()?;
-        profile.migrate_if_needed();
+        if profile.migrate_if_needed() {
+            profile.validate()?;
+        }
         Ok(profile)
     }
 
-    /// 从 JSON 文本解析网络档案（自动执行 v1 → v2 迁移与一次性内置镜像播种）。
+    /// 从 JSON 文本解析网络档案（强制体积上限校验，自动执行 Schema 迁移与一次性内置镜像播种）。
     pub fn from_json_str(raw: &str) -> UpdaterResult<Self> {
+        check_profile_payload_len(raw.len(), "JSON network profile")?;
         let mut profile: Self = serde_json::from_str(raw).map_err(|err| {
             UpdaterError::InvalidConfig(format!("failed to parse JSON network profile: {err}"))
         })?;
         profile.validate()?;
-        profile.migrate_if_needed();
+        if profile.migrate_if_needed() {
+            profile.validate()?;
+        }
         Ok(profile)
     }
 
     /// 自动识别 JSON 或 TOML 格式并导入网络档案。
     pub fn import_from_str(raw: &str) -> UpdaterResult<Self> {
+        check_profile_payload_len(raw.len(), "imported network profile")?;
         let trimmed = raw.trim();
         if trimmed.starts_with('{') {
             Self::from_json_str(trimmed)
@@ -554,7 +633,7 @@ impl SharedNetworkProfile {
         errors
     }
 
-    /// 校验网络档案版本号、代理配置与全部镜像规则合法性。
+    /// 校验网络档案版本号、代理配置、条目数量/字段长度上限与全部镜像规则合法性。
     pub fn validate(&self) -> UpdaterResult<()> {
         if self.schema_version < NETWORK_PROFILE_SCHEMA_VERSION_V1
             || self.schema_version > NETWORK_PROFILE_SCHEMA_VERSION
@@ -564,8 +643,137 @@ impl SharedNetworkProfile {
                 self.schema_version
             )));
         }
+
         self.proxy.validate()?;
+        if self.proxy.manual.host.len() > MAX_PROXY_HOST_LEN {
+            return Err(UpdaterError::InvalidConfig(format!(
+                "manual proxy host exceeds max length ({} > {MAX_PROXY_HOST_LEN} bytes)",
+                self.proxy.manual.host.len()
+            )));
+        }
+        if contains_control_chars(&self.proxy.manual.host) {
+            return Err(UpdaterError::InvalidConfig(String::from(
+                "manual proxy host cannot contain control characters",
+            )));
+        }
+        if let Some(auth) = &self.proxy.manual.auth {
+            if auth.username.len() > MAX_PROXY_AUTH_FIELD_LEN {
+                return Err(UpdaterError::InvalidConfig(format!(
+                    "proxy username exceeds max length ({} > {MAX_PROXY_AUTH_FIELD_LEN} bytes)",
+                    auth.username.len()
+                )));
+            }
+            if contains_control_chars(&auth.username) {
+                return Err(UpdaterError::InvalidConfig(String::from(
+                    "proxy username cannot contain control characters",
+                )));
+            }
+            if let Some(password) = &auth.password {
+                if password.len() > MAX_PROXY_AUTH_FIELD_LEN {
+                    return Err(UpdaterError::InvalidConfig(format!(
+                        "proxy password exceeds max length ({} > {MAX_PROXY_AUTH_FIELD_LEN} bytes)",
+                        password.len()
+                    )));
+                }
+                if contains_control_chars(password) {
+                    return Err(UpdaterError::InvalidConfig(String::from(
+                        "proxy password cannot contain control characters",
+                    )));
+                }
+            }
+        }
+        if self.proxy.no_proxy.len() > MAX_NO_PROXY_ENTRIES {
+            return Err(UpdaterError::InvalidConfig(format!(
+                "proxy no_proxy exceeds max entries ({} > {MAX_NO_PROXY_ENTRIES})",
+                self.proxy.no_proxy.len()
+            )));
+        }
+        for entry in &self.proxy.no_proxy {
+            if entry.len() > MAX_NO_PROXY_ENTRY_LEN {
+                return Err(UpdaterError::InvalidConfig(format!(
+                    "proxy no_proxy entry exceeds max length ({} > {MAX_NO_PROXY_ENTRY_LEN} bytes)",
+                    entry.len()
+                )));
+            }
+            if contains_control_chars(entry) {
+                return Err(UpdaterError::InvalidConfig(String::from(
+                    "proxy no_proxy entry cannot contain control characters",
+                )));
+            }
+        }
+
+        if self.seeded_builtin_ids.len() > MAX_SEEDED_BUILTIN_IDS {
+            return Err(UpdaterError::InvalidConfig(format!(
+                "seeded_builtin_ids exceeds max entries ({} > {MAX_SEEDED_BUILTIN_IDS})",
+                self.seeded_builtin_ids.len()
+            )));
+        }
+        for seeded_id in &self.seeded_builtin_ids {
+            if seeded_id.trim().is_empty()
+                || seeded_id.len() > MAX_MIRROR_RULE_ID_LEN
+                || contains_control_chars(seeded_id)
+            {
+                return Err(UpdaterError::InvalidConfig(format!(
+                    "invalid seeded_builtin_ids entry `{seeded_id}`"
+                )));
+            }
+        }
+
+        if self.mirror_rules.len() > MAX_MIRROR_RULES {
+            return Err(UpdaterError::InvalidConfig(format!(
+                "mirror_rules exceeds max entries ({} > {MAX_MIRROR_RULES})",
+                self.mirror_rules.len()
+            )));
+        }
+
+        let mut seen_ids = HashSet::with_capacity(self.mirror_rules.len());
         for rule in &self.mirror_rules {
+            let trimmed_id = rule.id.trim();
+            if trimmed_id.is_empty() {
+                return Err(UpdaterError::InvalidConfig(String::from(
+                    "mirror rule id cannot be empty",
+                )));
+            }
+            if rule.id.len() > MAX_MIRROR_RULE_ID_LEN || contains_control_chars(&rule.id) {
+                return Err(UpdaterError::InvalidConfig(format!(
+                    "invalid mirror rule id `{}` (max {MAX_MIRROR_RULE_ID_LEN} bytes, no control chars)",
+                    rule.id
+                )));
+            }
+            if !seen_ids.insert(trimmed_id) {
+                return Err(UpdaterError::InvalidConfig(format!(
+                    "duplicate mirror rule id `{trimmed_id}`"
+                )));
+            }
+            if rule.name.len() > MAX_MIRROR_RULE_NAME_LEN || contains_control_chars(&rule.name) {
+                return Err(UpdaterError::InvalidConfig(format!(
+                    "invalid mirror rule `{}` name (max {MAX_MIRROR_RULE_NAME_LEN} bytes, no control chars)",
+                    rule.id
+                )));
+            }
+            if rule.target.len() > MAX_MIRROR_RULE_TARGET_LEN
+                || contains_control_chars(&rule.target)
+            {
+                return Err(UpdaterError::InvalidConfig(format!(
+                    "invalid mirror rule `{}` target (max {MAX_MIRROR_RULE_TARGET_LEN} bytes, no control chars)",
+                    rule.id
+                )));
+            }
+            if rule.match_patterns.len() > MAX_MIRROR_RULE_MATCH_PATTERNS {
+                return Err(UpdaterError::InvalidConfig(format!(
+                    "mirror rule `{}` match_patterns exceeds max entries ({} > {MAX_MIRROR_RULE_MATCH_PATTERNS})",
+                    rule.id,
+                    rule.match_patterns.len()
+                )));
+            }
+            for pattern in &rule.match_patterns {
+                if pattern.len() > MAX_MIRROR_PATTERN_LEN || contains_control_chars(pattern) {
+                    return Err(UpdaterError::InvalidConfig(format!(
+                        "invalid match pattern in mirror rule `{}` (max {MAX_MIRROR_PATTERN_LEN} bytes, no control chars)",
+                        rule.id
+                    )));
+                }
+            }
             if let Err(err) = rule.validate_for_save() {
                 return Err(UpdaterError::InvalidConfig(format!(
                     "invalid mirror rule `{}`: {}",
@@ -645,8 +853,200 @@ fn config_root_dir() -> PathBuf {
     }
 }
 
-/// 将内容以同目录临时文件 + `sync_all` + Unix `0600` 权限 + 原子 `rename` 写入目标路径。
+fn contains_control_chars(value: &str) -> bool {
+    value.chars().any(char::is_control)
+}
+
+fn check_profile_payload_len(len: usize, label: &str) -> UpdaterResult<()> {
+    if len > MAX_NETWORK_PROFILE_BYTES {
+        return Err(UpdaterError::InvalidConfig(format!(
+            "{label} exceeds max size ({len} > {MAX_NETWORK_PROFILE_BYTES} bytes)"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+    ))]
+    {
+        0o400000
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        0o100000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+}
+
+fn ensure_writable_non_symlink_target(path: &Path) -> UpdaterResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(UpdaterError::InvalidConfig(format!(
+                    "refusing to write through symlink `{}`",
+                    path.display()
+                )));
+            }
+            if meta.is_dir() {
+                return Err(UpdaterError::InvalidConfig(format!(
+                    "refusing to overwrite directory `{}` with a file",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(UpdaterError::Io(err)),
+    }
+}
+
+/// 不跟随符号链接且带严格字节上限的文件读取（供配置与本地缓存安全复用）。
+pub(crate) fn read_file_bounded_no_symlink(
+    path: &Path,
+    max_bytes: usize,
+) -> UpdaterResult<(Vec<u8>, Option<SystemTime>, u64)> {
+    let lstat = fs::symlink_metadata(path)?;
+    if lstat.file_type().is_symlink() {
+        return Err(UpdaterError::InvalidConfig(format!(
+            "refusing to read from symlink `{}`",
+            path.display()
+        )));
+    }
+    if !lstat.is_file() {
+        return Err(UpdaterError::InvalidConfig(format!(
+            "refusing to read non-regular file `{}`",
+            path.display()
+        )));
+    }
+    if lstat.len() > max_bytes as u64 {
+        return Err(UpdaterError::InvalidConfig(format!(
+            "file `{}` exceeds max size ({} > {max_bytes} bytes)",
+            path.display(),
+            lstat.len()
+        )));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let nofollow = unix_o_nofollow_flag();
+        if nofollow != 0 {
+            opts.custom_flags(nofollow);
+        }
+    }
+
+    let file = opts.open(path).map_err(|err| {
+        if fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            UpdaterError::InvalidConfig(format!(
+                "refusing to read from symlink `{}`",
+                path.display()
+            ))
+        } else {
+            UpdaterError::Io(err)
+        }
+    })?;
+
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(UpdaterError::InvalidConfig(format!(
+            "refusing to read non-regular file `{}`",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != lstat.dev() || meta.ino() != lstat.ino() {
+            return Err(UpdaterError::InvalidConfig(format!(
+                "file `{}` changed unexpectedly during open",
+                path.display()
+            )));
+        }
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(UpdaterError::InvalidConfig(format!(
+            "file `{}` exceeds max size ({} > {max_bytes} bytes)",
+            path.display(),
+            meta.len()
+        )));
+    }
+
+    let cap = usize::try_from(meta.len())
+        .unwrap_or(max_bytes)
+        .min(max_bytes);
+    let mut bytes = Vec::with_capacity(cap);
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(UpdaterError::InvalidConfig(format!(
+            "file `{}` exceeds max size (> {max_bytes} bytes)",
+            path.display()
+        )));
+    }
+
+    let mtime = meta.modified().ok();
+    let len = bytes.len() as u64;
+    Ok((bytes, mtime, len))
+}
+
+fn read_to_string_bounded_no_symlink(
+    path: &Path,
+    max_bytes: usize,
+) -> UpdaterResult<(String, Option<SystemTime>, u64)> {
+    let (bytes, mtime, len) = read_file_bounded_no_symlink(path, max_bytes)?;
+    let text = String::from_utf8(bytes).map_err(|err| {
+        UpdaterError::InvalidConfig(format!(
+            "network profile `{}` is not valid UTF-8: {err}",
+            path.display()
+        ))
+    })?;
+    Ok((text, mtime, len))
+}
+
+/// 将内容以同目录临时文件 + `sync_all` + Unix `0600` 权限 + 拒绝符号链接 + 原子 `rename` 写入目标路径。
 pub fn write_file_atomic_private(path: &Path, content: &[u8]) -> UpdaterResult<()> {
+    ensure_writable_non_symlink_target(path)?;
+
     let parent = path.parent().ok_or_else(|| {
         UpdaterError::InvalidConfig(format!(
             "cannot resolve parent directory for `{}`",
@@ -670,16 +1070,19 @@ pub fn write_file_atomic_private(path: &Path, content: &[u8]) -> UpdaterResult<(
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
+            let nofollow = unix_o_nofollow_flag();
+            if nofollow != 0 {
+                opts.custom_flags(nofollow);
+            }
         }
         let mut file = opts.open(&tmp_path)?;
-        file.write_all(content)?;
-        file.sync_all()?;
-
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
+        file.write_all(content)?;
+        file.sync_all()?;
         Ok(())
     })();
 
@@ -688,11 +1091,19 @@ pub fn write_file_atomic_private(path: &Path, content: &[u8]) -> UpdaterResult<(
         return Err(err);
     }
 
+    if let Err(err) = ensure_writable_non_symlink_target(path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
     // Windows 上 fs::rename 目标存在时可能返回 AlreadyExists，做兼容原子替换
     #[cfg(windows)]
     {
         if let Err(rename_err) = fs::rename(&tmp_path, path) {
-            if path.exists() {
+            let existing_non_symlink = fs::symlink_metadata(path)
+                .map(|meta| !meta.file_type().is_symlink() && !meta.is_dir())
+                .unwrap_or(false);
+            if existing_non_symlink {
                 let _ = fs::remove_file(path);
                 if let Err(retry_err) = fs::rename(&tmp_path, path) {
                     let _ = fs::remove_file(&tmp_path);
@@ -726,6 +1137,7 @@ pub struct NetworkProfileStore {
     mode: NetworkProfileMode,
     cached_profile: SharedNetworkProfile,
     cached_mtime: Option<SystemTime>,
+    cached_len: Option<u64>,
     cached_source_path: Option<PathBuf>,
 }
 
@@ -743,6 +1155,7 @@ impl NetworkProfileStore {
             mode,
             cached_profile: SharedNetworkProfile::default(),
             cached_mtime: None,
+            cached_len: None,
             cached_source_path: None,
         }
     }
@@ -768,6 +1181,7 @@ impl NetworkProfileStore {
         if self.mode != mode {
             self.mode = mode;
             self.cached_mtime = None;
+            self.cached_len = None;
             self.cached_source_path = None;
         }
     }
@@ -802,53 +1216,97 @@ impl NetworkProfileStore {
         &self.cached_profile
     }
 
-    /// 基于文件 `mtime` 惰性热重载当前生效档案。
+    /// 基于文件 `mtime` 与文件长度惰性热重载当前生效档案（不跟随符号链接且受体积硬上限约束）。
     ///
     /// 返回 `(当前生效档案引用, 本次是否实际触发了磁盘重载)`：
     /// - 若目标文件不存在，返回默认档案并重置缓存；
-    /// - 若路径与 `mtime` 均未变化，直接复用内存缓存，零磁盘读取。
+    /// - 若路径、`mtime` 与字节长度均未变化，直接复用内存缓存，零磁盘读取且零额外堆分配。
     pub fn reload_if_changed(&mut self) -> UpdaterResult<(&SharedNetworkProfile, bool)> {
-        let active = self.active_path().to_path_buf();
-        let metadata = match fs::metadata(&active) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let changed = self.cached_source_path.as_deref() != Some(active.as_path())
-                    || self.cached_mtime.is_some();
-                if changed {
-                    self.cached_profile = SharedNetworkProfile::default();
-                    self.cached_mtime = None;
-                    self.cached_source_path = Some(active);
+        let metadata = {
+            let active = self.active_path();
+            match fs::symlink_metadata(active) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    let same_source = self.cached_source_path.as_deref() == Some(active);
+                    let changed =
+                        !same_source || self.cached_mtime.is_some() || self.cached_len.is_some();
+                    if changed {
+                        let active_owned = active.to_path_buf();
+                        self.cached_profile = SharedNetworkProfile::default();
+                        self.cached_mtime = None;
+                        self.cached_len = None;
+                        self.cached_source_path = Some(active_owned);
+                    }
+                    return Ok((&self.cached_profile, changed));
                 }
-                return Ok((&self.cached_profile, changed));
+                Err(err) => return Err(UpdaterError::Io(err)),
             }
-            Err(err) => return Err(UpdaterError::Io(err)),
         };
 
+        if metadata.file_type().is_symlink() {
+            return Err(UpdaterError::InvalidConfig(format!(
+                "refusing to load network profile from symlink `{}`",
+                self.active_path().display()
+            )));
+        }
+        if !metadata.is_file() {
+            return Err(UpdaterError::InvalidConfig(format!(
+                "refusing to load network profile from non-regular file `{}`",
+                self.active_path().display()
+            )));
+        }
+        if metadata.len() > MAX_NETWORK_PROFILE_BYTES as u64 {
+            return Err(UpdaterError::InvalidConfig(format!(
+                "network profile `{}` exceeds max size ({} > {MAX_NETWORK_PROFILE_BYTES} bytes)",
+                self.active_path().display(),
+                metadata.len()
+            )));
+        }
+
         let mtime = metadata.modified().ok();
-        let same_source = self.cached_source_path.as_deref() == Some(active.as_path());
-        if same_source && mtime.is_some() && self.cached_mtime == mtime {
+        let file_len = metadata.len();
+        let same_source = self.cached_source_path.as_deref() == Some(self.active_path());
+        if same_source
+            && mtime.is_some()
+            && self.cached_mtime == mtime
+            && self.cached_len == Some(file_len)
+        {
             return Ok((&self.cached_profile, false));
         }
 
-        let raw = fs::read_to_string(&active)?;
+        let (raw, read_mtime, read_len) =
+            read_to_string_bounded_no_symlink(self.active_path(), MAX_NETWORK_PROFILE_BYTES)?;
         let parsed = SharedNetworkProfile::from_toml_str(&raw)?;
         self.cached_profile = parsed;
-        self.cached_mtime = mtime;
-        self.cached_source_path = Some(active);
+        self.cached_mtime = read_mtime.or(mtime);
+        self.cached_len = Some(read_len);
+        if !same_source {
+            self.cached_source_path = Some(self.active_path().to_path_buf());
+        }
         Ok((&self.cached_profile, true))
     }
 
-    /// 原子保存网络档案至当前生效路径（受 `mode` 控制写入共享档案或应用覆盖档案）。
+    /// 原子保存网络档案至当前生效路径（受 `mode` 控制写入共享档案或应用覆盖档案，拒绝跟随符号链接）。
     pub fn save_active(&mut self, profile: &SharedNetworkProfile) -> UpdaterResult<()> {
         profile.validate()?;
-        let active = self.active_path().to_path_buf();
         let serialized = profile.to_toml_persisted()?;
-        write_file_atomic_private(&active, serialized.as_bytes())?;
-        self.cached_profile = profile.clone();
-        self.cached_mtime = fs::metadata(&active)
+        let active = self.active_path();
+        write_file_atomic_private(active, serialized.as_bytes())?;
+        let new_mtime = fs::symlink_metadata(active)
             .ok()
             .and_then(|meta| meta.modified().ok());
-        self.cached_source_path = Some(active);
+        let same_source = self.cached_source_path.as_deref() == Some(active);
+        let new_source = if same_source {
+            None
+        } else {
+            Some(active.to_path_buf())
+        };
+        self.cached_profile = profile.clone();
+        self.cached_mtime = new_mtime;
+        self.cached_len = Some(serialized.len() as u64);
+        if let Some(source) = new_source {
+            self.cached_source_path = Some(source);
+        }
         Ok(())
     }
 }
@@ -1553,5 +2011,150 @@ builtin = true
 
         // 二次调用必须幂等返回 false
         assert!(!profile.migrate_if_needed());
+    }
+
+    #[test]
+    fn oversized_toml_json_and_disk_profile_are_rejected_before_parsing() {
+        let oversized = "a".repeat(MAX_NETWORK_PROFILE_BYTES + 1);
+        assert!(
+            SharedNetworkProfile::from_toml_str(&oversized)
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds max size")
+        );
+        assert!(
+            SharedNetworkProfile::from_json_str(&oversized)
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds max size")
+        );
+        assert!(
+            SharedNetworkProfile::import_from_str(&oversized)
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds max size")
+        );
+
+        let dir = unique_temp_dir("oversized-file");
+        let shared = dir.join("network.toml");
+        fs::write(&shared, oversized.as_bytes()).unwrap();
+        let mut store = NetworkProfileStore::new(shared, None, NetworkProfileMode::InheritShared);
+        let err = store
+            .reload_if_changed()
+            .expect_err("oversized profile file must be rejected");
+        assert!(err.to_string().contains("exceeds max size"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_enforces_rule_counts_duplicate_ids_and_field_bounds() {
+        // 1. 超过最大镜像规则数
+        let mut too_many_rules = SharedNetworkProfile::default();
+        too_many_rules.mirror_rules.clear();
+        for idx in 0..=MAX_MIRROR_RULES {
+            too_many_rules.mirror_rules.push(UrlMirrorRule {
+                id: format!("custom-rule-{idx}"),
+                name: format!("Custom Rule {idx}"),
+                enabled: false,
+                mode: MirrorRuleMode::PrefixWrap,
+                match_patterns: vec![String::from("github.com")],
+                target: String::new(),
+                priority: 100,
+                bypass_proxy: true,
+                fallback_to_origin: true,
+                last_latency_ms: None,
+                builtin: false,
+            });
+        }
+        assert!(
+            too_many_rules
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("mirror_rules exceeds max entries")
+        );
+
+        // 2. 重复规则 ID 必须被拒绝
+        let mut dup_profile = SharedNetworkProfile::default();
+        let dup_rule = dup_profile.mirror_rules[0].clone();
+        dup_profile.mirror_rules.push(dup_rule);
+        assert!(
+            dup_profile
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate mirror rule id")
+        );
+
+        // 3. 空 ID 与控制字符字段必须被拒绝
+        let mut empty_id = SharedNetworkProfile::default();
+        empty_id.mirror_rules[0].id = String::from("   ");
+        assert!(empty_id.validate().is_err());
+
+        let mut ctrl_name = SharedNetworkProfile::default();
+        ctrl_name.mirror_rules[0].name = String::from("bad\nname");
+        assert!(ctrl_name.validate().is_err());
+
+        let mut ctrl_proxy_host = SharedNetworkProfile::default();
+        ctrl_proxy_host.proxy.manual.host = String::from("127.0.0.1\r\n");
+        assert!(ctrl_proxy_host.validate().is_err());
+
+        // 4. no_proxy 数量超限必须被拒绝
+        let mut too_many_no_proxy = SharedNetworkProfile::default();
+        too_many_no_proxy.proxy.no_proxy =
+            vec![String::from("example.com"); MAX_NO_PROXY_ENTRIES + 1];
+        assert!(
+            too_many_no_proxy
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("no_proxy exceeds max entries")
+        );
+
+        // 5. match_patterns 数量超限必须被拒绝
+        let mut too_many_patterns = SharedNetworkProfile::default();
+        too_many_patterns.mirror_rules[0].match_patterns =
+            vec![String::from("github.com"); MAX_MIRROR_RULE_MATCH_PATTERNS + 1];
+        assert!(
+            too_many_patterns
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("match_patterns exceeds max entries")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reload_and_atomic_write_refuse_to_follow_symlinks() {
+        let dir = unique_temp_dir("no-symlink");
+        let real_file = dir.join("real-network.toml");
+        let link_file = dir.join("link-network.toml");
+
+        let profile = SharedNetworkProfile::default();
+        let toml_text = profile.to_toml_persisted().unwrap();
+        fs::write(&real_file, toml_text.as_bytes()).unwrap();
+        std::os::unix::fs::symlink(&real_file, &link_file).unwrap();
+
+        let mut store =
+            NetworkProfileStore::new(link_file.clone(), None, NetworkProfileMode::InheritShared);
+        let load_err = store
+            .reload_if_changed()
+            .expect_err("reload_if_changed must refuse symlink");
+        assert!(load_err.to_string().contains("symlink"));
+
+        let save_err = store
+            .save_active(&profile)
+            .expect_err("save_active must refuse symlink");
+        assert!(save_err.to_string().contains("symlink"));
+
+        let write_err = write_file_atomic_private(&link_file, b"hello")
+            .expect_err("write_file_atomic_private must refuse symlink");
+        assert!(write_err.to_string().contains("symlink"));
+
+        // 确认符号链接指向的真实文件未被篡改
+        assert_eq!(fs::read_to_string(&real_file).unwrap(), toml_text);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
