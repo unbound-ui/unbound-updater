@@ -299,6 +299,9 @@ pub struct PendingUpdateHandoff {
     pub expires_at_unix_secs: u64,
     /// 是否需要 Windows UAC 提权执行。
     pub requires_elevation: bool,
+    /// 传给外部更新器 `--skip-installer-version-sync`（薄启动器自更新时保留游戏安装版本号）。
+    #[serde(default)]
+    pub skip_installer_version_sync: bool,
 }
 
 impl PendingUpdateHandoff {
@@ -387,7 +390,7 @@ impl PendingUpdateHandoff {
         wait_timeout_ms: u64,
         backup_dir: &Path,
     ) -> Vec<String> {
-        vec![
+        let mut args = vec![
             String::from("--wait-pid"),
             wait_pid.to_string(),
             String::from("--wait-timeout-ms"),
@@ -402,7 +405,11 @@ impl PendingUpdateHandoff {
             self.relaunch_exe.to_string_lossy().into_owned(),
             String::from("--log-file"),
             self.log_file.to_string_lossy().into_owned(),
-        ]
+        ];
+        if self.skip_installer_version_sync {
+            args.push(String::from("--skip-installer-version-sync"));
+        }
+        args
     }
 }
 
@@ -629,6 +636,7 @@ mod tests {
             created_at_unix_secs: now,
             expires_at_unix_secs: now + DEFAULT_HANDOFF_TTL_SECS,
             requires_elevation: false,
+            skip_installer_version_sync: false,
         };
         (updates_dir, target_dir, updater_bin, handoff)
     }
@@ -846,6 +854,7 @@ mod tests {
             created_at_unix_secs: 100,
             expires_at_unix_secs: 200,
             requires_elevation: false,
+            skip_installer_version_sync: false,
         };
         assert!(matches!(
             handoff.validate(500),

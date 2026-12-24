@@ -654,6 +654,8 @@ pub struct UpdateCheckSummary {
     pub install_capability: InstallCapability,
     /// 手动下载链接集合（镜像直链 / 原站直链 / Release 页面）。
     pub download_links: UpdateDownloadLinks,
+    /// 可选最低薄启动器版本要求（来自清单 `min_launcher_version`）。
+    pub min_launcher_version: Option<String>,
 }
 
 /// 隔离暂存与延迟重启就绪报告。
@@ -1322,6 +1324,7 @@ impl UpdateCoordinator {
                 delta,
                 install_capability,
                 download_links,
+                min_launcher_version: manifest.min_launcher_version,
             })
         })();
 
@@ -2394,6 +2397,7 @@ impl UpdateCoordinator {
                 created_at_unix_secs: now,
                 expires_at_unix_secs: now.saturating_add(DEFAULT_HANDOFF_TTL_SECS),
                 requires_elevation: capability.requires_elevation(),
+                skip_installer_version_sync: false,
             };
             let _ = handoff.persist_atomic(&req.updates_dir)?;
 
@@ -2646,6 +2650,7 @@ fn build_up_to_date_summary(req: &IncrementalUpdateRequest) -> UpdateCheckSummar
         },
         install_capability: detect_install_capability(&req.app_dir),
         download_links: UpdateDownloadLinks::default(),
+        min_launcher_version: None,
     }
 }
 
@@ -2811,6 +2816,7 @@ fn build_and_persist_handoff(
         created_at_unix_secs: now,
         expires_at_unix_secs: now.saturating_add(DEFAULT_HANDOFF_TTL_SECS),
         requires_elevation: capability.requires_elevation(),
+        skip_installer_version_sync: false,
     };
     let _ = handoff.persist_atomic(&req.updates_dir)?;
     Ok(handoff)
@@ -3379,6 +3385,7 @@ mod tests {
                 },
             ],
             removed_files: Vec::new(),
+            min_launcher_version: None,
             signature_ed25519_hex: None,
         };
 
@@ -3904,6 +3911,7 @@ mod tests {
             }],
             deltas: Vec::new(),
             removed_files: Vec::new(),
+            min_launcher_version: None,
             signature_ed25519_hex: Some("a".repeat(128)),
         };
         let manifest_bytes = manifest.to_json_pretty().into_bytes();
@@ -3998,6 +4006,7 @@ mod tests {
             }],
             deltas: Vec::new(),
             removed_files: Vec::new(),
+            min_launcher_version: None,
             signature_ed25519_hex: None,
         };
 
@@ -4184,6 +4193,7 @@ mod tests {
             deltas: Vec::new(),
             removed_files: Vec::new(),
             full_package: None,
+            min_launcher_version: None,
             signature_ed25519_hex: None,
         };
         inner = inner.insert(
@@ -4492,6 +4502,7 @@ mod tests {
             deltas: Vec::new(),
             removed_files: Vec::new(),
             full_package: None,
+            min_launcher_version: None,
             signature_ed25519_hex: None,
         };
 

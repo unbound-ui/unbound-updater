@@ -158,6 +158,9 @@ fn cmd_pack_manifest(args: &[String]) -> UpdateResult<()> {
             "--full-package-compression" => {
                 full_compression = Some(next_value(args, &mut i, flag)?);
             }
+            "--min-launcher-version" => {
+                opts.min_launcher_version = Some(next_value(args, &mut i, flag)?);
+            }
             other => {
                 return Err(UpdateError::InvalidManifest(format!(
                     "unknown option `{other}` for pack-manifest"

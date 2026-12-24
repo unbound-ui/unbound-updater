@@ -119,6 +119,8 @@ pub struct UpdateManifest {
     pub deltas: Vec<DeltaPatch>,
     /// 相对历史版本已废弃、需要在更新时事务性删除的文件相对路径列表。
     pub removed_files: Vec<String>,
+    /// 可选最低兼容启动器语义化版本号（双轨更新兼容门禁，缺省为 `None`）。
+    pub min_launcher_version: Option<String>,
     /// 可选 Ed25519 十六进制签名（128 位十六进制字符串，对应 64 字节签名）。
     pub signature_ed25519_hex: Option<String>,
 }
@@ -244,6 +246,7 @@ impl UpdateManifest {
             }
         }
 
+        let min_launcher_version = optional_string(&map, "min_launcher_version")?;
         let signature_ed25519_hex = optional_string(&map, "signature_ed25519_hex")?;
 
         let manifest = Self {
@@ -257,6 +260,7 @@ impl UpdateManifest {
             files,
             deltas,
             removed_files,
+            min_launcher_version,
             signature_ed25519_hex,
         };
         manifest.validate()?;
@@ -370,6 +374,12 @@ impl UpdateManifest {
                     "empty patch_url for `{norm}`"
                 )));
             }
+        }
+
+        if let Some(min_launcher) = &self.min_launcher_version {
+            SemVer::parse(min_launcher).map_err(|err| {
+                UpdateError::InvalidManifest(format!("invalid min_launcher_version: {err}"))
+            })?;
         }
 
         if let Some(sig) = &self.signature_ed25519_hex {
@@ -536,6 +546,13 @@ impl UpdateManifest {
             String::from("removed_files"),
             JsonValue::Array(removed_items),
         ));
+
+        if let Some(min_launcher) = &self.min_launcher_version {
+            root.push((
+                String::from("min_launcher_version"),
+                JsonValue::String(min_launcher.clone()),
+            ));
+        }
 
         if include_signature && let Some(sig) = &self.signature_ed25519_hex {
             root.push((
@@ -944,6 +961,8 @@ pub struct PackManifestOptions {
     pub compression: String,
     /// 可选全量兜底包元信息。
     pub full_package: Option<FullPackage>,
+    /// 可选最低兼容启动器语义化版本号（写入 `UpdateManifest.min_launcher_version`）。
+    pub min_launcher_version: Option<String>,
     /// 生成的单文件归档与差分补丁输出目录。
     pub out_dir: PathBuf,
     /// 生成的 `update-manifest.json` 输出路径。
@@ -966,6 +985,7 @@ impl Default for PackManifestOptions {
             patch_threshold: DEFAULT_PATCH_THRESHOLD,
             compression: String::from("none"),
             full_package: None,
+            min_launcher_version: None,
             out_dir: PathBuf::new(),
             out_manifest: PathBuf::new(),
         }
@@ -1225,6 +1245,7 @@ pub fn pack_manifest(opts: &PackManifestOptions) -> UpdateResult<PackManifestRep
         files,
         deltas,
         removed_files: removed_files.clone(),
+        min_launcher_version: opts.min_launcher_version.clone(),
         signature_ed25519_hex: None,
     };
     manifest.validate()?;
