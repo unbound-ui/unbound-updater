@@ -39,7 +39,8 @@ use crate::network::mirror::{
     select_diverse_race_candidates,
 };
 use crate::network::profile::{
-    ResolvedDownloadConcurrency, SharedNetworkProfile, write_file_atomic_private,
+    ResolvedDownloadConcurrency, SharedNetworkProfile, read_file_bounded_no_symlink,
+    write_file_atomic_private,
 };
 use unbound_updater_core::ManifestSignatureVerifier;
 
@@ -54,6 +55,18 @@ pub const DEFAULT_DOWNLOAD_CONNECTIONS: usize = 1;
 
 /// 单文件多线程 HTTP `Range` 分片下载允许的最大并发连接数上限。
 pub const MAX_DOWNLOAD_CONNECTIONS: usize = 16;
+
+/// 单文件多线程 HTTP `Range` 分片下载允许的最大单文件预分配体积上限（16 GiB，防止恶意超大 `Content-Length` 触发磁盘 DoS）。
+const MAX_CHUNKED_DOWNLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+/// 内存直读 JSON 响应体安全上限（16 MiB，防恶意镜像流式灌爆内存）。
+const MAX_IN_MEMORY_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// 内存直读通用响应体安全上限（256 MiB，防恶意远端无上限流式 OOM）。
+const MAX_IN_MEMORY_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
+
+/// 断点续传 `.part.meta.json` 元信息文件体积上限（64 KiB）。
+const MAX_PART_META_BYTES: usize = 64 * 1024;
 
 /// 触发单文件多线程分片下载的最小体积阈值（默认 4 MiB；更小文件直接单流下载避免探测开销）。
 pub const DEFAULT_MIN_CHUNKED_BYTES: u64 = 4 * 1024 * 1024;
@@ -1022,6 +1035,7 @@ impl MirrorHttpClient {
         let parsed_origin = Url::parse(origin_url).map_err(|err| {
             UpdaterError::InvalidUrl(format!("failed to parse `{origin_url}`: {err}"))
         })?;
+        validate_origin_url(&parsed_origin)?;
         self.execute_get(&parsed_origin, options, &mut on_chunk)
     }
 
@@ -1057,6 +1071,7 @@ impl MirrorHttpClient {
         let parsed_origin = Url::parse(origin_url).map_err(|err| {
             UpdaterError::InvalidUrl(format!("failed to parse `{origin_url}`: {err}"))
         })?;
+        validate_origin_url(&parsed_origin)?;
 
         let cancel_flag = req.options.cancel_flag.as_deref();
         let pause_flag = req.options.pause_flag.as_deref();
@@ -1068,9 +1083,14 @@ impl MirrorHttpClient {
 
         let part_path = part_file_path(&req.dest_path);
         let meta_path = part_meta_path(&req.dest_path);
+        ensure_not_symlink(&req.dest_path)?;
+        ensure_not_symlink(&part_path)?;
+        ensure_not_symlink(&meta_path)?;
 
         // 若目标文件已落盘且哈希与预期完全一致，直接复用已校验缓存
-        if req.dest_path.is_file()
+        let dest_is_regular = fs::symlink_metadata(&req.dest_path)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file());
+        if dest_is_regular
             && let Some(ref expected) = req.expected_sha256
             && let Ok((actual_sha, size)) = compute_file_sha256_and_len(&req.dest_path)
             && actual_sha.eq_ignore_ascii_case(expected.trim())
@@ -1283,12 +1303,18 @@ impl MirrorHttpClient {
         };
 
         let total_bytes = probe.total_bytes;
+        if total_bytes > MAX_CHUNKED_DOWNLOAD_BYTES {
+            return Err(UpdaterError::InvalidConfig(format!(
+                "remote file size {total_bytes} exceeds maximum allowed chunked download limit ({MAX_CHUNKED_DOWNLOAD_BYTES} bytes)"
+            )));
+        }
         let is_adaptive = req.concurrency.is_adaptive();
         let budget_cap = req.global_budget.as_deref().map_or(
             MAX_DOWNLOAD_CONNECTIONS,
             GlobalConcurrencyBudget::max_connections,
         );
-        let max_limit = connections.min(budget_cap).min(total_bytes as usize).max(1);
+        let total_bytes_usize = usize::try_from(total_bytes).unwrap_or(usize::MAX);
+        let max_limit = connections.min(budget_cap).min(total_bytes_usize).max(1);
         if max_limit <= 1 {
             return Ok(None);
         }
@@ -3709,8 +3735,27 @@ impl MirrorHttpClient {
                         });
                     }
                     Ok(n) => {
+                        let max_body_bytes =
+                            if options.expected_content == ExpectedContentKind::Json {
+                                MAX_IN_MEMORY_JSON_RESPONSE_BYTES
+                            } else {
+                                MAX_IN_MEMORY_RESPONSE_BYTES
+                            };
+                        let next_downloaded = downloaded.saturating_add(n as u64);
+                        if next_downloaded > max_body_bytes as u64 {
+                            return Err(GetCandidateError::Failed {
+                                err: Box::new(UpdaterError::network(
+                                    format!(
+                                        "response body exceeded maximum allowed in-memory size ({max_body_bytes} bytes)"
+                                    ),
+                                    Some(status_u16),
+                                )),
+                                hop,
+                                endpoint: sanitize_url_for_diag(&current_url),
+                            });
+                        }
                         body.extend_from_slice(&buf[..n]);
-                        downloaded = downloaded.saturating_add(n as u64);
+                        downloaded = next_downloaded;
                         if let Some(cb) = on_chunk.as_mut() {
                             cb(downloaded, total, candidate.mirror_name.as_deref());
                         }
@@ -4408,7 +4453,68 @@ fn sanitize_url_for_diag(url: &Url) -> String {
     }
 }
 
-/// 校验重定向目标 URL 的协议安全性：仅允许 `http`/`https`，且严禁 `https -> http` 协议降级。
+/// 校验初始请求 URL 的协议与主机合法性（仅允许 `http` / `https` 且必须包含有效主机名）。
+fn validate_origin_url(url: &Url) -> Result<(), UpdaterError> {
+    let scheme = url.scheme();
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(UpdaterError::InvalidUrl(format!(
+            "unsupported URL scheme `{scheme}` at `{}`",
+            sanitize_url_for_diag(url)
+        )));
+    }
+    if url.host_str().is_none() {
+        return Err(UpdaterError::InvalidUrl(format!(
+            "URL missing host at `{}`",
+            sanitize_url_for_diag(url)
+        )));
+    }
+    Ok(())
+}
+
+/// 判断 IPv4 地址是否属于非公网范围（回环、私网、链路本地/云元数据、CGNAT、未指定、广播等）。
+fn is_non_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_multicast()
+        || is_cgnat
+}
+
+/// 判断 URL 主机是否为回环、私网、链路本地或云元数据等非公网目标（用于防公网重定向 SSRF 逃逸）。
+fn is_non_public_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => is_non_public_ipv4(ip),
+        Some(url::Host::Ipv6(ip)) => {
+            let seg0 = ip.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || is_ula
+                || is_link_local
+                || ip.to_ipv4_mapped().is_some_and(is_non_public_ipv4)
+        }
+        Some(url::Host::Domain(domain)) => {
+            let trimmed = domain.trim_end_matches('.');
+            trimmed.eq_ignore_ascii_case("localhost")
+                || (trimmed.len() > 10
+                    && trimmed[trimmed.len() - 10..].eq_ignore_ascii_case(".localhost"))
+                || trimmed.eq_ignore_ascii_case("metadata.google.internal")
+        }
+        None => true,
+    }
+}
+
+/// 校验重定向目标 URL 的安全性：
+/// - 仅允许 `http`/`https` 且必须包含有效主机名；
+/// - 严禁 `https -> http` 协议降级与 URL 嵌入明文凭据；
+/// - 当当前跳位于公网主机时，严禁重定向至回环、私网、链路本地或云元数据主机（防 SSRF 逃逸）。
 fn validate_redirect_target(current_url: &Url, target_url: &Url) -> Result<(), UpdaterError> {
     let target_scheme = target_url.scheme();
     if !target_scheme.eq_ignore_ascii_case("http") && !target_scheme.eq_ignore_ascii_case("https") {
@@ -4417,11 +4523,29 @@ fn validate_redirect_target(current_url: &Url, target_url: &Url) -> Result<(), U
             sanitize_url_for_diag(target_url)
         )));
     }
+    if target_url.host_str().is_none() {
+        return Err(UpdaterError::InvalidUrl(format!(
+            "redirect target missing host at `{}`",
+            sanitize_url_for_diag(target_url)
+        )));
+    }
+    if !target_url.username().is_empty() || target_url.password().is_some() {
+        return Err(UpdaterError::InvalidUrl(format!(
+            "blocked redirect with embedded credentials at `{}`",
+            sanitize_url_for_diag(target_url)
+        )));
+    }
     if current_url.scheme().eq_ignore_ascii_case("https")
         && target_scheme.eq_ignore_ascii_case("http")
     {
         return Err(UpdaterError::InvalidUrl(format!(
             "blocked protocol downgrade from https to http at `{}`",
+            sanitize_url_for_diag(target_url)
+        )));
+    }
+    if !is_non_public_host(current_url) && is_non_public_host(target_url) {
+        return Err(UpdaterError::InvalidUrl(format!(
+            "blocked SSRF redirect from public host to non-public target `{}`",
             sanitize_url_for_diag(target_url)
         )));
     }
@@ -4921,19 +5045,34 @@ fn write_all_at(file: &fs::File, mut buf: &[u8], mut offset: u64) -> std::io::Re
     Ok(())
 }
 
+/// 若目标路径存在且为符号链接则直接拒绝，防止下载落盘或断点元信息读写被软链劫持。
+fn ensure_not_symlink(path: &Path) -> UpdaterResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(UpdaterError::InvalidConfig(format!(
+            "refusing to follow symlink path `{}`",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(UpdaterError::Io(err)),
+    }
+}
+
 fn load_compatible_part_meta(
     meta_path: &Path,
     part_path: &Path,
     origin_url: &str,
     req: &ResumableDownloadRequest,
 ) -> ResumablePartMeta {
-    if !part_path.is_file() {
+    let part_is_regular = fs::symlink_metadata(part_path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file());
+    if !part_is_regular {
         let _ = fs::remove_file(meta_path);
         return fresh_part_meta(origin_url, req);
     }
 
-    if let Ok(raw) = fs::read_to_string(meta_path)
-        && let Ok(parsed) = serde_json::from_str::<ResumablePartMeta>(&raw)
+    if let Ok((bytes, _, _)) = read_file_bounded_no_symlink(meta_path, MAX_PART_META_BYTES)
+        && let Ok(parsed) = serde_json::from_slice::<ResumablePartMeta>(&bytes)
     {
         let compatible = parsed.origin_url == origin_url
             && parsed.expected_sha256 == req.expected_sha256
@@ -4995,10 +5134,12 @@ fn compute_file_sha256_and_len(path: &Path) -> UpdaterResult<(String, u64)> {
 }
 
 fn atomic_replace_file(src: &Path, dest: &Path) -> UpdaterResult<()> {
+    ensure_not_symlink(src)?;
+    ensure_not_symlink(dest)?;
     #[cfg(windows)]
     {
         if let Err(rename_err) = fs::rename(src, dest) {
-            if dest.exists() {
+            if fs::symlink_metadata(dest).is_ok() {
                 let _ = fs::remove_file(dest);
                 fs::rename(src, dest).map_err(UpdaterError::Io)?;
             } else {
@@ -7413,5 +7554,80 @@ Connection: close
         assert_eq!(resp2.bytes, br#"{"from":"origin"}"#);
         assert_eq!(resp2.active_mirror_name, None);
         ok_origin_handle.join().unwrap();
+    }
+
+    #[test]
+    fn redirect_validation_blocks_ssrf_to_non_public_targets_and_embedded_creds() {
+        let public_origin = Url::parse("https://github.com/unbound-ui/unbound-updater").unwrap();
+
+        // 公网到公网 HTTPS 正常放行
+        let public_cdn = Url::parse("https://objects.githubusercontent.com/pkg.zip").unwrap();
+        assert!(validate_redirect_target(&public_origin, &public_cdn).is_ok());
+
+        // 公网重定向至回环、私网、链路本地/云元数据、IPv4 映射 IPv6 与嵌密凭据均须拦截
+        for blocked in [
+            "https://127.0.0.1/admin",
+            "https://[::1]/admin",
+            "https://localhost/admin",
+            "https://sub.localhost/admin",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://10.0.0.1/internal",
+            "https://192.168.1.1/router",
+            "https://172.16.0.5/private",
+            "https://100.64.0.1/cgnat",
+            "https://[::ffff:127.0.0.1]/mapped",
+            "https://[fe80::1]/link-local",
+            "https://[fc00::1]/ula",
+            "https://user:pass@objects.githubusercontent.com/pkg.zip",
+        ] {
+            let target = Url::parse(blocked).unwrap();
+            let err = validate_redirect_target(&public_origin, &target).unwrap_err();
+            assert!(
+                matches!(err, UpdaterError::InvalidUrl(_)),
+                "expected InvalidUrl for `{blocked}`, got {err:?}"
+            );
+        }
+
+        // 本地回环测试服务之间的重定向保持兼容
+        let local_a = Url::parse("http://127.0.0.1:8080/a").unwrap();
+        let local_b = Url::parse("http://127.0.0.1:8081/b").unwrap();
+        assert!(validate_redirect_target(&local_a, &local_b).is_ok());
+
+        // 初始 URL 非 http/https 协议必须被拦截
+        let file_url = Url::parse("file:///etc/passwd").unwrap();
+        assert!(matches!(
+            validate_origin_url(&file_url),
+            Err(UpdaterError::InvalidUrl(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resumable_download_and_atomic_replace_refuse_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "unbound_transport_symlink_guard_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let outside = root.join("outside.bin");
+        fs::write(&outside, b"protected").unwrap();
+        let symlink_dest = root.join("dest.bin");
+        symlink(&outside, &symlink_dest).unwrap();
+
+        let src = root.join("src.part");
+        fs::write(&src, b"new-data").unwrap();
+        let err = atomic_replace_file(&src, &symlink_dest).unwrap_err();
+        assert!(
+            matches!(err, UpdaterError::InvalidConfig(_)),
+            "expected InvalidConfig for symlink dest, got {err:?}"
+        );
+        assert_eq!(fs::read(&outside).unwrap(), b"protected");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
