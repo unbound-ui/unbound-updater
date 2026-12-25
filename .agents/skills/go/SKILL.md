@@ -20,7 +20,7 @@ disable-model-invocation: true
   4. 命中下方执行层回退条件时，通过 `bus` 派发 `Remote Worker`；
   5. 输出阶段 4 人话总结与末行二态哨兵。
 - **零亲自动手红线**：严禁在主上下文直接读仓库源码、编辑仓库文件、执行任何 `git` / `gh` / `devbox` / 编译 / 测试 / 静态检查 / 扫描命令或亲自解冲突。全部具体命令行与门禁细则均已硬剥离至 **`references/worker-playbook.md`**（仅限受派子代理按指针自读，`Go Commander` 严禁自读自跑）。
-- **执行层回退协议（`Local Subagent` → `Remote Worker`）**：当前宿主 `Local Subagent` 具备完整读写与提交权限时，优先并发派发 `Local Subagent`；一旦检测到宿主 `Local Subagent` 被限制为只读或无法完成写码、推送、合并 PR，**严禁 `Go Commander` 亲自顶上动手**，必须立即通过 `bus`（`pengjiaxusz/agent-bus`）将施工、验证或集成波次下沉派发给具备独立沙盒与完整权限的 **`Remote Worker`**。
+- **执行层回退协议（`Local Subagent` → `Remote Worker`）**：当前宿主 `Local Subagent` 具备完整读写与提交权限时，优先并发派发 `Local Subagent`（**通道约定**：在 Gemini Web 等不向子代理继承 `@gh` MCP 的宿主中，`Local Subagent` 统一直接使用内置虚拟机命令行 `execute_bash` 与本地文件工具操作 `~/workspace`，跑 `git` / `gh` / 改码及 `devbox` 远程验证，派单**严禁**要求子代理调用 `@gh` MCP，也不得因未挂载 `@gh` 误判子代理为只读）；仅当实测宿主 `Local Subagent` 连内置虚拟机命令行也无法完成写码、推送或合并 PR 时，**严禁 `Go Commander` 亲自顶上动手**，必须立即通过 `bus`（`pengjiaxusz/agent-bus`）将施工、验证或集成波次下沉派发给具备独立沙盒与完整权限的 **`Remote Worker`**。
 - **阶段切换强制自检**：每次从阶段 0 → 1 → 2 → 3 切换前，必须先显式声明下一波受派角色清单，确认每一项动手工作都已分配给 `Local Subagent` 或 `Remote Worker`。
 
 ## 核心原则

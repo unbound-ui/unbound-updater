@@ -15,6 +15,11 @@ on:
         required: false
         type: string
         default: ""
+      partition_timeouts:
+        description: "分区作业超时覆盖（`分区名=分钟` 逗号列表；未点名的分区回落模板默认 15 分钟）"
+        required: false
+        type: string
+        default: ""
 
 # 定向调试重跑使用独立并发组，避免打断正在进行的全量手动 CI。
 concurrency:
@@ -33,3 +38,4 @@ jobs:
       submodules: false
       jobs: ${{ inputs.jobs || '' }}
       test_filter: ${{ inputs.test_filter || '' }}
+      partition_timeouts: ${{ inputs.partition_timeouts || '' }}

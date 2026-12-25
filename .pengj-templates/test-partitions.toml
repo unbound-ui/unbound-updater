@@ -4,7 +4,7 @@
 # 【本块由模板托管】update 只替换 START/END 之间的说明，块以下的配置归项目所有，永不被覆盖。
 #
 # 工作方式：
-#   - 本机：`just test-part <分区名>` / `just test-affected` / `just list-partitions`
+#   - 本机：`just test-part <分区名>` / `just test-affected` / `just test-affected-closure` / `just list-partitions`
 #   - CI：`pengj-templates-cli test-part plan --format gha-matrix` 读取 `Cargo.toml` 反向依赖图，
 #     自动计算受影响分区并以并行矩阵调度。
 #   - 零配置默认：下方若未声明任何 `[[partition]]`，所有非排除工作区包自动归入单个 `default` 分区。
@@ -21,6 +21,8 @@
 #   env               —— 可选，本分区运行期注入的环境变量表
 #   shards            —— 可选，并发分片数（>= 2 时在 `gha-matrix` 自动展开为 `--partition slice:i/N`）
 # 可选 `[[module_filter]]` 条目（`{ path_prefix, package, filter }`）支持对巨无霸单 crate 做路径前缀→nextest 模块级裁剪。
+# 规模化提速约定：工作区达到 >= 4 个 crate 时即拆分 `[[partition]]`（纯 CPU 核心与重型/GPU/集成套件分离），
+# 达到 >= 5 个 crate 时接入 `cargo-hakari`（`.config/hakari.toml`），并保持 `extra_apt_packages` 在 ci.yml / scheduled-full-sweep.yml / cache-warmer.yml 三处一致。
 # PENGJ_TEMPLATE_END
 
 exclude_from_tests = []
