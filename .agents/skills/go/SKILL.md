@@ -36,7 +36,7 @@ disable-model-invocation: true
    - **开放式审计筛选、后续建议自评与 ADR 自主复审**：开放式审计/优化候选（如 `improve-codebase-architecture`）与执行中浮现的非缺陷改进默认都是**给 `Go Commander` 而非人类的建议**。凡审计扫描产出候选清单或结案前存在未决建议/ADR 冲突，均拉起全新上下文 **`Evaluator`**（与发现者严格隔离）裁决（采纳实施 / 驳回舍弃 / 仅真正大规模或颠覆核心定位者留给人类参考）；若均无则直接跳过 `Evaluator`。
 9. **跨技能槽位隔离、UI 技能强制挂载与按文件重叠合包**（`references/subagent-relay.md` 第 3 节）：
    - **跨技能槽位隔离**：跨技能角色（尤其是 `Griller` 与 `Planner`）严禁混用槽位。
-   - **UI 技能强制挂载与非阻塞 `ui-gap`**：凡任务命中 UI 路径或涉及界面布局/设计/重构，派发 `Griller`、`Planner`、`Implementer` 与 `Reviewer` 时必须附带 `ui-design`（及已启用的框架设计技能如 `unbound-ui-design`）指针；单页或全局 UI 改版一律走 `.agents/skills/ui-refactor/SKILL.md` 净室闭环。`/go` 下遇到 `🔴` 超出框架能力的理想样式严禁硬熔断阻塞，一律安全降级用标准控件落地并开立异步 `ui-gap`（`ready-for-human`）Issue。复现共性 UI 缺陷（`S0/S1` 或复现 `>= 2` 次）或收到用户直接 UI 吐槽时，派发独立全新上下文的 **`Skill Evolver`**（`ui-skill-evolver/SKILL.md`）传 `<= 10` 行经验包。
+   - **UI 技能强制挂载与非阻塞 `ui-gap`**：凡任务命中 UI 路径或涉及界面布局/设计/重构，派发 `Griller`、`Planner`、`Implementer` 与 `Reviewer` 时必须附带 `ui-design`（及已启用的框架设计技能如 `unbound-ui-design`）指针；单页或全局 UI 改版一律走 `.agents/skills/ui-refactor/SKILL.md` 净室闭环。`/go` 下遇到 `🔴` 超出框架能力的理想样式严禁硬熔断阻塞，一律安全降级用标准控件落地并开立异步 `ui-gap`（`ready-for-human`）Issue。复现共性 UI 缺陷（`S0/S1` 或复现 `>= 2` 次）或收到用户直接 UI 吐槽时，派发独立全新上下文的 **`Skill Evolver`**（`skill-evolver/SKILL.md`）传 `<= 10` 行经验包。
    - **仅按文件重叠合包**：仅当多处微改动触及重叠文件、同一 `giant_file_locks` 或同一配置文件时合包为 1 张工单，纯 ADR/`GLOSSARY.md` 收口并入最后一张实现工单；同一 crate 内文件无交集的独立模块应拆为可并行的独立工单。
 
 ## 全自动覆写契约（子代理自读技能 + 反向请示主代理）

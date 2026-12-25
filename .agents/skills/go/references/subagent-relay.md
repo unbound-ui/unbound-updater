@@ -40,7 +40,7 @@
 | **Reviewer（独立审查）** | 首步自读 `code-review`，对集成分支 diff 执行独立审查与架构健康度门禁（中大型 PR 按维度并发派发 2–3 个只读 Reviewer，如架构/逻辑 vs 测试/门禁/UI 规范）；完整审查清单落盘并回传 ≤ 15 行回执 | 集成分支只读全新上下文 |
 | **Fixer（集中修复）** | 一次性清零 Reviewer 提出的全部问题；推送前强制 `git fetch && git rebase`。CI 失败日志拉取与根因诊断一律由当前子代理承担，仅向 Commander 回传精炼根因摘要；遇疑难或非确定性故障按指针自读 `diagnosing-bugs/SKILL.md`，若日志阅读饱和则按事中接力规则 3 落盘 `handoff` 换新再改写 | 集成分支 worktree |
 | **Intent Extractor / UX Critic / Feasibility Mapper / Parity QA（净室 UI 重构专员）** | 自读 `ui-refactor`，各自独立承担净室需求提炼、Playwright 交互评审、三态控件映射（含异步 `ui-gap` 留单）或实机保真 QA | 严格每阶段/每轮全新上下文（严禁复用） |
-| **Skill Evolver（上游技能进化专员）** | 自读 `ui-skill-evolver`，接收 `≤ 10` 行经验包，按第一性原理更新上游真源/静态门禁并热同步当前活跃下游仓，仅回传 `≤ 5` 行回执 | 独立全新上下文（与主工作区彻底隔离） |
+| **Skill Evolver（上游技能进化专员）** | 自读 `skill-evolver`，接收 `≤ 10` 行经验包，按第一性原理更新上游真源/静态门禁并热同步当前活跃下游仓，仅回传 `≤ 5` 行回执 | 独立全新上下文（与主工作区彻底隔离） |
 | **Downstream Propagator（下游传播）** | 负责 **1 个下游仓库** 的同步、破坏性适配、CI 验收与直合主分支（格式化修正统一执行 `devbox --run-id <ID> fmt-diff --workdir <repo>`，自动拉取并本地应用，勿手写 stdout 正则解析） | 严格 1 仓 1 全新上下文（严禁跨仓复用） |
 
 ## 3. 步数压缩、固定槽位池、跨技能槽位隔离与强制接力触发线

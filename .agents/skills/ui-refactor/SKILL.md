@@ -1,7 +1,7 @@
 ---
 name: ui-refactor
 description: >-
-  框架无关的净室多 Agent UI 重构与原型保真闭环技能：通过用完即毁的全新上下文子代理切断旧布局上下文污染（需求提炼 Intent Extractor -> 净室 HTML 原型 Prototyper -> Playwright 实操把玩评审 UX Critic -> 控件映射与偏差审批 Feasibility Mapper 三态门禁 -> 正式实现 Implementer -> 实机对比与可用性 QA），支持 S/M/L 三档裁剪（含全局重构 L-0 壳层母版先行）、多阶段关联 Issue 留痕、`/go` 模式非阻塞异步 `ui-gap` 建单，以及触发独立 `ui-skill-evolver` 技能自我迭代。
+  框架无关的净室多 Agent UI 重构与原型保真闭环技能：通过用完即毁的全新上下文子代理切断旧布局上下文污染（需求提炼 Intent Extractor -> 净室 HTML 原型 Prototyper -> Playwright 实操把玩评审 UX Critic -> 控件映射与偏差审批 Feasibility Mapper 三态门禁 -> 正式实现 Implementer -> 实机对比与可用性 QA），支持 S/M/L 三档裁剪（含全局重构 L-0 壳层母版先行）、多阶段关联 Issue 留痕、`/go` 模式非阻塞异步 `ui-gap` 建单，以及触发独立 `skill-evolver` 技能自我迭代。
   Triggers: /ui-refactor, ui-refactor, UI 重构, 净室重构, 原型评审, 界面重构.
 ---
 
@@ -104,7 +104,7 @@ GitHub Issue 附件会强制下载 HTML 无法直接渲染网页；当需要在 
   - 提交信息统一匿名化：`chore: publish <YYYYMMDD>-<12位随机hex>`（路径、分支、提交信息中零项目名、零 Issue 号）。
   - 推送时一律走 GitHub Contents API 或 `git clone --depth=1`（严禁全量克隆）。仓库每周自动清理超过 **30 天** 的过期预览并压平为单个孤儿提交以保持秒级克隆；仅当明确需要长期保留时，在目录内放置空文件 `.keep` 豁免清理。
 
-## 5. 自我迭代触发钩子（联动 `ui-skill-evolver`）
+## 5. 自我迭代触发钩子（联动 `skill-evolver`）
 
-在阶段 2（`UX Critic`）、阶段 5（`Parity QA`）或用户试用反馈中，凡发现具备复用价值的 UI 设计教训（`S0/S1` 高危缺陷、跨页面/跨轮次复现 `≥ 2` 次，或用户直接提出的 UI 批评），主控立即打包 `≤ 10` 行**结构化经验包**，派发独立全新上下文的 **`Skill Evolver`** 子代理（指向 `.agents/skills/ui-skill-evolver/SKILL.md`）完成上游真源沉淀与当前仓热同步，让下一轮子代理即时受益且零污染主控上下文。
+在阶段 2（`UX Critic`）、阶段 5（`Parity QA`）或用户试用反馈中，凡发现具备复用价值的 UI 设计教训（`S0/S1` 高危缺陷、跨页面/跨轮次复现 `≥ 2` 次，或用户直接提出的 UI 批评），主控立即打包 `≤ 10` 行**结构化经验包**，派发独立全新上下文的 **`Skill Evolver`** 子代理（指向 `.agents/skills/skill-evolver/SKILL.md`）完成上游真源沉淀与当前仓热同步，让下一轮子代理即时受益且零污染主控上下文。
 <!-- PENGJ_TEMPLATE_END -->
