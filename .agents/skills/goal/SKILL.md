@@ -41,8 +41,8 @@ disable-model-invocation: true
 1. **Step 0 — 基线体检与算力盘点**：执行 `bus parent register` 与 `bus accounts --refresh`；若 Goal Issue 尚无基线指标，先派 1 个轻量 Worker 跑适应度脚本采集基线落账。
 2. **Step 1 — 定向发现（有存量前沿直接跳过）**：查 `gh-issue-ops.mjs frontier --milestone <M>`；已有就绪无冲突轨道直接进 Step 2。否则按缺口维度并发派 1–3 个只读 `Discovery Scout`，去重后选出本轮 ROI 最高且文件作用域互斥的 `K` 条轨道。
 3. **Step 2 — 并发执行（严控赛马 + 前沿并行 `/go`）**：
-   - **赛马轨道（仅命中门槛）**：并行派 2 个轻量 `Racer` 跑实证对比，按数据定胜负后立刻 `bus close` 输家。
-   - **并行 `/go` 轨道**：同时 `bus dispatch` `K` 个挂载 `@gh /go` 的 `Track Commander`。文件/模块无交集的轨道**各自直合 `main`**；仅存在跨轨耦合的轨道各自出 PR，齐活后派 1 个专职 `Consolidator` 顺序合拢并做全工作区双维度回归。每条轨道 `bus read --last` 确认落袋即 `bus close` 释放槽位。
+   - **赛马轨道（仅命中门槛）**：并行派 2 个轻量 `Racer` 跑实证对比，按数据定胜负后立刻 `bus close <tabId>` 回收输家（默认原地重置为空白空闲待命页并优先暂留为主代理专属待命页供复用，**严禁常规收尾加 `--force-close`**）。
+   - **并行 `/go` 轨道**：同时 `bus dispatch` `K` 个挂载 `@gh /go` 的 `Track Commander`。文件/模块无交集的轨道**各自直合 `main`**；仅存在跨轨耦合的轨道各自出 PR，齐活后派 1 个专职 `Consolidator` 顺序合拢并做全工作区双维度回归。每条轨道 `bus read --last` 确认落袋即 `bus close <tabId>` 释放并发位（默认优先原地重置为主代理专属空白空闲待命页供下一波 `bus dispatch --parent` 复用，配额受限/超时/显式 `--release-global` 时自动归入全局空闲待命页；**严禁常规收尾顺手加 `--force-close` 绕过 Warm Idle Pool 走老路**，仅在标签页异常/卡死/损坏确需彻底销毁时才加 `--force-close`）。
 4. **Step 3 — 分级独立验收**：
    - 在最新 `main` 跑确定性适应度脚本（若含主观/UX 标准，再派全新上下文 `Independent Judge`），输出唯一四态裁决：
      - `CONVERGED`：全部达标 → 发面向人、说人话的终局总结，清理 Watchdog，`bus parent unregister`，收工。

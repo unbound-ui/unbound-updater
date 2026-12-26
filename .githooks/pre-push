@@ -1,11 +1,11 @@
 #!/bin/sh
 # gate hook: 推送前的 pre-push 阶段。
 #
-# 为什么非要这一层：`git am`、`git cherry-pick`、`git rebase` 都不触发 `pre-commit`，只有 `git commit` 会。于是批量落补丁一路没有格式与语言检查，问题拖到 CI 才炸。`pre-push` 是每一种造历史方式都要经过的那个钩子。
+# 为什么非要这一层：`git am`、`git cherry-pick`、`git rebase` 都不触发 `pre-commit`，只有 `git commit` 会。于是批量落补丁一路没有格式与注释门禁检查，问题拖到 CI 才炸。`pre-push` 是每一种造历史方式都要经过的那个钩子。
 #
 # `pre-push` 默认保持秒级轻量（clippy、全量测试等重型检查交由 CI）：
 #   1. `cargo fmt --check`，与 CI 完全同一条命令；
-#   2. 增量代码语言守卫（仅扫描本次推送变更的 Rust 文件，并与 `cargo fmt --check` 解耦）；
+#   2. 全仓禁止代码注释门禁（`comment-guard`）；
 #   3. `.pengj-templates/gate.toml` 里 `prepush.commands` 声明的可选命令，默认留空；受限环境可设 `PENGJ_GATE_SKIP_PREPUSH_COMMANDS=1` 仅跳过自定义命令而保留内置秒级门禁。
 #
 # git 把待推的引用写在 stdin 上，本钩子必须原样转交，所以用 `exec` 而不是把输出捕获下来。
@@ -46,7 +46,7 @@ if [ -n "$cli" ]; then
 fi
 
 echo "[gate] 推送被拦下：PATH 与安装目录里都找不到 pengj-templates-cli。" >&2
-echo "[gate] rustfmt 与代码语言守卫都在 CLI 里，本地没有另一套检查可回落。安装一次即可带上：" >&2
+echo "[gate] rustfmt 与提交门禁都在 CLI 里，本地没有另一套检查可回落。安装一次即可带上：" >&2
 echo "[gate]   irm https://github.com/pengjiaxusz/pengj-templates/releases/latest/download/install.ps1 | iex" >&2
 echo "[gate]   curl -fsSL https://github.com/pengjiaxusz/pengj-templates/releases/latest/download/install.sh | sh" >&2
 exit 1

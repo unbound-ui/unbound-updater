@@ -10,9 +10,6 @@
 # 但值类型写错是硬错误——一个笔误绝不能悄悄关掉某项检查。
 #
 # 键一览：
-#   mode                     chinese | english，驱动代码语言守卫：反向语言的注释会被拦下。
-#   lang.max_ratio           单文件字符串违规的容忍比例，0 表示完全禁止。
-#   lang.max_ident_ratio     单文件标识符违规的容忍比例，0 表示完全禁止。
 #   repo_lang                仓库主语言：zh | en（默认 zh），统一驱动提交主题语言校验与
 #                            CI 工作流语言门禁（`check-ci-lang`）；缺省时兼容回退旧 `commit.subject_lang`。
 #   commit.subject_min_han   中文主题至少要包含的汉字数。
@@ -23,8 +20,8 @@
 #                            （`a/b` 这类分段 scope 要求每一段都命中）。
 #   fmt.scope                all（默认，全仓 `cargo fmt --all -- --check`）| diff（仅校验
 #                            本次 PR/推送变更的 `.rs` 文件，自动跳过 `submodules/`）。
-#   prepush.commands         pre-push 钩子在「内置秒级检查（`cargo fmt --check` + 语言守卫）」
-#                            之后按序执行的可选命令。默认留空（[]）以保持推送秒级响应——
+#   prepush.commands         pre-push 钩子在「内置秒级检查（`cargo fmt --check` +
+#                            注释门禁）」之后按序执行的可选命令。默认留空（[]）以保持推送秒级响应——
 #                            clippy / 全量测试等重型检查应交由 CI。每条是「程序 + 参数」，
 #                            按空白切分（不支持引号与管道）——复杂编排请包进 just 配方，
 #                            这里只留入口名。受限环境可设 PENGJ_GATE_SKIP_PREPUSH_COMMANDS=1
@@ -48,6 +45,13 @@
 #   ui_copy.allow_patterns   可选：允许模式列表，命中行或字符串包含任一条目时放行。
 #   ui_copy.allow_files      可选：豁免文件路径子串或前缀列表。
 #   ui_copy.disabled_rules   可选：按规则 ID 禁用的内置规则列表。
+#   comment.allow_files      可选：豁免全仓禁止代码注释门禁（`gate check-comments`）的
+#                            文件路径子串或前缀列表；如需彻底关闭可在 `[project]` 中加入
+#                            `disabled = ["comment-guard"]`。
+#
+# 可选 `[comment]` 配置示例（如生成代码或夹具文件需豁免，可在托管块下方按需取消注释启用）：
+#   [comment]
+#   allow_files = []
 #
 # 可选 `[migration]` 配置示例（上游库可在托管块下方按需取消注释启用）：
 #   [migration]
@@ -67,9 +71,6 @@
 # 正是本块要根治的那种腐烂。`commit.scopes = ["*"]` 为推荐默认（仅做格式校验，避免卡住 Agent）；仅当自动化链路依赖固定 scope 枚举时再收紧为白名单。
 # PENGJ_TEMPLATE_END
 
-mode = "english"
-lang.max_ratio = 0.01
-lang.max_ident_ratio = 0.0
 repo_lang = "zh"
 commit.subject_min_han = 2
 commit.max_header = 100

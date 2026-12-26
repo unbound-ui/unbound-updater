@@ -24,7 +24,7 @@ description: >-
 | **可见性** | 开源工具/库默认 `public`；闭源业务默认 `private` | `public`（开源）/ `private`（私有；自动追加 `ci-worker` 层、清理本仓所有 `.github/workflows/*.yml` 以免消耗私有仓分钟数、保留 `test-partitions.toml` 与 `ci-worker.toml` 并登记到 `<owner>/ci-worker` 的 `TARGET_REPOS`） |
 | **技术栈与模板层** | 纯 Rust 单仓：`common,just,gate,ci,agent,rust,rust-ci,vscode` | 多 crate 工作区改用 `rust-workspace`；非 Rust 仓省略 `rust*` |
 | **Rust 工具链与测试** | **`nightly` + `edition = "2024"` + `cargo-nextest`（强制默认）** | 仅在强兼容要求时指定 `stable` 或固定版本号 |
-| **语言规范** | **英文代码 + 中文注释 + 中文提交**（`--skill-lang zh --commit-zh`） | 中文编程加 `--chinese`；纯英文项目用 `--skill-lang en --no-commit-zh` |
+| **语言规范** | **中文文档 + 中文提交**（`--repo-lang zh`） | 中文编程加 `--chinese`；纯英文项目用 `--repo-lang en` |
 | **GitHub 仓库设置** | 开启 GitHub Issues（`has_issues = true`）+ **开启合并后自动删除分支**（`delete_branch_on_merge = true`） | 按仓库需求调整 |
 | **Matt Pocock 工程环境** | 默认开启：GitHub Issues tracker + 受管工单与例外分诊标签（`spec`、`ticket:*`、`wayfinder:*`、`bug`、`needs-triage`、`needs-info`、`ready-for-human`）+ `GLOSSARY.md` + `docs/adr/` + `AGENTS.md` 托管块外 `## Agent skills` | 本地 Markdown tracker 或跳过 |
 | **初始代码状态** | 极简空白态：保留最小入口输出 `hello pengj-templates` 与 1 条可通过的单元测试，首提交即可过全量 CI | 按需自定义初始业务骨架 |
@@ -50,7 +50,7 @@ python3 .agents/skills/repo-create/scripts/create-repo.py \
 
 常用参数说明：
 - `--workspace`：未显式传 `--layers` 时，改用 `rust-workspace` 层。
-- `--chinese`：开启中文编程（关闭非 ASCII 标识符 lint，并将 `gate.toml` 切为 `mode = "chinese"`）。
+- `--chinese`：开启中文编程（关闭非 ASCII 标识符 lint）。
 - `--no-commit-zh`：改为英文提交规范。
 - `--output <父目录>`：本地生成仓库的父目录（默认当前目录）。
 - `--templates-dir <目录>` / `--cli <可执行文件路径>`：源码态调试时显式指定模板目录与 `pengj-templates-cli` 路径。

@@ -1,9 +1,9 @@
 #!/bin/sh
 # gate hook: 提交前的 pre-commit 阶段。
 #
-# 提交落地前会跑两项检查：
-#   1. 用 rustfmt 格式化暂存区里的 Rust 文件；
-#   2. 代码语言守卫按 `.gate.toml` 检查暂存的文件。
+# 提交落地前会跑两类检查：
+#   1. 仓库静态门禁校验（ADR 编号唯一性、CI 工作流语言、测试布局、Cargo.lock 等）；
+#   2. 用 rustfmt 格式化暂存区里的 Rust 文件。
 #
 # 门禁只存在于 `pengj-templates-cli` 里：本钩子只负责找到二进制，把活儿交给 `pengj-templates-cli gate hook pre-commit`。一个二进制同时覆盖模板引擎、MCP 安装与提交门禁。没有 CLI 就没有规则集，所以直接拦下提交并给出安装命令，而不是让一个跑不起来的检查放行。
 
@@ -41,7 +41,7 @@ if [ -n "$cli" ]; then
 fi
 
 echo "[gate] 提交被拦下：PATH 与安装目录里都找不到 pengj-templates-cli。" >&2
-echo "[gate] rustfmt 与代码语言守卫都在 CLI 里，本地没有另一套检查可回落。安装一次即可带上：" >&2
+echo "[gate] rustfmt 与提交门禁都在 CLI 里，本地没有另一套检查可回落。安装一次即可带上：" >&2
 echo "[gate]   irm https://github.com/pengjiaxusz/pengj-templates/releases/latest/download/install.ps1 | iex" >&2
 echo "[gate]   curl -fsSL https://github.com/pengjiaxusz/pengj-templates/releases/latest/download/install.sh | sh" >&2
 exit 1

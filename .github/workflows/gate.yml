@@ -173,20 +173,21 @@ jobs:
           fi
           exit "$status"
 
-      - name: 运行代码语言守卫
+      - name: 校验禁止代码注释
         if: steps.changes.outputs.code_changed == 'true'
-        env:
-          GATE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-          PENGJ_GATE_PR_BODY: ${{ github.event.pull_request.body }}
         run: |
+          if ! pengj-templates-cli gate --help 2>/dev/null | grep -q 'check-comments'; then
+            echo "[gate] pengj-templates-cli does not support check-comments yet; skipping during transition."
+            exit 0
+          fi
           set +e
-          output=$(pengj-templates-cli gate check 2>&1)
+          output=$(pengj-templates-cli gate check-comments 2>&1)
           status=$?
           set -e
           printf '%s\n' "$output"
           if [ "$status" -ne 0 ]; then
             {
-              echo "## 代码语言守卫报了违规"
+              echo "## 检测到禁止的代码注释"
               echo ""
               echo '```'
               printf '%s\n' "$output"
@@ -197,10 +198,6 @@ jobs:
 
       - name: 校验 CI 工作流语言
         run: |
-          if ! pengj-templates-cli gate --help 2>&1 | grep -q 'check-ci-lang'; then
-            echo "当前 pengj-templates-cli 尚未包含 check-ci-lang 子命令，暂跳过 CI 工作流语言门禁。"
-            exit 0
-          fi
           set +e
           output=$(pengj-templates-cli gate check-ci-lang 2>&1)
           status=$?
@@ -233,6 +230,90 @@ jobs:
               echo '```'
               echo ""
               echo '英文项目不得出现汉字，中文项目面向人的文案必须含中文。请到模板源修复后对项目执行 `update`。'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+
+      - name: 校验视觉清单防漏门禁
+        env:
+          GATE_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GITHUB_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          PENGJ_GATE_PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          if ! pengj-templates-cli gate --help 2>/dev/null | grep -q 'check-visual'; then
+            echo "[gate] pengj-templates-cli does not support check-visual yet; skipping anti-omission check during transition."
+            exit 0
+          fi
+          base="${GATE_BASE:-}"
+          if printf '%s' "$base" | grep -qE '^0+$' || { [ -n "$base" ] && ! git rev-parse --verify --quiet "$base^{commit}" >/dev/null 2>&1; }; then
+            base=""
+          fi
+          pr_body_file=""
+          cleanup_pr_body() {
+            if [ -n "$pr_body_file" ] && [ -f "$pr_body_file" ]; then
+              rm -f "$pr_body_file"
+            fi
+          }
+          trap cleanup_pr_body EXIT
+          args=()
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ github.event.pull_request.draft }}" != "true" ] && [ -n "$base" ]; then
+            args+=(--base "$base")
+            pr_body_file="$(mktemp)"
+            python3 - "$pr_body_file" << 'PY'
+          import json, os, sys, urllib.request
+          out_path = sys.argv[1]
+          pr_body = os.environ.get("PENGJ_GATE_PR_BODY") or ""
+          texts = [pr_body]
+          repo = os.environ.get("GITHUB_REPO", "")
+          pr_num = os.environ.get("PR_NUMBER", "")
+          token = os.environ.get("GH_TOKEN", "")
+          if repo and pr_num and token:
+              headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+              try:
+                  req = urllib.request.Request(f"https://api.github.com/repos/{repo}/issues/{pr_num}", headers=headers)
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      live = json.loads(resp.read().decode("utf-8")).get("body")
+                      if isinstance(live, str):
+                          texts[0] = live
+              except Exception:
+                  pass
+              try:
+                  page = 1
+                  while page <= 10:
+                      req = urllib.request.Request(
+                          f"https://api.github.com/repos/{repo}/issues/{pr_num}/comments?per_page=100&page={page}",
+                          headers=headers,
+                      )
+                      with urllib.request.urlopen(req, timeout=20) as resp:
+                          items = json.loads(resp.read().decode("utf-8"))
+                      if not items:
+                          break
+                      for item in items:
+                          texts.append(item.get("body") or "")
+                      if len(items) < 100:
+                          break
+                      page += 1
+              except Exception:
+                  pass
+          with open(out_path, "w", encoding="utf-8") as fh:
+              fh.write("\n".join(texts))
+          PY
+            args+=(--pr-body-file "$pr_body_file")
+          fi
+          set +e
+          output=$(pengj-templates-cli gate check-visual "${args[@]}" 2>&1)
+          status=$?
+          set -e
+          printf '%s\n' "$output"
+          if [ "$status" -ne 0 ]; then
+            {
+              echo "## 视觉防漏门禁未通过"
+              echo ""
+              echo '```'
+              printf '%s\n' "$output"
+              echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
           exit "$status"
