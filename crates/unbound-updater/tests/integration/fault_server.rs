@@ -1,8 +1,3 @@
-//! 基于纯标准库 `std::net::TcpListener` 的零新增依赖可控故障注入 HTTP/1.1 服务器。
-//!
-//! 支持按连接唯一 ID 追踪、并发峰值统计、单连接令牌桶限速、请求头快照、
-//! Range 解析、Chunked 编码、截断 EOF 与主动断连故障注入。
-
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -12,30 +7,21 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// 服务端记录的单条 HTTP 请求快照。
 #[derive(Debug, Clone)]
 #[expect(
     dead_code,
     reason = "diagnostic snapshot fields retained for future assertions"
 )]
 pub struct RecordedRequest {
-    /// 全局请求序号（从 0 递增）。
     pub seq: usize,
-    /// 服务端分配的唯一 TCP 连接 ID。
     pub conn_id: u64,
-    /// 当前 TCP 连接上的请求序号（从 0 递增）。
     pub conn_req_index: usize,
-    /// HTTP 方法（如 `GET` / `HEAD`）。
     pub method: String,
-    /// 原始请求目标路径（含 query 字符串）。
     pub path: String,
-    /// 全部请求头（键统一转为小写）。
     pub headers: HashMap<String, String>,
-    /// 解析后的 `Range: bytes=start-end` 区间。
     pub range: Option<(Option<u64>, Option<u64>)>,
 }
 
-/// 传给故障注入处理器回调的上下文。
 #[derive(Debug, Clone)]
 #[expect(dead_code, reason = "handler context fields retained for fault rules")]
 pub struct HandlerContext {
@@ -48,34 +34,28 @@ pub struct HandlerContext {
     pub range: Option<(Option<u64>, Option<u64>)>,
 }
 
-/// 响应体发送模式。
 #[derive(Debug, Clone)]
 pub enum ResponseBody {
-    /// 固定长度字节体。
     Fixed(Vec<u8>),
-    /// `Transfer-Encoding: chunked` 流式分块（无 `Content-Length`）。
-    Chunked { data: Vec<u8>, chunk_size: usize },
-    /// 声明 `Content-Length: declared_len` 但只发送 `send_bytes` 后提前断连。
+    Chunked {
+        data: Vec<u8>,
+        chunk_size: usize,
+    },
     Truncated {
         declared_len: usize,
         send_bytes: Vec<u8>,
     },
 }
 
-/// 可控 HTTP/1.1 故障注入响应描述符。
 #[derive(Debug, Clone)]
 pub struct FaultResponse {
     pub status: u16,
     pub reason: &'static str,
     pub headers: Vec<(String, String)>,
     pub body: ResponseBody,
-    /// 单连接字节速率限制（字节/秒）；`None` 表示不限速。
     pub rate_limit_bps: Option<u64>,
-    /// 每次写入 socket 的块大小（字节）。
     pub write_chunk_size: usize,
-    /// 发送完本响应后是否主动关闭 TCP 连接。
     pub close_after: bool,
-    /// 读取完请求头后立即断开连接（不返回任何 HTTP 响应头）。
     pub drop_before_headers: bool,
 }
 
@@ -162,7 +142,6 @@ impl FaultResponse {
 
 type HandlerFn = Arc<dyn Fn(&HandlerContext) -> FaultResponse + Send + Sync>;
 
-/// 服务端运行期间累积的可观测指标与请求快照。
 #[derive(Debug, Default)]
 pub struct ServerMetrics {
     next_seq: AtomicUsize,
@@ -209,17 +188,14 @@ impl ServerMetrics {
         }
     }
 
-    /// 获取全部已记录请求快照的拷贝。
     pub fn requests(&self) -> Vec<RecordedRequest> {
         self.requests.lock().map(|v| v.clone()).unwrap_or_default()
     }
 
-    /// 获取服务端观测到的唯一 TCP 连接总数。
     pub fn unique_connection_count(&self) -> usize {
         self.unique_conn_ids.lock().map(|s| s.len()).unwrap_or(0)
     }
 
-    /// 获取服务端观测到的并发在途请求峰值。
     pub fn peak_active_connections(&self) -> usize {
         self.peak_active_connections.load(Ordering::SeqCst)
     }
@@ -237,7 +213,6 @@ impl Drop for ActiveRequestGuard<'_> {
     }
 }
 
-/// 可控本地回环 HTTP/1.1 故障注入服务器。
 pub struct FaultInjectionServer {
     port: u16,
     shutdown: Arc<AtomicBool>,
@@ -246,7 +221,6 @@ pub struct FaultInjectionServer {
 }
 
 impl FaultInjectionServer {
-    /// 绑定 `127.0.0.1:0` 并启动故障注入服务。
     pub fn start(
         handler: impl Fn(&HandlerContext) -> FaultResponse + Send + Sync + 'static,
     ) -> Self {
@@ -370,7 +344,6 @@ fn handle_connection(
             }
         }
 
-        // 若请求带 Content-Length，先消费请求体以保持 HTTP/1.1 keep-alive 同步。
         if let Some(len) = headers
             .get("content-length")
             .and_then(|s| s.parse::<usize>().ok())
@@ -526,14 +499,12 @@ fn write_fault_response(
                 shutdown,
             );
             let _ = stream.flush();
-            // 强制返回 false 以立即断开连接，制造截断 EOF。
             false
         }
     };
     if ok { stream.flush().is_ok() } else { false }
 }
 
-/// 按单连接速率上限分块写出响应字节。
 fn write_paced(
     stream: &mut TcpStream,
     data: &[u8],
@@ -572,7 +543,6 @@ fn write_paced(
     true
 }
 
-/// 解析 HTTP `Range: bytes=start-end` 请求头。
 pub fn parse_range_header(raw: &str) -> Option<(Option<u64>, Option<u64>)> {
     let value = raw.trim();
     let spec = value.strip_prefix("bytes=")?;
@@ -591,7 +561,6 @@ pub fn parse_range_header(raw: &str) -> Option<(Option<u64>, Option<u64>)> {
     Some((start, end))
 }
 
-/// 基于 `range` 请求头生成标准 `206 Partial Content` 或完整 `200 OK` 响应。
 pub fn serve_bytes_with_range(
     ctx: &HandlerContext,
     payload: &[u8],
@@ -623,7 +592,6 @@ pub fn serve_bytes_with_range(
     resp
 }
 
-/// 生成确定性测试载荷（任意偏移或字节错位都会导致 SHA-256 校验失败）。
 pub fn make_payload(len: usize, seed: u8) -> Vec<u8> {
     let mut out = vec![0u8; len];
     let mut x = (seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
@@ -636,7 +604,6 @@ pub fn make_payload(len: usize, seed: u8) -> Vec<u8> {
     out
 }
 
-/// 纯标准库实现的 SHA-256（FIPS 180-4），返回小写十六进制摘要。
 pub fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a_2f98,
@@ -784,7 +751,6 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex
 }
 
-/// 独立临时测试目录守卫（退出作用域自动清理）。
 pub struct TempDirGuard {
     path: PathBuf,
 }

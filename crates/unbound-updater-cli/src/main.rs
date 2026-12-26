@@ -1,12 +1,3 @@
-//! `unbound-updater` 轻量离线打包、校验与二进制差分 CLI 工具。
-//!
-//! 供 CI 发布流水线与本地打包工具直接调用，提供：
-//! - `pack-manifest`：扫描应用目录并结合历史清单/基线产出 `update-manifest.json`、单文件资产与差分补丁；
-//! - `verify-manifest`：校验清单结构、安全相对路径、本地资产哈希完整性与可选增量演练计划；
-//! - `generate-delta`：独立生成 `pengj-delta-v1` 二进制差分补丁；
-//! - `apply-delta`：独立应用 `pengj-delta-v1` 二进制差分补丁并可选核验目标 SHA-256；
-//! - `decompress`：使用原生 Rust `PJLZ1` 解码器高速解压 `.pjlz` 归档文件。
-
 use std::env;
 use std::fs::{self, File};
 use std::io::Read;
@@ -20,22 +11,16 @@ use unbound_updater_core::{
     verify_manifest_assets,
 };
 
-/// 单次 CLI 调用允许的最大参数个数，防止异常超长参数列表导致内存消耗。
 const MAX_CLI_ARGS: usize = 512;
 
-/// 单个 CLI 参数或路径允许的最大字节长度。
 const MAX_ARG_LEN: usize = 4096;
 
-/// 列表型参数（如 `--prev-manifest`、`--prev-dir`、CSV 项）允许的最大元素数量。
 const MAX_LIST_ITEMS: usize = 256;
 
-/// JSON 清单文件有界读取上限（16 MiB），防止异常大文件导致 OOM。
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 
-/// 二进制差分 / 压缩输入文件有界读取上限（与 core 默认输出上限 512 MiB 对齐）。
 const MAX_BINARY_INPUT_BYTES: u64 = DEFAULT_MAX_OUTPUT_BYTES as u64;
 
-/// `decompress --max-bytes` 允许设置的最大输出上限（1 GiB）。
 const MAX_DECOMPRESS_OUTPUT_BYTES: usize = DEFAULT_MAX_OUTPUT_BYTES.saturating_mul(2);
 
 const USAGE: &str = "\
@@ -812,7 +797,6 @@ fn ensure_no_symlink_parent(path: &Path, flag: &str, as_delta_err: bool) -> Upda
         }
         match fs::symlink_metadata(ancestor) {
             Ok(meta) => {
-                // 允许顶层系统别名（如 macOS 上的 `/tmp`、`/var`），仅拦截其下的符号链接目录
                 let is_top_level_root_alias = ancestor.components().count() <= 2;
                 if meta.file_type().is_symlink() && !is_top_level_root_alias {
                     return Err(cli_error(
@@ -1223,7 +1207,6 @@ mod tests {
         let link_file = dir.path().join("link.json");
         symlink(&real_file, &link_file).expect("create file symlink");
 
-        // 符号链接输入文件必须被拒绝
         let err_in = run(&s(&[
             "verify-manifest",
             "--manifest",
@@ -1232,7 +1215,6 @@ mod tests {
         .unwrap_err();
         assert!(err_in.to_string().contains("symlink"));
 
-        // 符号链接输出文件必须被拒绝
         let real_bin = dir.path().join("bin.dat");
         fs::write(&real_bin, b"hello").expect("write real bin");
         let out_link = dir.path().join("out-link.pjdelta");
@@ -1249,7 +1231,6 @@ mod tests {
         .unwrap_err();
         assert!(err_out.to_string().contains("symlink"));
 
-        // 符号链接父目录必须被拒绝
         let real_subdir = dir.path().join("real-sub");
         fs::create_dir_all(&real_subdir).expect("create real subdir");
         let link_subdir = dir.path().join("link-sub");

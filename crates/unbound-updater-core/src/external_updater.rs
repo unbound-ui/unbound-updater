@@ -1,15 +1,3 @@
-//! 零第三方依赖的通用外部更新器执行体。
-//!
-//! 本模块基于 Rust 标准库（`std`）提供桌面应用延迟重启更新交接的完整执行实现，
-//! 使下游宿主仅需极简薄入口二进制即可复用以下能力：
-//! - 延迟重启交接命令行协议解析与参数校验（含独立备份目录 `--backup-dir`）；
-//! - 跨平台宿主进程退出轮询（Windows `OpenProcess`/`GetExitCodeProcess`、Unix 存活与僵尸态探测）；
-//! - 多文件暂存事务清单解析（复用内置 JSON 解析器与路径安全校验）及防误报原子事务替换与逆序回滚；
-//! - 独立备份目录保原名移动、跨卷同盘回落子目录（`.update-rollback/<run-id>/`）、同卷直移
-//!   （零 `.old-*`/`.bak-*`/`.incoming-*`）、单文件 `rename` 占锁有界退避重试与成功后延迟保留备份；
-//! - 单包模式同步对齐独立备份目录与替换后 SHA-256 复检回滚兜底；
-//! - 结构化日志落盘、Unix 可执行权限恢复与可选新进程拉起。
-
 use std::collections::BTreeSet;
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -30,25 +18,15 @@ use crate::layout::{
     cleanup_rollback_backups, verify_file_sha256_streaming, verify_file_sha256_streaming_with_buf,
 };
 
-/// 暂存多文件事务清单协议版本号。
 pub const STAGED_MANIFEST_SCHEMA_VERSION: u32 = 1;
-/// `unbound-installer` 落在安装根目录下的标准收据文件名。
 pub const UNBOUND_INSTALLER_RECEIPT_FILENAME: &str = ".unbound-installer-receipt.json";
-/// 等待宿主进程退出的默认超时时间（毫秒，60 秒）。
 pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 60_000;
-/// 单文件 `rename` 遇占锁竞争时的默认最大重试次数。
 pub const DEFAULT_LOCK_RETRY_COUNT: u32 = 20;
-/// 单文件 `rename` 遇占锁竞争时的默认初始退避间隔（毫秒）。
 pub const DEFAULT_LOCK_RETRY_INTERVAL_MS: u64 = 250;
-/// 暂存事务清单 JSON 文本允许的最大字节数（8 MiB）。
 pub const MAX_STAGED_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
-/// 暂存事务清单允许的最大待替换文件条目数。
 pub const MAX_STAGED_MANIFEST_ENTRIES: usize = 16_384;
-/// 暂存事务清单允许的最大待删除文件条目数。
 pub const MAX_STAGED_MANIFEST_REMOVED_FILES: usize = 16_384;
-/// 暂存事务清单中单条路径允许的最大字节长度。
 pub const MAX_STAGED_PATH_BYTES: usize = 4_096;
-/// 暂存事务清单中单条路径允许的最大目录层级深度。
 pub const MAX_STAGED_PATH_DEPTH: usize = 64;
 
 const MAX_TARGET_VERSION_BYTES: usize = 256;
@@ -57,18 +35,12 @@ const PID_POLL_INTERVAL_MS: u64 = 50;
 
 static RECEIPT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// 外部更新器薄入口配置项。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalUpdaterOptions {
-    /// 外部更新器展示名称（用于帮助文本、版本输出与日志头）。
     pub app_name: String,
-    /// 外部更新器版本号（通常传入 `env!("CARGO_PKG_VERSION")`）。
     pub app_version: String,
-    /// 未指定 `--wait-timeout-ms` 时的默认等待超时（毫秒）。
     pub default_wait_timeout_ms: u64,
-    /// 未指定 `--lock-retry-count` 时的默认单文件占锁重试次数。
     pub default_lock_retry_count: u32,
-    /// 未指定 `--lock-retry-interval-ms` 时的默认单文件占锁初始退避间隔（毫秒）。
     pub default_lock_retry_interval_ms: u64,
 }
 
@@ -85,7 +57,6 @@ impl Default for ExternalUpdaterOptions {
 }
 
 impl ExternalUpdaterOptions {
-    /// 使用应用名与版本号创建外部更新器默认配置。
     #[must_use]
     pub fn new(app_name: impl Into<String>, app_version: impl Into<String>) -> Self {
         Self {
@@ -95,7 +66,6 @@ impl ExternalUpdaterOptions {
         }
     }
 
-    /// 覆盖默认单文件占锁重试策略。
     #[must_use]
     pub const fn with_lock_retry(mut self, retry_count: u32, retry_interval_ms: u64) -> Self {
         self.default_lock_retry_count = retry_count;
@@ -104,34 +74,23 @@ impl ExternalUpdaterOptions {
     }
 }
 
-/// 隔离暂存目录中单条待替换文件记录（与延迟交接协议 `manifest.json` 严格对齐）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedReplacementEntry {
-    /// 相对目标安装目录的规范化 POSIX 路径。
     pub relative_path: String,
-    /// 暂存文件绝对路径（或相对 `manifest.json` 所在目录的路径）。
     pub staged_path: PathBuf,
-    /// 预期 64 位小写十六进制 SHA-256 摘要。
     pub sha256: String,
-    /// Unix 平台是否需要赋予可执行权限位（`0o755`）。
     pub executable: bool,
 }
 
-/// 隔离暂存目录内的多文件原子替换事务清单（`manifest.json`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedTransactionManifest {
-    /// 协议版本号（固定为 [`STAGED_MANIFEST_SCHEMA_VERSION`]）。
     pub schema_version: u32,
-    /// 目标版本号。
     pub target_version: String,
-    /// 待原子覆盖或新增的文件条目列表。
     pub entries: Vec<StagedReplacementEntry>,
-    /// 需要在同一事务中同步删除的废弃文件相对路径列表。
     pub removed_files: Vec<String>,
 }
 
 impl StagedTransactionManifest {
-    /// 从磁盘读取并解析暂存事务清单 JSON（受 [`MAX_STAGED_MANIFEST_BYTES`] 硬上限保护）。
     pub fn from_file(path: &Path) -> UpdateResult<Self> {
         let raw = read_bounded_utf8_file(path, MAX_STAGED_MANIFEST_BYTES).map_err(|err| {
             UpdateError::InvalidManifest(format!(
@@ -142,7 +101,6 @@ impl StagedTransactionManifest {
         parse_staged_manifest(&raw)
     }
 
-    /// 将暂存事务清单序列化为格式化 JSON 文本。
     #[must_use]
     pub fn to_json_string(&self) -> String {
         let entries = self
@@ -192,7 +150,6 @@ impl StagedTransactionManifest {
     }
 }
 
-/// 解析并校验暂存事务清单 JSON 文本。
 pub fn parse_staged_manifest(raw: &str) -> UpdateResult<StagedTransactionManifest> {
     if raw.len() > MAX_STAGED_MANIFEST_BYTES {
         return Err(UpdateError::InvalidManifest(format!(
@@ -374,7 +331,6 @@ pub fn parse_staged_manifest(raw: &str) -> UpdateResult<StagedTransactionManifes
     })
 }
 
-/// 严格校验暂存清单内的相对目标路径，拦截路径穿越、控制字符、冒号（盘符/ADS）与超深目录。
 fn validate_staged_relative_path(raw: &str) -> UpdateResult<PathBuf> {
     if raw.is_empty()
         || raw.len() > MAX_STAGED_PATH_BYTES
@@ -393,7 +349,6 @@ fn validate_staged_relative_path(raw: &str) -> UpdateResult<PathBuf> {
     Ok(safe)
 }
 
-/// 校验暂存源路径（允许绝对路径或相对 `manifest.json` 目录的安全相对路径，一律拒绝 `..` 与控制字符）。
 fn validate_staged_source_path(raw: &str, idx: usize) -> UpdateResult<PathBuf> {
     if raw.trim().is_empty() {
         return Err(UpdateError::InvalidManifest(format!(
@@ -420,7 +375,6 @@ fn validate_staged_source_path(raw: &str, idx: usize) -> UpdateResult<PathBuf> {
     let is_abs = raw.starts_with('/') || raw.starts_with('\\') || is_windows_drive_abs;
 
     if is_abs {
-        // 绝对路径中除 Windows 盘符冒号外，一律禁止出现额外冒号（拦截 NTFS ADS）
         let rest_after_prefix = if is_windows_drive_abs { &raw[2..] } else { raw };
         if rest_after_prefix.contains(':') {
             return Err(UpdateError::UnsafePath(raw.to_string()));
@@ -445,7 +399,6 @@ fn validate_staged_source_path(raw: &str, idx: usize) -> UpdateResult<PathBuf> {
     Ok(PathBuf::from(raw))
 }
 
-/// 以字节硬上限有界读取 UTF-8 文本文件，避免异常大文件触发内存放大。
 fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> io::Result<String> {
     let file = fs::File::open(path)?;
     let meta_len = file.metadata().ok().map(|m| m.len());
@@ -473,97 +426,57 @@ fn read_bounded_utf8_file(path: &Path, max_bytes: usize) -> io::Result<String> {
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("invalid UTF-8: {err}")))
 }
 
-/// 外部更新器运行模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExternalUpdateMode {
-    /// 多文件暂存事务清单模式（`--manifest`）。
     Manifest,
-    /// 单包校验兜底替换模式（`--package`）。
     SinglePackage,
 }
 
-/// 解析完成后的外部更新器命令行参数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalUpdaterArgs {
-    /// 需要等待退出的宿主进程 PID 列表（支持多次传入 `--wait-pid`）。
     pub wait_pids: Vec<u32>,
-    /// 等待宿主进程退出的超时时间（毫秒）。
     pub wait_timeout_ms: u64,
-    /// 多文件暂存事务清单路径（`--manifest`）。
     pub manifest: Option<PathBuf>,
-    /// 单包兜底文件路径（`--package`）。
     pub package: Option<PathBuf>,
-    /// 单包模式预期 SHA-256 摘要（`--expected-sha256`）。
     pub expected_sha256: Option<String>,
-    /// 目标安装根目录（`--target-dir`）。
     pub target_dir: PathBuf,
-    /// 单包模式可选显式目标文件路径（`--target-file`）。
     pub target_file: Option<PathBuf>,
-    /// 单包模式或显式覆盖的目标版本号（`--target-version`，用于同步安装收据与 ARP 版本）。
     pub target_version: Option<String>,
-    /// 是否跳过覆盖安装收据 `version` 与 Windows ARP `DisplayVersion`（`--skip-installer-version-sync`，双轨启动器自更新时保留游戏版本号）。
     pub skip_installer_version_sync: bool,
-    /// 外部传入的独立备份目录（`--backup-dir`）；跨卷或未指定时自动回落至目标根目录下隐藏子目录。
     pub backup_dir: Option<PathBuf>,
-    /// 更新完成后重拉的宿主主程序路径（`--relaunch`）。
     pub relaunch: Option<PathBuf>,
-    /// 是否禁用自动重拉（`--no-relaunch`）。
     pub no_relaunch: bool,
-    /// 运行日志输出文件路径（`--log-file`）。
     pub log_file: Option<PathBuf>,
-    /// 单文件 `rename` 遇占锁竞争时的最大退避重试次数（`--lock-retry-count`）。
     pub lock_retry_count: u32,
-    /// 单文件 `rename` 遇占锁竞争时的初始退避间隔（毫秒，`--lock-retry-interval-ms`）。
     pub lock_retry_interval_ms: u64,
 }
 
-/// 外部更新器单次执行完成后的结构化结果摘要。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalUpdaterReport {
-    /// 实际运行的更新模式。
     pub mode: ExternalUpdateMode,
-    /// 目标版本号（多文件清单模式为清单中的 `target_version`，单包模式为 `None`）。
     pub target_version: Option<String>,
-    /// 已成功替换或新增落盘的目标文件路径列表。
     pub replaced_paths: Vec<PathBuf>,
-    /// 已成功事务性删除的废弃文件路径列表。
     pub removed_paths: Vec<PathBuf>,
-    /// 本次事务实际存放延迟保留备份的目录（无旧文件需备份时为 `None`）。
     pub backup_dir: Option<PathBuf>,
-    /// 事务执行期间因单文件 `rename` 占锁竞争实际发生的重试次数。
     pub occupancy_retries: u32,
-    /// 是否成功拉起新主进程。
     pub relaunched: bool,
-    /// 新拉起主进程的可选 PID。
     pub relaunch_pid: Option<u32>,
-    /// 实际写入的日志文件路径（若指定了 `--log-file`）。
     pub log_file: Option<PathBuf>,
-    /// 是否成功将最新版本号同步回目标目录中的 `.unbound-installer-receipt.json`。
     pub installer_receipt_synced: bool,
-    /// 是否成功将最新版本号同步回 Windows ARP 注册表 `DisplayVersion`。
     pub arp_version_synced: bool,
 }
 
-/// 外部更新器高层运行时策略接缝。
-///
-/// 生产环境由 [`SystemExternalUpdaterRuntime`] 实现真实操作系统行为；
-/// 集成测试可注入确定性实现，以隔离真实跨进程竞态、跨卷 `EXDEV`、单文件占锁与子进程拉起。
 pub trait ExternalUpdaterRuntime {
-    /// 探测指定 PID 的进程是否仍处于存活状态。
     fn is_process_alive(&self, pid: u32) -> bool;
 
-    /// 执行单次原子路径重命名（默认直调 [`fs::rename`]；测试可覆写以注入跨卷或占锁错误）。
     fn rename_path(&self, from: &Path, to: &Path) -> io::Result<()> {
         fs::rename(from, to)
     }
 
-    /// 休眠指定时长（用于 PID 等待轮询与单文件占锁退避重试）。
     fn sleep(&self, duration: Duration);
 
-    /// 更新完成后拉起目标宿主可执行文件，返回可选子进程 PID。
     fn relaunch(&self, exe: &Path, working_dir: &Path) -> UpdateResult<Option<u32>>;
 
-    /// 更新 Windows ARP 卸载注册表项的 `DisplayVersion`（非 Windows 或未注册时返回 `Ok(false)`）。
     fn update_arp_display_version(
         &self,
         _app_id: &str,
@@ -574,7 +487,6 @@ pub trait ExternalUpdaterRuntime {
     }
 }
 
-/// 操作系统原生外部更新器运行时实现。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemExternalUpdaterRuntime;
 
@@ -622,10 +534,6 @@ enum ParseOutcome {
     Args(Box<ExternalUpdaterArgs>),
 }
 
-/// 面向薄入口二进制的顶层 CLI 执行函数。
-///
-/// 自动读取当前进程命令行参数，执行完整的等待、原子替换、日志落盘与可选重拉流程，
-/// 并直接返回标准 [`ExitCode`]。
 pub fn run_cli(options: ExternalUpdaterOptions) -> ExitCode {
     let raw_args: Vec<String> = env::args().skip(1).collect();
     match parse_outcome(&raw_args, &options) {
@@ -658,7 +566,6 @@ pub fn run_cli(options: ExternalUpdaterOptions) -> ExitCode {
     }
 }
 
-/// 使用操作系统原生运行时执行指定命令行参数列表。
 pub fn run_with_args(
     args: &[String],
     options: &ExternalUpdaterOptions,
@@ -667,7 +574,6 @@ pub fn run_with_args(
     run_with_runtime(args, options, &runtime)
 }
 
-/// 通过自定义 [`ExternalUpdaterRuntime`] 接缝执行完整外部更新器协议（供确定性集成测试使用）。
 pub fn run_with_runtime(
     args: &[String],
     options: &ExternalUpdaterOptions,
@@ -686,7 +592,6 @@ pub fn run_with_runtime(
     execute_parsed(&parsed, options, runtime)
 }
 
-/// 解析并校验外部更新器命令行参数。
 pub fn parse_args(
     args: &[String],
     options: &ExternalUpdaterOptions,
@@ -1015,10 +920,8 @@ fn run_pipeline(
     mode: ExternalUpdateMode,
     logger: &mut RunLogger,
 ) -> UpdateResult<ExternalUpdaterReport> {
-    // 1. 等待所有指定宿主进程退出（超时则安全中止，绝不动盘）
     wait_for_pids(&args.wait_pids, args.wait_timeout_ms, runtime, logger)?;
 
-    // 2. 在开始本次事务前静默清理目标目录下由历史更新延迟保留的回落备份批次
     let cleaned_prior = cleanup_rollback_backups(&args.target_dir);
     if cleaned_prior > 0 {
         logger.info(
@@ -1027,7 +930,6 @@ fn run_pipeline(
         );
     }
 
-    // 3. 按模式执行事务替换（单文件 rename 遇占锁时直接做有界退避重试，不再做全量独占预扫）
     let applied = match mode {
         ExternalUpdateMode::Manifest => {
             let manifest_path = args.manifest.as_ref().ok_or_else(|| {
@@ -1046,7 +948,6 @@ fn run_pipeline(
         }
     };
 
-    // 4. 尽最大努力同步 unbound-installer 本地收据与 Windows ARP 注册表版本号（非致命）
     let effective_version = applied
         .target_version
         .clone()
@@ -1074,7 +975,6 @@ fn run_pipeline(
         }
     };
 
-    // 5. 可选重拉宿主新主进程
     let (relaunched, relaunch_pid) = maybe_relaunch(args, runtime, logger)?;
 
     Ok(ExternalUpdaterReport {
@@ -1158,7 +1058,6 @@ fn apply_manifest_mode(
     let manifest = StagedTransactionManifest::from_file(manifest_path)?;
     let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
 
-    // 路径规范化、重名与重叠预检
     let mut seen_dests: BTreeSet<PathBuf> = BTreeSet::new();
     let mut replacements = Vec::with_capacity(manifest.entries.len());
 
@@ -1210,8 +1109,6 @@ fn apply_manifest_mode(
         removals.push(dest);
     }
 
-    // 动盘前先行使用共享固定缓冲区流式完成全部待替换文件的存在性与 SHA-256 校验，
-    // 校验通过后清空 expected_sha256 以避免事务层重复全量读取哈希
     let mut hash_buf = vec![0u8; STREAM_IO_BUFFER_BYTES];
     for rep in &mut replacements {
         if !rep.staged.is_file() {
@@ -1273,7 +1170,6 @@ fn apply_single_package_mode(
         ));
     }
 
-    // 动盘前使用固定缓冲区流式严格校验单包 SHA-256
     verify_file_sha256_streaming(package_path, package_path, expected_sha256)?;
 
     let target_file = resolve_single_package_target(args, package_path)?;
@@ -1420,9 +1316,6 @@ impl RunLogger {
     }
 }
 
-/// 将参数列表按 Win32 `CommandLineToArgvW` 规则转义为 Windows 命令行参数串。
-///
-/// 正确处理空参数、空格/制表符、内嵌双引号以及引号前连续反斜杠与末尾反斜杠。
 #[must_use]
 pub fn format_windows_command_line(args: &[String]) -> String {
     args.iter()
@@ -1462,18 +1355,11 @@ pub fn format_windows_command_line(args: &[String]) -> String {
         .join(" ")
 }
 
-/// 判定 I/O 错误是否为 Windows `ERROR_ELEVATION_REQUIRED (740)`。
 #[must_use]
 pub(crate) fn is_windows_elevation_required(err: &io::Error) -> bool {
     cfg!(windows) && err.raw_os_error() == Some(740)
 }
 
-/// 跨平台独立拉起目标可执行文件，返回可选子进程 PID。
-///
-/// - **Windows**：通过 `ShellExecuteExW` 以 `"open"` 动词启动，自动交由 Windows Shell
-///   处理目标清单中的 `requireAdministrator` UAC 提权并隔离 stdio 句柄，同时附加
-///   `SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI` 以避免弹窗阻塞并尽可能提取新进程 PID。
-/// - **非 Windows**：直接通过 [`Command::new`] 启动子进程并返回其 PID。
 pub fn launch_executable(
     exe: &Path,
     args: &[String],
@@ -1587,8 +1473,6 @@ fn windows_shell_execute_open(
         h_process: ptr::null_mut(),
     };
 
-    // 安全说明：所有宽字符串缓冲区均以 NUL 结尾并在 ShellExecuteExW 调用期间保持存活；
-    // 若返回有效进程句柄，读取 PID 后立即调用 CloseHandle 释放内核对象引用。
     unsafe {
         let ok = ShellExecuteExW(&mut info);
         if ok == 0 {
@@ -1626,7 +1510,6 @@ fn system_is_process_alive(pid: u32) -> bool {
         fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
     }
 
-    // 安全说明：调用标准 Win32 kernel32 API 查询指定 PID 退出码并在返回前关闭句柄。
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
@@ -1644,7 +1527,6 @@ fn system_is_process_alive(pid: u32) -> bool {
     let stat_path = format!("/proc/{pid}/stat");
     match fs::read_to_string(&stat_path) {
         Ok(content) => {
-            // `/proc/<pid>/stat` 格式：`<pid> (<comm>) <state> ...`，从最后一个 `)` 后提取状态字符
             if let Some(rparen) = content.rfind(')') {
                 let state = content[rparen + 1..].trim_start().chars().next();
                 return !matches!(state, Some('Z' | 'X' | 'x'));
@@ -1663,7 +1545,6 @@ fn system_is_process_alive(pid: u32) -> bool {
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
-    // 安全说明：发送信号 0 仅用于内核级进程存在性探测，不向目标进程投递实际信号。
     let ret = unsafe { kill(raw_pid, 0) };
     if ret == 0 {
         return true;
@@ -1676,7 +1557,6 @@ fn system_is_process_alive(_pid: u32) -> bool {
     false
 }
 
-/// 规范化路径用于收据 `installed_files` 去重比对（Windows 下忽略分隔符与 ASCII 大小写差异）。
 fn normalize_receipt_path_key(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
     if cfg!(windows) {
@@ -1686,9 +1566,6 @@ fn normalize_receipt_path_key(path: &Path) -> String {
     }
 }
 
-/// 将目标版本号与增删文件列表同步回安装根目录的 `.unbound-installer-receipt.json` 及 Windows ARP `DisplayVersion`。
-///
-/// 便携版安装（无收据文件）时静默返回 `(false, false)`；`target_version` 为 `None` 时仅同步文件增删列表，不覆盖既有版本号与 ARP。
 #[must_use]
 pub fn sync_installer_receipt(
     target_dir: &Path,
@@ -1708,9 +1585,6 @@ pub fn sync_installer_receipt(
     )
 }
 
-/// 在文件事务落盘成功后，尽最大努力同步目标目录中的 `.unbound-installer-receipt.json` 与 Windows ARP 版本号。
-///
-/// 便携版安装（无收据文件）时静默跳过；任何同步异常仅写告警日志，绝不回滚或失败已完成的二进制替换。
 fn sync_installer_metadata(
     target_dir: &Path,
     target_version: Option<&str>,
@@ -1944,7 +1818,6 @@ fn system_update_arp_display_version(
     let cb_data = u32::try_from(value_data_wide.len().saturating_mul(2))
         .map_err(|_| String::from("DisplayVersion exceeds u32 byte length"))?;
 
-    // 安全说明：打开已存在的 Windows ARP 卸载注册表键并仅更新 DisplayVersion 字符串值，退出前关闭句柄。
     unsafe {
         let mut hkey: isize = 0;
         let open_status = RegOpenKeyExW(root, subkey_wide.as_ptr(), 0, KEY_SET_VALUE, &mut hkey);
@@ -2046,7 +1919,6 @@ mod tests {
                 r#"{{"relative_path":"f{idx}.bin","staged_path":"s/{idx}.bin","sha256":"{sha}"}}"#
             ));
         }
-        // 构造一个紧凑但条目数超限的 JSON（确认体积未超 8 MiB，纯因条目数被拦截）
         let raw_entries_overflow = format!(
             r#"{{"schema_version":1,"target_version":"2.0.0","entries":[{entries}],"removed_files":[]}}"#
         );
@@ -2119,7 +1991,6 @@ mod tests {
             );
         }
 
-        // 超深目录层级拒绝
         let too_deep = (0..=MAX_STAGED_PATH_DEPTH)
             .map(|i| format!("d{i}"))
             .collect::<Vec<_>>()

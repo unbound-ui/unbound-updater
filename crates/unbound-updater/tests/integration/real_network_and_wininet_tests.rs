@@ -1,9 +1,3 @@
-//! 真实网络清单拉取、故障镜像自动回退与 Windows 真实 WinINET 注册表代理端到端实测。
-//!
-//! 本文件内测试默认标记 `#[ignore]`，供 Linux 与 Windows 2025 CI 热机按需显式执行
-//! （`cargo nextest run -p unbound-updater --test real_network_and_wininet_tests -- --ignored --test-threads=1`），
-//! 避免默认离线单测受外网波动或注册表并发读写干扰。
-
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
@@ -16,7 +10,6 @@ use unbound_updater::{
 #[test]
 #[ignore = "requires live internet access to GitHub releases"]
 fn real_network_manifest_fetch_and_broken_mirror_fallback() {
-    // 1. 启动一个始终返回 503 的本地高优先级故障镜像，验证自动降权并回退至后续内置镜像或原站
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback broken mirror");
     let broken_port = listener.local_addr().expect("local addr").port();
     let broken_handle = thread::spawn(move || {
@@ -95,7 +88,6 @@ fn real_network_manifest_fetch_and_broken_mirror_fallback() {
             .unwrap_or("<unknown>")
     );
 
-    // 2. 额外验证全部候选失败时的脱敏分层诊断输出（严格剥离 query 敏感参数）
     let mut bad_profile = SharedNetworkProfile::default();
     bad_profile.proxy.mode = ProxyMode::Direct;
     bad_profile.mirror_rules.clear();
@@ -334,7 +326,6 @@ fn real_wininet_registry_detection_and_loopback_proxy_interception() {
 
     let guard = WinInetRestoreGuard::capture_and_open();
 
-    // 启动本地回环代理桩，用于验证 reqwest system-proxy 自动跟随 WinINET 注册表代理
     let intercepted = Arc::new(Mutex::new(Vec::<String>::new()));
     let intercepted_clone = Arc::clone(&intercepted);
     let proxy_listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback proxy");
@@ -364,7 +355,6 @@ fn real_wininet_registry_detection_and_loopback_proxy_interception() {
     guard.set_string("ProxyOverride", "localhost;127.0.0.1;<local>");
     guard.set_string("AutoConfigURL", &pac_url);
 
-    // 1. 验证 detect_system_proxy 真实读取 WinINET 注册表与 PAC
     let detected = detect_system_proxy();
     assert!(detected.has_any_proxy());
     assert_eq!(
@@ -385,7 +375,6 @@ fn real_wininet_registry_detection_and_loopback_proxy_interception() {
     assert!(summary.contains("PAC="));
     assert!(summary.contains("PAC scripts are not evaluated automatically"));
 
-    // 2. 验证 ProxyMode::Auto 下 reqwest system-proxy 真实走 WinINET 注册表代理并被回环桩拦截
     let mut profile = SharedNetworkProfile::default();
     profile.proxy.mode = ProxyMode::Auto;
     profile.mirror_rules.clear();

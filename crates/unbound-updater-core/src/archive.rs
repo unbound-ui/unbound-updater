@@ -1,10 +1,3 @@
-//! 归档解压抽象（[`ArchiveExtractor`]）、跨平台系统解压实现、路径安全校验与离线测试桩。
-//!
-//! 默认 [`SystemArchiveExtractor`] 根据归档后缀自动调用系统自带 `tar` / `unzip`（Unix）或
-//! PowerShell `Expand-Archive` / `tar.exe`（Windows），保持零第三方压缩库依赖，
-//! 并在解压前预检归档条目路径与文件类型、解压后通过 `symlink_metadata` 审计落盘目录树，
-//! 严格阻断目录穿越、符号链接逃逸、硬链接与特殊设备节点攻击。
-
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
@@ -12,36 +5,23 @@ use std::process::Command;
 
 use crate::error::{UpdateError, UpdateResult};
 
-/// ZIP End of Central Directory 签名（小端 `0x06054b50`）。
 const ZIP_EOCD_SIG: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
-/// ZIP64 End of Central Directory Locator 签名（小端 `0x07064b50`）。
 const ZIP64_EOCD_LOCATOR_SIG: [u8; 4] = [0x50, 0x4b, 0x06, 0x07];
-/// ZIP Central Directory File Header 签名（小端 `0x02014b50`）。
 const ZIP_CD_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
-/// ZIP EOCD 最小固定长度（22 字节）与最大注释长度（65535 字节）之和。
 const ZIP_EOCD_MAX_SEARCH_BYTES: u64 = 22 + 65_535;
-/// ZIP Central Directory 预检上限（32 MiB），防止恶意畸形头触发内存耗尽。
 const ZIP_MAX_CD_BYTES: u64 = 32 * 1024 * 1024;
-/// 归档预检与落盘审计允许的最大条目数上限，防止超多条目引发内存或句柄耗尽。
 const MAX_ARCHIVE_ENTRIES: usize = 65_536;
-/// ZIP 预检允许的累计解压体积硬上限（2 GiB），提前阻断 Zip Bomb。
 const MAX_ARCHIVE_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-/// 解压目录树审计允许的最大嵌套深度，防止极端深目录触发递归栈溢出。
 const MAX_EXTRACTED_TREE_DEPTH: usize = 64;
 
-/// 常见发布资产归档格式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveFormat {
-    /// `.tar.gz` 或 `.tgz` 压缩归档。
     TarGz,
-    /// `.zip` 压缩归档。
     Zip,
-    /// 未打包的裸可执行文件资产（如 `bque.exe`、`bque-linux-x86_64`）。
     RawBinary,
 }
 
 impl ArchiveFormat {
-    /// 根据资产文件名后缀推断归档格式。
     #[must_use]
     pub fn from_asset_name(name: &str) -> Self {
         let lower = name.to_ascii_lowercase();
@@ -55,21 +35,17 @@ impl ArchiveFormat {
     }
 }
 
-/// 检查字符串是否包含 NUL 或 ASCII 控制字符。
 #[inline]
 fn has_control_chars(s: &str) -> bool {
     s.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
-/// 检查路径段是否呈现 Windows 盘符前缀（如 `C:` 或 `C:\evil`）。
 #[inline]
 fn has_windows_drive_prefix(s: &str) -> bool {
     let bytes = s.as_bytes();
     bytes.len() >= 2 && bytes[1] == b':'
 }
 
-/// 检查单个路径段是否命中 Windows 保留设备名（如 `CON`、`NUL.txt`、`COM1`、`LPT9`）
-/// 或包含会被 Win32 静默剥离的尾部点号/空格。
 #[inline]
 fn is_unsafe_windows_segment(segment: &str) -> bool {
     if segment.ends_with('.') || segment.ends_with(' ') {
@@ -93,8 +69,6 @@ fn is_unsafe_windows_segment(segment: &str) -> bool {
     }
 }
 
-/// 校验归档或清单中的相对路径是否安全（禁止空路径、控制字符、绝对路径、盘符前缀、
-/// Windows 保留设备名及 `..` 目录穿越）。
 #[must_use]
 pub fn is_safe_relative_path(raw: &str) -> bool {
     if has_control_chars(raw) || raw.ends_with(' ') {
@@ -111,14 +85,12 @@ pub fn is_safe_relative_path(raw: &str) -> bool {
     sanitize_relative_path(Path::new(trimmed)).is_some()
 }
 
-/// 将相对路径规范化为仅包含普通路径段的安全 [`PathBuf`]；遇到越界成分返回 `None`。
 #[must_use]
 pub fn sanitize_relative_path(path: &Path) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
             Component::Normal(part) => {
-                // 兼容在非 Windows 平台上检测 Windows 盘符风格前缀（如 `C:\evil`）、保留设备名与控制字符
                 let part_str = part.to_string_lossy();
                 if has_control_chars(&part_str) || has_windows_drive_prefix(&part_str) {
                     return None;
@@ -154,7 +126,6 @@ pub fn sanitize_relative_path(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// 校验归档内部条目路径（兼容 `tar` / `zip` 输出的目录尾斜杠与根占位 `.` / `./`）。
 fn validate_archive_entry_path(raw: &str) -> UpdateResult<()> {
     let cleaned = raw.trim_end_matches('\r');
     if cleaned.is_empty() || has_control_chars(cleaned) {
@@ -163,7 +134,6 @@ fn validate_archive_entry_path(raw: &str) -> UpdateResult<()> {
     if cleaned.starts_with('/') || cleaned.starts_with('\\') || has_windows_drive_prefix(cleaned) {
         return Err(UpdateError::UnsafePath(cleaned.to_string()));
     }
-    // 放行归档工具常见的根目录占位项（`.` 或 `./`）
     let without_trailing_sep = cleaned.trim_end_matches(['/', '\\']);
     if without_trailing_sep == "." {
         return Ok(());
@@ -174,8 +144,6 @@ fn validate_archive_entry_path(raw: &str) -> UpdateResult<()> {
     Ok(())
 }
 
-/// 递归审计解压落盘目录树（使用 `symlink_metadata` 绝不跟随软链），
-/// 阻断任何符号链接、硬链之外的特殊设备文件、越界路径组件及超深/超多条目目录树。
 pub fn validate_extracted_tree(dest_dir: &Path) -> UpdateResult<()> {
     let mut entry_count = 0usize;
     validate_extracted_tree_recursive(dest_dir, dest_dir, 0, &mut entry_count)
@@ -226,7 +194,6 @@ fn validate_extracted_tree_recursive(
     Ok(())
 }
 
-/// 防止相对路径以 `-` 开头时被外部 CLI 工具误解析为命令行选项。
 fn safe_cli_path(path: &Path) -> PathBuf {
     if path.is_relative() && path.to_str().is_some_and(|raw| raw.starts_with('-')) {
         Path::new(".").join(path)
@@ -235,7 +202,6 @@ fn safe_cli_path(path: &Path) -> PathBuf {
     }
 }
 
-/// 校验归档文件自身必须为非符号链接的普通文件，阻断符号链接重定向读取。
 fn ensure_regular_non_symlink_archive(archive_path: &Path) -> UpdateResult<()> {
     let meta = fs::symlink_metadata(archive_path)?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -247,7 +213,6 @@ fn ensure_regular_non_symlink_archive(archive_path: &Path) -> UpdateResult<()> {
     Ok(())
 }
 
-/// 解压前通过 `tar -tzf` 与 `tar -tvzf` 预检 `.tar.gz` / `.tgz` 归档中的路径与条目类型。
 fn preflight_validate_tar_gz(archive_path: &Path) -> UpdateResult<()> {
     let safe_archive = safe_cli_path(archive_path);
     let list_out = Command::new("tar")
@@ -277,7 +242,6 @@ fn preflight_validate_tar_gz(archive_path: &Path) -> UpdateResult<()> {
         validate_archive_entry_path(trimmed)?;
     }
 
-    // 预检条目类型：阻断符号链接（l）、硬链接（h）及设备/管道节点（b/c/p）
     let verbose_out = Command::new("tar")
         .args(["-tvzf"])
         .arg(&safe_archive)
@@ -304,7 +268,6 @@ fn preflight_validate_tar_gz(archive_path: &Path) -> UpdateResult<()> {
     Ok(())
 }
 
-/// 解压前以纯 Rust 零依赖解析 ZIP Central Directory，预检所有条目路径与 Unix 软链/特殊文件权限位。
 fn preflight_validate_zip(archive_path: &Path) -> UpdateResult<()> {
     let mut file = File::open(archive_path)?;
     let file_len = file.metadata()?.len();
@@ -320,7 +283,6 @@ fn preflight_validate_zip(archive_path: &Path) -> UpdateResult<()> {
     let mut tail = vec![0u8; search_len];
     file.read_exact(&mut tail)?;
 
-    // 从文件尾部逆向查找合法的 EOCD 签名
     let mut eocd_pos = None;
     let mut i = tail.len().saturating_sub(22);
     loop {
@@ -348,8 +310,6 @@ fn preflight_validate_zip(archive_path: &Path) -> UpdateResult<()> {
     let cd_size = u32::from_le_bytes([eocd[12], eocd[13], eocd[14], eocd[15]]);
     let cd_offset = u32::from_le_bytes([eocd[16], eocd[17], eocd[18], eocd[19]]);
 
-    // 仅当 EOCD 紧邻前方存在合法 ZIP64 EOCD Locator 签名时放行 ZIP64 哨兵值，
-    // 防止攻击者在普通小 ZIP 中伪造 u16::MAX / u32::MAX 哨兵以绕过预检。
     if total_entries == u16::MAX || cd_size == u32::MAX || cd_offset == u32::MAX {
         let has_zip64_locator =
             eocd_idx >= 20 && tail[eocd_idx - 20..eocd_idx - 16] == ZIP64_EOCD_LOCATOR_SIG;
@@ -421,7 +381,6 @@ fn preflight_validate_zip(archive_path: &Path) -> UpdateResult<()> {
         let name_str = String::from_utf8_lossy(&cd[name_start..name_end]);
         validate_archive_entry_path(&name_str)?;
 
-        // 检查 Unix 外部属性高 16 位文件类型（0o120000 软链及 FIFO/字符/块设备/套接字）
         if (version_made_by >> 8) == 3 {
             let unix_file_type = (external_attr >> 16) & 0o170_000;
             if matches!(
@@ -447,22 +406,13 @@ fn preflight_validate_zip(archive_path: &Path) -> UpdateResult<()> {
     Ok(())
 }
 
-/// 归档解压抽象接缝。
 pub trait ArchiveExtractor {
-    /// 将 `archive_path` 解压至目标目录 `dest_dir`。
     fn extract(&self, archive_path: &Path, dest_dir: &Path) -> UpdateResult<()>;
 }
 
-/// 基于系统自带命令行工具的零依赖跨平台归档解压器。
-///
-/// - `.tar.gz` / `.tgz`：预检路径与文件类型后调用系统 `tar -xzf`（Unix 与现代 Windows 均内置）。
-/// - `.zip`：预检 Central Directory 后，Windows 调用 PowerShell `Expand-Archive`，
-///   Unix 优先调用 `unzip -oq`（若不可用则回退 `tar -xf`）。
-/// - 解压完成后强制审计目标目录树，阻断任何软链或特殊节点并在失败时清理残余文件。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemArchiveExtractor;
 
-/// 可解压的受支持归档格式（已排除 `RawBinary`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExtractableFormat {
     TarGz,
@@ -487,7 +437,6 @@ impl ArchiveExtractor for SystemArchiveExtractor {
             }
         };
 
-        // 1. 解压前预检：在触发系统解压进程前拦截目录穿越、软链、Zip Bomb 与特殊节点
         match format {
             ExtractableFormat::TarGz => preflight_validate_tar_gz(archive_path)?,
             ExtractableFormat::Zip => preflight_validate_zip(archive_path)?,
@@ -507,7 +456,6 @@ impl ArchiveExtractor for SystemArchiveExtractor {
                 .map_err(|err| UpdateError::Extract(format!("failed to invoke `tar`: {err}")))?,
             ExtractableFormat::Zip => {
                 if cfg!(windows) {
-                    // 通过环境变量传递路径，彻底避免 PowerShell 单引号或 Unicode 智能引号转义注入
                     Command::new("powershell")
                         .args([
                             "-NoProfile",
@@ -552,7 +500,6 @@ impl ArchiveExtractor for SystemArchiveExtractor {
             )));
         }
 
-        // 2. 解压后纵深审计：确保落盘目录树不包含任何软链或非普通文件节点，失败则尽力清理
         if let Err(err) = validate_extracted_tree(dest_dir) {
             let _ = fs::remove_dir_all(dest_dir);
             return Err(err);
@@ -562,9 +509,6 @@ impl ArchiveExtractor for SystemArchiveExtractor {
     }
 }
 
-/// 供离线单元测试使用的内存归档解压桩。
-///
-/// 按预置的相对路径与字节内容直接写入 `dest_dir`，并强制执行路径穿越检查。
 #[derive(Debug, Default, Clone)]
 pub struct MemoryArchiveExtractor {
     entries: Vec<(String, Vec<u8>)>,
@@ -572,13 +516,11 @@ pub struct MemoryArchiveExtractor {
 }
 
 impl MemoryArchiveExtractor {
-    /// 创建空的内存解压桩。
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 添加一个待解出的相对路径文件条目。
     #[must_use]
     pub fn with_file(
         mut self,
@@ -589,7 +531,6 @@ impl MemoryArchiveExtractor {
         self
     }
 
-    /// 注入确定的解压失败错误（用于测试异常路径）。
     #[must_use]
     pub fn with_error(mut self, message: impl Into<String>) -> Self {
         self.forced_error = Some(message.into());
@@ -639,7 +580,6 @@ mod tests {
         dir
     }
 
-    /// 构造最小无压缩（Store）ZIP 字节流，便于离线构造路径穿越与软链攻击样本。
     fn build_minimal_zip(entries: &[(&str, &[u8], u16, u32)]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut cd = Vec::new();
@@ -649,22 +589,20 @@ mod tests {
             let name_bytes = name.as_bytes();
             let size = data.len() as u32;
 
-            // Local File Header
             out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
-            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
-            out.extend_from_slice(&0u16.to_le_bytes()); // flags
-            out.extend_from_slice(&0u16.to_le_bytes()); // store
-            out.extend_from_slice(&0u16.to_le_bytes()); // mod time
-            out.extend_from_slice(&0u16.to_le_bytes()); // mod date
-            out.extend_from_slice(&0u32.to_le_bytes()); // crc32 (预检不依赖解压数据)
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
             out.extend_from_slice(&size.to_le_bytes());
             out.extend_from_slice(&size.to_le_bytes());
             out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            out.extend_from_slice(&0u16.to_le_bytes());
             out.extend_from_slice(name_bytes);
             out.extend_from_slice(data);
 
-            // Central Directory File Header
             cd.extend_from_slice(&ZIP_CD_SIG);
             cd.extend_from_slice(&version_made_by.to_le_bytes());
             cd.extend_from_slice(&20u16.to_le_bytes());
@@ -676,10 +614,10 @@ mod tests {
             cd.extend_from_slice(&size.to_le_bytes());
             cd.extend_from_slice(&size.to_le_bytes());
             cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes()); // extra len
-            cd.extend_from_slice(&0u16.to_le_bytes()); // comment len
-            cd.extend_from_slice(&0u16.to_le_bytes()); // disk start
-            cd.extend_from_slice(&0u16.to_le_bytes()); // internal attr
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
             cd.extend_from_slice(&external_attr.to_le_bytes());
             cd.extend_from_slice(&local_offset.to_le_bytes());
             cd.extend_from_slice(name_bytes);
@@ -689,7 +627,6 @@ mod tests {
         let cd_size = cd.len() as u32;
         out.extend_from_slice(&cd);
 
-        // End of Central Directory
         out.extend_from_slice(&ZIP_EOCD_SIG);
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
@@ -716,7 +653,6 @@ mod tests {
     fn zip_preflight_rejects_traversal_and_unix_symlink_entries() {
         let root = unique_temp_dir("zip_preflight");
 
-        // 1. 目录穿越 ZIP
         let traversal_zip = root.join("traversal.zip");
         fs::write(
             &traversal_zip,
@@ -732,7 +668,6 @@ mod tests {
         );
         assert!(!root.join("outside.txt").exists());
 
-        // 2. Unix 符号链接 ZIP（mode 0o120777）
         let symlink_zip = root.join("symlink.zip");
         fs::write(
             &symlink_zip,
@@ -852,7 +787,6 @@ mod tests {
     fn zip_preflight_rejects_forged_zip64_sentinel_and_uncompressed_bomb() {
         let root = unique_temp_dir("zip_sentinel_bomb");
 
-        // 1. 伪造 ZIP64 哨兵（无 ZIP64 EOCD Locator）必须被拒绝，防止绕过预检
         let mut forged = build_minimal_zip(&[("ok.txt", b"hello", 3 << 8, 0o100_644 << 16)]);
         let eocd_start = forged.len() - 22;
         forged[eocd_start + 12..eocd_start + 16].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -866,9 +800,7 @@ mod tests {
             "expected Extract error for forged ZIP64 sentinel, got {err:?}"
         );
 
-        // 2. 伪造超大未压缩体积（单条目声明 3 GiB，超过 2 GiB 上限）必须在解压前拦截
         let mut bomb = build_minimal_zip(&[("bomb.bin", b"tiny", 3 << 8, 0o100_644 << 16)]);
-        // 定位 Central Directory 条目偏移（Local File Header = 30 + 8 + 4 = 42）
         let cd_pos = 30 + "bomb.bin".len() + "tiny".len();
         assert_eq!(&bomb[cd_pos..cd_pos + 4], &ZIP_CD_SIG);
         let three_gib: u32 = 3 * 1024 * 1024 * 1024;
@@ -909,7 +841,6 @@ mod tests {
             "expected UnsafePath for symlink archive path, got {err:?}"
         );
 
-        // 构造超过 MAX_EXTRACTED_TREE_DEPTH 的嵌套目录树
         let deep_root = root.join("deep");
         let mut cur = deep_root.clone();
         for i in 0..=(MAX_EXTRACTED_TREE_DEPTH + 2) {

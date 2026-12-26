@@ -1,10 +1,3 @@
-//! 远端发布源抽象（[`ReleaseSource`]）、零重依赖 GitHub Releases 实现与离线测试桩。
-//!
-//! 默认 [`GitHubReleaseSource`] 基于系统自带 `curl`（Windows 为 `curl.exe`）完成发布发现与下载，
-//! 不引入任何异步运行时或重型 TLS 依赖；当需要校验平台资产真实存在时，
-//! 无论 Stable 还是 Preview 通道均统一查询 `/repos/{repo}/releases?per_page=20`
-//! 并通过零依赖深度感知 JSON 扫描器解析顶层字段与 `assets` 列表。
-
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::process::Command;
@@ -12,28 +5,20 @@ use std::process::Command;
 use crate::error::{UpdateError, UpdateResult};
 use crate::version::{ReleaseChannel, SemVer, VersionPolicy, normalize_tag};
 
-/// GitHub Releases JSON 响应最大允许字节数（8 MiB），防止恶意远端响应触发解析 OOM。
 pub const MAX_RELEASES_JSON_BYTES: usize = 8 * 1024 * 1024;
 
-/// 单次 GitHub Releases 响应允许解析的最大 Release 条目数（256 条）。
 pub const MAX_RELEASES_PER_RESPONSE: usize = 256;
 
-/// 单个 Release 允许解析的最大 Asset 条目数（512 条）。
 pub const MAX_ASSETS_PER_RELEASE: usize = 512;
 
-/// 轻量 JSON 扫描器允许的最大嵌套深度上限（64 层）。
 const MAX_JSON_SCAN_DEPTH: usize = 64;
 
-/// 轻量 JSON 扫描器允许的单个字符串解码后最大字节数（256 KiB）。
 const MAX_JSON_STRING_BYTES: usize = 256 * 1024;
 
-/// `GitHubReleaseSource::download_bytes` 经系统 `curl` 下载允许的最大响应体积（256 MiB）。
 const MAX_CURL_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 
-/// `curl` 允许的最大 3xx 重定向跳数。
 const MAX_CURL_REDIRECTS: &str = "10";
 
-/// 校验 GitHub 仓库标识（严格限制为 `owner/repo` 两段安全 ASCII 字符，防止路径/查询注入）。
 fn validate_github_repo(repo: &str) -> UpdateResult<()> {
     let trimmed = repo.trim();
     if trimmed.is_empty() || trimmed.len() > 200 || trimmed != repo {
@@ -67,7 +52,6 @@ fn validate_github_repo(repo: &str) -> UpdateResult<()> {
     Ok(())
 }
 
-/// 校验传递给系统 `curl` 的 `User-Agent` 不含控制字符（防止 HTTP 头注入）。
 fn validate_curl_user_agent(user_agent: &str) -> UpdateResult<()> {
     if user_agent.is_empty() || user_agent.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(UpdateError::Transport(String::from(
@@ -77,8 +61,6 @@ fn validate_curl_user_agent(user_agent: &str) -> UpdateResult<()> {
     Ok(())
 }
 
-/// 校验传递给系统 `curl` 的 URL 仅允许 `http://` 或 `https://`，拒绝前导 `-`、空白与控制字符，
-/// 并返回对应的重定向协议白名单（`https://` 严禁降级至 `http://`）。
 fn validate_curl_url(url: &str) -> UpdateResult<&'static str> {
     if url.is_empty() || url.starts_with('-') || url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return Err(UpdateError::Transport(format!(
@@ -111,7 +93,6 @@ fn validate_curl_url(url: &str) -> UpdateResult<&'static str> {
     Ok(proto_redir)
 }
 
-/// 判断重定向终点是否仍属于 `https://github.com/` 域内。
 fn is_https_github_url(url: &str) -> bool {
     let trimmed = url.trim();
     trimmed
@@ -119,19 +100,14 @@ fn is_https_github_url(url: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://github.com/"))
 }
 
-/// GitHub Release 下的单个发布资产条目。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseAsset {
-    /// 资产文件名（如 `update-manifest-linux-x64.json`、`app-windows-x64.zip`）。
     pub name: String,
-    /// 资产公开下载直链（`browser_download_url`）。
     pub browser_download_url: String,
-    /// 资产字节大小。
     pub size: u64,
 }
 
 impl ReleaseAsset {
-    /// 构造发布资产元数据。
     #[must_use]
     pub fn new(
         name: impl Into<String>,
@@ -146,29 +122,19 @@ impl ReleaseAsset {
     }
 }
 
-/// 远端单个发布版本的元数据摘要。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseMetadata {
-    /// 规范化后的 Git Tag（带前导 `v`，如 `v0.3.0`）。
     pub tag: String,
-    /// 解析后的语义化版本号。
     pub version: SemVer,
-    /// 是否标记为草稿发布（通道过滤时始终跳过草稿）。
     pub draft: bool,
-    /// 是否标记为预发布版本。
     pub prerelease: bool,
-    /// 发布详情页 URL（用于终端提示或日志展示）。
     pub release_url: String,
-    /// 该发布版本下资产下载基址（不含末尾斜杠，如 `https://github.com/org/repo/releases/download/v0.3.0`）。
     pub download_base_url: String,
-    /// 该发布版本下已实际上传的资产列表。
     pub assets: Vec<ReleaseAsset>,
-    /// 可选发布说明正文（如 GitHub Release `body`）。
     pub release_notes: Option<String>,
 }
 
 impl ReleaseMetadata {
-    /// 按 GitHub Releases 标准 URL 规则构造发布元数据。
     pub fn github(repo: &str, raw_tag: &str, prerelease: bool) -> UpdateResult<Self> {
         let (tag, version) = normalize_tag(raw_tag)?;
         let is_pre = prerelease || version.is_prerelease();
@@ -184,41 +150,35 @@ impl ReleaseMetadata {
         })
     }
 
-    /// 标记该发布是否为草稿。
     #[must_use]
     pub const fn with_draft(mut self, draft: bool) -> Self {
         self.draft = draft;
         self
     }
 
-    /// 批量替换该发布的资产列表。
     #[must_use]
     pub fn with_assets(mut self, assets: Vec<ReleaseAsset>) -> Self {
         self.assets = assets;
         self
     }
 
-    /// 追加单个发布资产。
     #[must_use]
     pub fn with_asset(mut self, asset: ReleaseAsset) -> Self {
         self.assets.push(asset);
         self
     }
 
-    /// 设置该发布的发布说明正文（自动忽略纯空白字符串）。
     #[must_use]
     pub fn with_release_notes(mut self, release_notes: Option<String>) -> Self {
         self.release_notes = release_notes.filter(|notes| !notes.trim().is_empty());
         self
     }
 
-    /// 判断 `assets` 中是否真实包含指定名称的资产。
     #[must_use]
     pub fn has_asset(&self, asset_name: &str) -> bool {
         self.assets.iter().any(|asset| asset.name == asset_name)
     }
 
-    /// 判断 `assets` 中是否真实包含全部必需资产（空切片恒返回 `true`）。
     #[must_use]
     pub fn has_all_assets(&self, required_assets: &[&str]) -> bool {
         required_assets
@@ -226,13 +186,11 @@ impl ReleaseMetadata {
             .all(|required| self.has_asset(required))
     }
 
-    /// 按文件名查找已上传资产的元数据。
     #[must_use]
     pub fn find_asset(&self, asset_name: &str) -> Option<&ReleaseAsset> {
         self.assets.iter().find(|asset| asset.name == asset_name)
     }
 
-    /// 拼装指定资产文件的完整下载 URL。
     #[must_use]
     pub fn asset_url(&self, asset_name: &str) -> String {
         if let Some(asset) = self.find_asset(asset_name)
@@ -248,15 +206,9 @@ impl ReleaseMetadata {
     }
 }
 
-/// 发布元数据查询与资产下载抽象接缝。
-///
-/// 通过该 trait 将网络访问与更新编排逻辑彻底解耦，便于在无网环境中注入 [`MemoryReleaseSource`]
-/// 进行 100% 确定性单测。
 pub trait ReleaseSource {
-    /// 拉取目标仓库的候选发布列表。
     fn list_releases(&self, repo: &str) -> UpdateResult<Vec<ReleaseMetadata>>;
 
-    /// 按 [`VersionPolicy`] 查找最新匹配版本。
     fn fetch_latest_release(
         &self,
         repo: &str,
@@ -271,11 +223,6 @@ pub trait ReleaseSource {
         })
     }
 
-    /// 按 [`VersionPolicy`] 与必需资产清单查找最新且资产就绪的发布版本。
-    ///
-    /// 无论 Stable 还是 Preview 通道，均通过 `list_releases` 校验 `draft == false`、
-    /// 通道策略与全部 `required_assets` 均真实存在；若最新发布的当前平台资产尚未上传，
-    /// 会自动跳过并继续检查更早版本；若无任何符合条件的版本，返回 `Ok(None)`（绝不报错）。
     fn fetch_latest_ready_release(
         &self,
         repo: &str,
@@ -288,7 +235,6 @@ pub trait ReleaseSource {
             .cloned())
     }
 
-    /// 按显式标签定位单个发布版本（默认优先从发布列表查找，未命中则按 GitHub 标准规则构造）。
     fn fetch_release_by_tag(&self, repo: &str, raw_tag: &str) -> UpdateResult<ReleaseMetadata> {
         let (normalized, ver) = normalize_tag(raw_tag)?;
         if let Ok(releases) = self.list_releases(repo)
@@ -301,11 +247,9 @@ pub trait ReleaseSource {
         ReleaseMetadata::github(repo, &normalized, ver.is_prerelease())
     }
 
-    /// 从指定 URL 下载完整字节内容。
     fn download_bytes(&self, url: &str) -> UpdateResult<Vec<u8>>;
 }
 
-/// 从 GitHub `/releases/latest` 重定向后的最终 URL（如 `.../releases/tag/v0.2.0`）提取 Tag。
 #[must_use]
 pub fn extract_tag_from_redirect_url(url: &str) -> Option<String> {
     let trimmed = url.trim().trim_end_matches('/');
@@ -318,16 +262,11 @@ pub fn extract_tag_from_redirect_url(url: &str) -> Option<String> {
     }
 }
 
-/// 基于系统 `curl` 的零重依赖 GitHub Releases 发布源实现。
 #[derive(Debug, Clone)]
 pub struct GitHubReleaseSource {
-    /// 请求头 `User-Agent` 值。
     pub user_agent: String,
-    /// 连接超时秒数。
     pub connect_timeout_secs: u64,
-    /// 元数据查询总超时秒数。
     pub metadata_timeout_secs: u64,
-    /// 二进制资产下载总超时秒数。
     pub download_timeout_secs: u64,
 }
 
@@ -343,14 +282,12 @@ impl Default for GitHubReleaseSource {
 }
 
 impl GitHubReleaseSource {
-    /// 自定义 `User-Agent` 请求头。
     #[must_use]
     pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Self {
         self.user_agent = user_agent.into();
         self
     }
 
-    /// 通过 HTTP 重定向探测最新稳定版标签，供不校验资产列表的旧版调用路径使用。
     fn fetch_latest_stable_via_redirect(&self, repo: &str) -> Option<ReleaseMetadata> {
         validate_github_repo(repo).ok()?;
         validate_curl_user_agent(&self.user_agent).ok()?;
@@ -482,15 +419,6 @@ impl ReleaseSource for GitHubReleaseSource {
     }
 }
 
-/// 零依赖轻量解析 GitHub `/repos/{repo}/releases` JSON 数组中的非草稿发布条目与资产列表。
-///
-/// 仅提取每个顶层发布对象的直接字段 `tag_name`、`prerelease`、`draft` 与 `assets`
-/// （含每条资产的 `name`、`browser_download_url`、`size`），不依赖 `serde_json`，
-/// 且严格按 JSON 嵌套深度扫描，避免被 `body` Markdown 或嵌套 `author`/`uploader` 对象误匹配。
-///
-/// 若输入为空、超出体积/条目数/嵌套深度安全上限、HTML 劫持页、非 JSON 文本、API 错误对象
-/// （如限流 `{"message": "..."}`）或结构损坏/截断的数组，返回显式 [`UpdateError::InvalidManifest`]
-/// 错误，绝不静默返回空列表。
 pub fn parse_github_releases_json(repo: &str, json: &str) -> UpdateResult<Vec<ReleaseMetadata>> {
     if json.len() > MAX_RELEASES_JSON_BYTES {
         return Err(UpdateError::InvalidManifest(format!(
@@ -592,7 +520,6 @@ pub fn parse_github_releases_json(repo: &str, json: &str) -> UpdateResult<Vec<Re
     }
 }
 
-/// 解析单个顶层 Release JSON 对象；草稿或非法版本号条目直接跳过，避免无意义的 `assets` 分配。
 fn parse_release_object(repo: &str, obj: &str) -> UpdateResult<Option<ReleaseMetadata>> {
     let mut tag_raw: Option<String> = None;
     let mut draft = false;
@@ -639,7 +566,6 @@ fn parse_release_object(repo: &str, obj: &str) -> UpdateResult<Option<ReleaseMet
     Ok(Some(meta.with_assets(assets).with_release_notes(body)))
 }
 
-/// 裁剪发布说明正文至安全字节上限，并过滤纯空白文本。
 fn truncate_release_notes(raw: String) -> Option<String> {
     if raw.trim().is_empty() {
         return None;
@@ -655,7 +581,6 @@ fn truncate_release_notes(raw: String) -> Option<String> {
     Some(raw[..end].to_owned())
 }
 
-/// 单遍扫描解析 GitHub Release 中的 `assets` JSON 数组，强制执行单 Release 资产数上限。
 fn parse_github_release_assets_array(array_slice: &str) -> UpdateResult<Vec<ReleaseAsset>> {
     let trimmed = array_slice.trim();
     let bytes = trimmed.as_bytes();
@@ -736,9 +661,6 @@ fn parse_github_release_assets_array(array_slice: &str) -> UpdateResult<Vec<Rele
     }
 }
 
-/// 零中间容器流式遍历单个 JSON 对象 `{ ... }` 的全部直接顶层 `(key, raw_value_slice)` 键值对。
-///
-/// 无转义字符的键名以 `Cow::Borrowed` 借用原切片，避免为被忽略字段触发无谓的堆分配。
 fn visit_top_level_object_fields<'a, F>(obj: &'a str, mut visitor: F)
 where
     F: FnMut(Cow<'a, str>, &'a str),
@@ -790,14 +712,12 @@ fn skip_json_ws(bytes: &[u8], mut pos: usize) -> usize {
     pos
 }
 
-/// 从 `start`（必须指向 `"`）解析 JSON 字符串并返回 `(借用或解码字符串, 结束引号后的字节偏移)`。
 fn scan_json_string_cow(input: &str, start: usize) -> Option<(Cow<'_, str>, usize)> {
     let bytes = input.as_bytes();
     if bytes.get(start) != Some(&b'"') {
         return None;
     }
 
-    // 快路径：无转义字符时直接借用切片，零堆分配。
     let content_start = start + 1;
     let mut pos = content_start;
     while let Some(&b) = bytes.get(pos) {
@@ -879,8 +799,6 @@ fn scan_json_string_cow(input: &str, start: usize) -> Option<(Cow<'_, str>, usiz
     None
 }
 
-/// 扫描自 `start` 起单个完整 JSON 值（对象、数组、字符串、数字或字面量）的结束字节偏移，
-/// 并强制执行最大嵌套深度上限。
 fn scan_json_value_end(bytes: &[u8], start: usize) -> Option<usize> {
     let &first = bytes.get(start)?;
     match first {
@@ -965,7 +883,6 @@ fn parse_json_u64_value(slice: &str) -> Option<u64> {
     slice.trim().parse::<u64>().ok()
 }
 
-/// 供离线单元测试使用的内存发布源桩。
 #[derive(Debug, Default, Clone)]
 pub struct MemoryReleaseSource {
     releases: Vec<ReleaseMetadata>,
@@ -974,27 +891,23 @@ pub struct MemoryReleaseSource {
 }
 
 impl MemoryReleaseSource {
-    /// 创建空的内存发布源桩。
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 注册一条发布元数据记录。
     #[must_use]
     pub fn with_release(mut self, release: ReleaseMetadata) -> Self {
         self.releases.push(release);
         self
     }
 
-    /// 注册指定 URL 对应的静态下载字节内容。
     #[must_use]
     pub fn with_asset(mut self, url: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
         self.assets.insert(url.into(), bytes.into());
         self
     }
 
-    /// 为指定 URL 注入确定的下载错误（用于测试网络故障分支）。
     #[must_use]
     pub fn with_download_error(mut self, url: impl Into<String>, error: impl Into<String>) -> Self {
         self.forced_errors.insert(url.into(), error.into());

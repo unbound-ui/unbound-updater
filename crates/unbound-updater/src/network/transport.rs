@@ -1,16 +1,3 @@
-//! 统一出站 HTTP 传输客户端工厂（[`MirrorHttpClient`]）、302 链防环重写、
-//! 单流 HTTP `Range` 磁盘断点续传、指数退避重试、认证头剥离与手动只读镜像探针测速。
-//!
-//! 本模块既服务于 `UpdateCoordinator` 增量下载，也可直接暴露给宿主应用的其他资产/扩展下载器，
-//! 使全应用共享同一套 [`SharedNetworkProfile`] 代理与镜像策略：
-//! - 严格禁用 `reqwest` 自动重定向，由本引擎显式驱动 302 重定向链以支持跳后镜像续配与防环；
-//! - 只要发生镜像重写或跨域重定向，强制剥离 `Authorization`、`Cookie` 与 `Proxy-Authorization` 请求头；
-//! - 仅对显式声明 `allow_mirror = true` 的公开只读请求启用镜像重写；
-//! - 结合 [`MirrorHealthTracker`] 对会话内连续失败镜像自动降权与临时熔断回退；
-//! - 通过 [`MirrorHttpClient::download_to_file_resumable`] 支持 `<dest>.part` 与 `<dest>.part.meta.json`
-//!   单流磁盘断点续传、跨镜像总长度校验、单候选指数退避重试及终态 SHA-256 强制校验；
-//! - 镜像测速仅由调用方手动触发，采用 `HEAD` 回退 `Range: bytes=0-0` `GET`，严禁后台静默轮询。
-
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -47,130 +34,88 @@ use unbound_updater_core::ManifestSignatureVerifier;
 use crate::network::proxy::{NetworkProxyConfig, ProxyMode, detect_system_proxy, is_loopback_host};
 use crate::network::remote_mirrors::SignedMirrorCatalog;
 
-/// 默认最大 HTTP 重定向跳数。
 pub const DEFAULT_MAX_REDIRECTS: usize = 10;
 
-/// 单文件多线程 HTTP `Range` 分片下载默认并发连接数。
 pub const DEFAULT_DOWNLOAD_CONNECTIONS: usize = 1;
 
-/// 单文件多线程 HTTP `Range` 分片下载允许的最大并发连接数上限。
 pub const MAX_DOWNLOAD_CONNECTIONS: usize = 16;
 
-/// 单文件多线程 HTTP `Range` 分片下载允许的最大单文件预分配体积上限（16 GiB，防止恶意超大 `Content-Length` 触发磁盘 DoS）。
 const MAX_CHUNKED_DOWNLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
-/// 内存直读 JSON 响应体安全上限（16 MiB，防恶意镜像流式灌爆内存）。
 const MAX_IN_MEMORY_JSON_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
-/// 内存直读通用响应体安全上限（256 MiB，防恶意远端无上限流式 OOM）。
 const MAX_IN_MEMORY_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
 
-/// 断点续传 `.part.meta.json` 元信息文件体积上限（64 KiB）。
 const MAX_PART_META_BYTES: usize = 64 * 1024;
 
-/// 触发单文件多线程分片下载的最小体积阈值（默认 4 MiB；更小文件直接单流下载避免探测开销）。
 pub const DEFAULT_MIN_CHUNKED_BYTES: u64 = 4 * 1024 * 1024;
 
-/// 按需并发竞速测速单候选拉取字节数（64 KiB：同时验证 206 Range 支持、TTFB 与真实回源吞吐）。
 pub const DEFAULT_RACE_PROBE_BYTES: u64 = 64 * 1024;
 
-/// 按需并发竞速测速单候选超时上限（秒）。
 pub const DEFAULT_RACE_TIMEOUT_SECS: u64 = 4;
 
-/// 发现与轻量元数据请求默认单候选超时上限（秒，避免 30s×3 串行卡死）。
 pub const DEFAULT_DISCOVERY_TIMEOUT_SECS: u64 = 6;
 
-/// 发现与轻量元数据请求默认单候选最大重试次数。
 pub const DEFAULT_DISCOVERY_MAX_RETRIES: u32 = 1;
 
-/// 运行时低速熔断默认最低吞吐阈值（200 KiB/s；持续低于该速率且存在备选时自动切换下一候选）。
 pub const DEFAULT_LOW_SPEED_LIMIT_BPS: u64 = 200 * 1024;
 
-/// 运行时低速熔断默认观察窗口时长（秒）。
 pub const DEFAULT_LOW_SPEED_WINDOW_SECS: u64 = 5;
 
-/// 单次按需并发竞速最多参与的候选总数（含直连原站）。
 const MAX_RACE_CANDIDATES: usize = 6;
 
-/// 发现类 GET 请求单波并发竞速的最大候选数（确保直连原站与多镜像并发竞争、任一成功即刻返回）。
 const MAX_DISCOVERY_RACE_CONCURRENCY: usize = 4;
 
-/// 获取进程级共享按需竞速缓存（供 `DefaultUpdaterBackend` 在检查更新与下载阶段复用 6 小时测速结果）。
 #[must_use]
 pub fn shared_mirror_race_cache() -> Arc<Mutex<MirrorRaceCache>> {
     static CACHE: OnceLock<Arc<Mutex<MirrorRaceCache>>> = OnceLock::new();
     Arc::clone(CACHE.get_or_init(|| Arc::new(Mutex::new(MirrorRaceCache::default()))))
 }
 
-/// 分片下载元信息落盘步长（每写入 256 KiB 持久化一次进度，兼顾断点精度与 I/O 开销）。
 const CHUNK_META_PERSIST_STEP_BYTES: u64 = 256 * 1024;
 
-/// 单候选失败后默认最大重试次数（默认 `3`，即单候选最多尝试 4 次）。
 pub const DEFAULT_CANDIDATE_MAX_RETRIES: u32 = 3;
 
-/// 指数退避默认基础间隔（毫秒）。
 pub const DEFAULT_RETRY_BASE_DELAY_MS: u64 = 500;
 
-/// 指数退避默认最大间隔上限（毫秒）。
 pub const DEFAULT_RETRY_MAX_DELAY_MS: u64 = 10_000;
 
-/// 默认退避轮询步长（毫秒），用于实时响应暂停与取消令牌。
 const DEFAULT_RETRY_POLL_STEP_MS: u64 = 50;
 
-/// 遵守 `Retry-After` 响应头时的安全最大等待上限（秒）。
 const MAX_RETRY_AFTER_SECS: u64 = 60;
 
-/// 镜像手动探针测速允许跟随的最大 3xx 重定向跳数。
 const MAX_PROBE_REDIRECTS: usize = 3;
 
-/// 多候选失败诊断轨迹最多保留的条目数（有界防膨胀）。
 const MAX_FAILURE_TRACE_ENTRIES: usize = 6;
 
-/// 自适应模式默认最小可切分分片大小（1 MiB）。
 const DEFAULT_MIN_SPLIT_SIZE: u64 = 1024 * 1024;
 
-/// 自适应模式初始探测并发连接数。
 const ADAPTIVE_INITIAL_CONNECTIONS: usize = 2;
 
-/// 自适应控制环评估窗口（毫秒）。
 const ADAPTIVE_WINDOW_MS: u64 = 750;
 
-/// 吞吐梯度平台期阈值（低于 6% 视为未带来显著增益）。
 const ADAPTIVE_PLATEAU_EPSILON: f64 = 0.06;
 
-/// 连续多少个窗口未突破梯度阈值后锁定平台期。
 const ADAPTIVE_PLATEAU_STREAK: u8 = 2;
 
-/// 慢连接驱逐宽限期（秒）。
 const STRAGGLER_GRACE_SECS: u64 = 4;
 
-/// 慢连接驱逐相对于中位数速率的阈值比例。
 const STRAGGLER_MEDIAN_RATIO: f64 = 0.2;
 
-/// 单分片最大驱逐次数上限。
 const MAX_CHUNK_EVICTIONS: u8 = 2;
 
-/// ETA 计算时的最低速率下限（字节/秒），避免除零。
 const MIN_ETA_FLOOR_BPS: f64 = 1024.0;
 
-/// 单次流式下载块进度回调：`(已下载字节, 可选总字节, 当前命中镜像名称)`。
 pub type DownloadChunkCallback<'a> = &'a mut dyn FnMut(u64, Option<u64>, Option<&str>);
 
-/// 可注入的退避等待钩子（参数：等待时长、取消令牌、暂停令牌）。
-///
-/// 返回 `Ok(())` 表示等待完成；返回 `Err(UpdaterError::Cancelled | UpdaterError::Paused)` 表示提前中断。
 pub type BackoffSleeper = Arc<
     dyn Fn(Duration, Option<&AtomicBool>, Option<&AtomicBool>) -> UpdaterResult<()> + Send + Sync,
 >;
 
-/// 单候选指数退避重试策略。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryPolicy {
-    /// 单候选失败后最多重试次数（`0` 表示不重试，默认 `2`）。
     pub max_retries: u32,
-    /// 指数退避基础间隔（毫秒，默认 `500`）。
     pub base_delay_ms: u64,
-    /// 指数退避最大间隔上限（毫秒，默认 `10_000`）。
     pub max_delay_ms: u64,
 }
 
@@ -185,7 +130,6 @@ impl Default for RetryPolicy {
 }
 
 impl RetryPolicy {
-    /// 面向发现与轻量元数据请求的收紧重试预设（避免长时间串行阻塞）。
     #[must_use]
     pub const fn discovery() -> Self {
         Self {
@@ -195,10 +139,6 @@ impl RetryPolicy {
         }
     }
 
-    /// 计算第 `retry_index`（从 0 开始）次重试的退避等待时长。
-    ///
-    /// 若服务端返回有效 `Retry-After` 则优先遵守（安全上限 `60 s`）；
-    /// 否则执行 Full Jitter 指数退避：`random(0, min(max_delay_ms, base_delay_ms * 2^retry_index))`。
     #[must_use]
     pub fn compute_delay(
         &self,
@@ -224,7 +164,6 @@ impl RetryPolicy {
     }
 }
 
-/// 轻量无依赖 splitmix64 伪随机混洗，用于 Full Jitter 退避防雷鸣效应。
 fn splitmix64(mut x: u64) -> u64 {
     static NONCE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
     let seq = NONCE.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
@@ -237,19 +176,14 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// 期望的 HTTP 响应载荷类型（用于统一内容合法性与 HTML 劫持哨兵校验）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExpectedContentKind {
-    /// 不限制载荷类型（默认）。
     #[default]
     Any,
-    /// 期望 JSON 载荷（拒绝 HTML `Content-Type`、HTML 标签魔数、空响应与非 JSON 起始字节）。
     Json,
-    /// 期望二进制制品或非 HTML 文本（拒绝 HTML `Content-Type` 与 HTML 标签魔数）。
     Binary,
 }
 
-/// 判断 `Content-Type` 是否为 HTML / XHTML（疑似 Captive Portal 或异常反代错误页）。
 #[must_use]
 pub fn is_html_content_type(content_type: Option<&str>) -> bool {
     let Some(raw) = content_type else {
@@ -260,7 +194,6 @@ pub fn is_html_content_type(content_type: Option<&str>) -> bool {
         || media_type.eq_ignore_ascii_case("application/xhtml+xml")
 }
 
-/// 剥离 UTF-8 BOM 与前导 ASCII 空白字节。
 fn trim_leading_bom_and_ws(bytes: &[u8]) -> &[u8] {
     let after_bom = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let start = after_bom
@@ -270,7 +203,6 @@ fn trim_leading_bom_and_ws(bytes: &[u8]) -> &[u8] {
     &after_bom[start..]
 }
 
-/// 判断字节前缀是否命中常见 HTML 标签魔数。
 #[must_use]
 pub fn looks_like_html_prefix(bytes: &[u8]) -> bool {
     let trimmed = trim_leading_bom_and_ws(bytes);
@@ -282,7 +214,6 @@ pub fn looks_like_html_prefix(bytes: &[u8]) -> bool {
     })
 }
 
-/// 统一响应内容劫持哨兵：命中异常 HTML / Captive Portal / 非法 JSON 结构时返回错误原因。
 #[must_use]
 pub fn detect_suspected_hijack(
     expected: ExpectedContentKind,
@@ -317,26 +248,16 @@ pub fn detect_suspected_hijack(
     None
 }
 
-/// 单次出站请求控制选项。
 #[derive(Debug, Clone)]
 pub struct MirrorRequestOptions {
-    /// 是否允许对该公开只读请求应用镜像重写（默认 `false`，必须显式开启）。
     pub allow_mirror: bool,
-    /// 可选附加 HTTP 请求头（镜像重写或跨域跳转时将自动剥离敏感认证头）。
     pub headers: HeaderMap,
-    /// 最大重定向跳数（默认 `10`）。
     pub max_redirects: usize,
-    /// 可选单次请求超时覆写（发现与竞速场景收紧超时，避免 30s×3 串行卡死）。
     pub timeout_override: Option<Duration>,
-    /// 期望响应载荷类型（启用内容劫持哨兵校验）。
     pub expected_content: ExpectedContentKind,
-    /// 是否对多候选（镜像池 + 原站）启用并发竞速，首个成功响应即刻返回并取消其余在途请求。
     pub race_candidates: bool,
-    /// 可选取消令牌。
     pub cancel_flag: Option<Arc<AtomicBool>>,
-    /// 可选暂停令牌（触发时立即中断下载并保留 `.part` 断点文件）。
     pub pause_flag: Option<Arc<AtomicBool>>,
-    /// 可选重试计数器（供上层协调器在 `Failed` 态汇报累计重试次数）。
     pub retry_counter: Option<Arc<AtomicU32>>,
 }
 
@@ -357,7 +278,6 @@ impl Default for MirrorRequestOptions {
 }
 
 impl MirrorRequestOptions {
-    /// 构造面向公开只读资源、允许镜像重写的请求选项。
     #[must_use]
     pub fn public_read_only() -> Self {
         Self {
@@ -366,7 +286,6 @@ impl MirrorRequestOptions {
         }
     }
 
-    /// 构造面向发现与轻量元数据请求的选项（启用镜像池、多候选并发竞速、收紧超时并开启内容劫持哨兵）。
     #[must_use]
     pub fn discovery_read_only(expected_content: ExpectedContentKind) -> Self {
         Self {
@@ -378,21 +297,18 @@ impl MirrorRequestOptions {
         }
     }
 
-    /// 设置是否对多候选启用并发竞速（首个成功即刻返回）。
     #[must_use]
     pub const fn with_race_candidates(mut self, race_candidates: bool) -> Self {
         self.race_candidates = race_candidates;
         self
     }
 
-    /// 设置单次请求超时覆写。
     #[must_use]
     pub const fn with_timeout_override(mut self, timeout: Duration) -> Self {
         self.timeout_override = Some(timeout);
         self
     }
 
-    /// 设置期望响应载荷类型（启用 HTML/结构劫持哨兵）。
     #[must_use]
     pub const fn with_expected_content(mut self, expected_content: ExpectedContentKind) -> Self {
         self.expected_content = expected_content;
@@ -400,83 +316,58 @@ impl MirrorRequestOptions {
     }
 }
 
-/// 出站 HTTP 字节下载结果。
 #[derive(Debug, Clone)]
 pub struct HttpDownloadResponse {
-    /// 最终响应体字节（`HTTP 304 Not Modified` 时为空）。
     pub bytes: Vec<u8>,
-    /// 最终命中的 HTTP 状态码。
     pub status_code: u16,
-    /// 最终实际请求的 URL。
     pub final_url: String,
-    /// 最终命中的镜像规则名称（直连原站时为 `None`）。
     pub active_mirror_name: Option<String>,
-    /// 响应头中的 `ETag` 值（若有，供条件请求 `If-None-Match` 缓存使用）。
     pub etag: Option<String>,
 }
 
-/// `<dest>.part.meta.json` 磁盘断点续传 sidecar 元信息。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResumablePartMeta {
-    /// 原始制品 URL。
     pub origin_url: String,
-    /// 最近一次响应的 `ETag`（若有）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
-    /// 最近一次响应的强 `ETag`（拒绝弱 `W/"..."`，用于 `If-Range` 与跨分片校验）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strong_etag: Option<String>,
-    /// 最近一次响应的 `Last-Modified`（若有）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_modified: Option<String>,
-    /// 首探解析后的最终直连 URL（用于分片直连与签名过期回源重解析）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_url: Option<String>,
-    /// 远端制品总字节数（若已知）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_bytes: Option<u64>,
-    /// 预期整文件小写十六进制 SHA-256（若调用方提供）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_sha256: Option<String>,
-    /// 目标版本号（用于按版本缓存关联）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
-    /// 最近一次写入该 `.part` 的镜像规则 ID（直连原站时为 `None`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_mirror_id: Option<String>,
-    /// 最近一次写入该 `.part` 的实际来源 URL（用于判定是否同源以决定是否附带 `If-Range`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_source_url: Option<String>,
-    /// 多连接 HTTP `Range` 分片下载的各分片断点进度（单流下载时为空）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chunks: Vec<ResumableChunkMeta>,
 }
 
-/// 单个并发 HTTP `Range` 分片的持久化断点状态（闭区间 `[start, end]`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResumableChunkMeta {
-    /// 分片起始字节偏移（含）。
     pub start: u64,
-    /// 分片结束字节偏移（含）。
     pub end: u64,
-    /// 本分片已落盘字节数（相对 `start` 的偏移）。
     pub downloaded: u64,
 }
 
 impl ResumableChunkMeta {
-    /// 本分片总字节数。
     #[must_use]
     pub const fn len(&self) -> u64 {
         self.end.saturating_sub(self.start).saturating_add(1)
     }
 
-    /// 本分片是否为空。
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// 本分片是否已全部落盘完成。
     #[must_use]
     pub const fn is_complete(&self) -> bool {
         self.downloaded >= self.len()
@@ -489,17 +380,12 @@ struct BudgetInner {
     in_flight: usize,
 }
 
-/// 跨文件共享的全局 HTTP 并发连接预算控制器。
-///
-/// 用于约束多文件并发下载时全局总在途连接数不超过配置上限；
-/// `Fixed(1)` 时应使用 `max_connections = 1` 确保全局峰值不超过 1 条连接。
 #[derive(Debug)]
 pub struct GlobalConcurrencyBudget {
     state: Mutex<BudgetInner>,
     available: Condvar,
 }
 
-/// 全局并发预算 RAII 许可（离开作用域时自动归还一个连接槽位）。
 #[derive(Debug)]
 pub struct GlobalConcurrencyPermit<'a> {
     budget: &'a GlobalConcurrencyBudget,
@@ -518,7 +404,6 @@ impl Drop for GlobalConcurrencyPermit<'_> {
 }
 
 impl GlobalConcurrencyBudget {
-    /// 构造全局并发预算控制器（上限自动钳制至 `1..=MAX_DOWNLOAD_CONNECTIONS`）。
     #[must_use]
     pub fn new(max_connections: usize) -> Self {
         Self {
@@ -530,7 +415,6 @@ impl GlobalConcurrencyBudget {
         }
     }
 
-    /// 返回当前预算上限。
     #[must_use]
     pub fn max_connections(&self) -> usize {
         self.state
@@ -539,7 +423,6 @@ impl GlobalConcurrencyBudget {
             .max_connections
     }
 
-    /// 返回当前在途连接数。
     #[must_use]
     pub fn in_flight(&self) -> usize {
         self.state
@@ -548,7 +431,6 @@ impl GlobalConcurrencyBudget {
             .in_flight
     }
 
-    /// 尝试非阻塞获取一个连接许可；预算已满时返回 `None`。
     #[must_use]
     pub fn try_acquire(&self) -> Option<GlobalConcurrencyPermit<'_>> {
         let mut guard = self
@@ -563,7 +445,6 @@ impl GlobalConcurrencyBudget {
         }
     }
 
-    /// 阻塞等待并获取一个连接许可。
     #[must_use]
     pub fn acquire_blocking(&self) -> GlobalConcurrencyPermit<'_> {
         let mut guard = self
@@ -581,33 +462,21 @@ impl GlobalConcurrencyBudget {
     }
 }
 
-/// 磁盘流式断点续传下载请求参数。
 #[derive(Debug, Clone)]
 pub struct ResumableDownloadRequest {
-    /// 最终目标落盘路径（下载中写入 `<dest>.part`，校验通过后原子重命名为 `dest_path`）。
     pub dest_path: PathBuf,
-    /// 预期整文件小写十六进制 SHA-256（若提供则在下载终态强制校验；续传失败时自动删 `.part` 干净重下 1 次）。
     pub expected_sha256: Option<String>,
-    /// 可选预期总字节数。
     pub expected_total_bytes: Option<u64>,
-    /// 可选目标版本号（写入 sidecar 元信息）。
     pub version: Option<String>,
-    /// 出站请求控制选项。
     pub options: MirrorRequestOptions,
-    /// 单候选指数退避重试策略。
     pub retry_policy: RetryPolicy,
-    /// 单文件并发 HTTP `Range` 分片连接数（`1` 表示纯单流；默认 [`DEFAULT_DOWNLOAD_CONNECTIONS`]）。
     pub max_connections: usize,
-    /// 运行时下载并发策略（默认 `Adaptive` 按设备自动定上限；兼容旧字段 `max_connections`）。
     pub concurrency: ResolvedDownloadConcurrency,
-    /// 可选跨文件共享的全局并发连接预算控制器。
     pub global_budget: Option<Arc<GlobalConcurrencyBudget>>,
-    /// 触发单文件分片并发下载的最小文件体积阈值（默认 [`DEFAULT_MIN_CHUNKED_BYTES`]）。
     pub min_chunked_bytes: u64,
 }
 
 impl ResumableDownloadRequest {
-    /// 构造公开只读制品的默认断点续传请求（默认自适应并发与 4 MiB 分片阈值）。
     #[must_use]
     pub fn public_read_only(dest_path: PathBuf) -> Self {
         let concurrency = ResolvedDownloadConcurrency::default();
@@ -625,7 +494,6 @@ impl ResumableDownloadRequest {
         }
     }
 
-    /// 设置单文件并发连接数（自动钳制至 `1..=MAX_DOWNLOAD_CONNECTIONS` 并同步更新 `concurrency`）。
     #[must_use]
     pub fn with_max_connections(mut self, max_connections: usize) -> Self {
         let clamped = max_connections.clamp(1, MAX_DOWNLOAD_CONNECTIONS);
@@ -634,7 +502,6 @@ impl ResumableDownloadRequest {
         self
     }
 
-    /// 设置运行时下载并发策略（同时同步更新 `max_connections`）。
     #[must_use]
     pub fn with_concurrency(mut self, concurrency: ResolvedDownloadConcurrency) -> Self {
         let normalized_max = concurrency.max_connections();
@@ -650,14 +517,12 @@ impl ResumableDownloadRequest {
         self
     }
 
-    /// 绑定跨文件共享的全局并发连接预算控制器。
     #[must_use]
     pub fn with_global_budget(mut self, budget: Arc<GlobalConcurrencyBudget>) -> Self {
         self.global_budget = Some(budget);
         self
     }
 
-    /// 设置触发单文件分片并发下载的最小体积阈值（字节）。
     #[must_use]
     pub const fn with_min_chunked_bytes(mut self, min_chunked_bytes: u64) -> Self {
         self.min_chunked_bytes = min_chunked_bytes;
@@ -665,47 +530,30 @@ impl ResumableDownloadRequest {
     }
 }
 
-/// 磁盘断点续传下载完成结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileDownloadResponse {
-    /// 最终落盘文件路径。
     pub dest_path: PathBuf,
-    /// 最终文件总字节数。
     pub total_bytes: u64,
-    /// 整文件实际 SHA-256（小写十六进制）。
     pub sha256: String,
-    /// 最终命中的 HTTP 状态码（复用已校验本地缓存时为 `200`）。
     pub status_code: u16,
-    /// 最终实际请求的 URL。
     pub final_url: String,
-    /// 最终命中的镜像规则名称（直连原站时为 `None`）。
     pub active_mirror_name: Option<String>,
-    /// 本次下载是否从已有 `.part` 断点续传恢复。
     pub resumed_from_part: bool,
-    /// 本次下载发生的重试次数。
     pub retry_count: u32,
 }
 
-/// 解析后的 HTTP `Content-Range` 响应头。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParsedContentRange {
-    /// 字节区间：`bytes <start>-<end>/<total>`（`total` 为 `*` 时为 `None`）。
     Range {
-        /// 起始偏移（含）。
         start: u64,
-        /// 结束偏移（含）。
         end: u64,
-        /// 资源总长度（若服务端提供）。
         total: Option<u64>,
     },
-    /// 仅返回总长度（常用于 `416 Range Not Satisfiable`：`bytes */<total>`）。
     Unsatisfied {
-        /// 资源总长度。
         total: u64,
     },
 }
 
-/// 构造 `<dest>.part` 临时断点文件路径。
 #[must_use]
 pub fn part_file_path(dest: &Path) -> PathBuf {
     let mut os = dest.as_os_str().to_os_string();
@@ -713,7 +561,6 @@ pub fn part_file_path(dest: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// 构造 `<dest>.part.meta.json` sidecar 元信息路径。
 #[must_use]
 pub fn part_meta_path(dest: &Path) -> PathBuf {
     let mut os = dest.as_os_str().to_os_string();
@@ -721,7 +568,6 @@ pub fn part_meta_path(dest: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// 解析 HTTP `Content-Range` 响应头（支持 `bytes start-end/total` 与 `bytes */total`）。
 #[must_use]
 pub fn parse_content_range(raw: &str) -> Option<ParsedContentRange> {
     let trimmed = raw.trim();
@@ -751,7 +597,6 @@ pub fn parse_content_range(raw: &str) -> Option<ParsedContentRange> {
     Some(ParsedContentRange::Range { start, end, total })
 }
 
-/// 解析 `Retry-After` 响应头（支持整数秒数与 RFC 9110 IMF-fixdate HTTP-date，不合法时返回 `None`）。
 #[must_use]
 pub fn parse_retry_after_header(val: &HeaderValue) -> Option<Duration> {
     let raw = val.to_str().ok()?.trim();
@@ -763,9 +608,7 @@ pub fn parse_retry_after_header(val: &HeaderValue) -> Option<Duration> {
     Some(target.duration_since(now).unwrap_or(Duration::ZERO))
 }
 
-/// 纯 Rust 解析 RFC 9110 IMF-fixdate（例如 `Sun, 06 Nov 1994 08:49:37 GMT`）。
 fn parse_http_date(raw: &str) -> Option<SystemTime> {
-    // 跳过可选星期前缀 "Sun, "
     let after_day = raw.split_once(',').map_or(raw, |(_, rest)| rest.trim());
     let mut parts = after_day.split_whitespace();
     let day: u64 = parts.next()?.parse().ok()?;
@@ -808,7 +651,6 @@ fn parse_http_date(raw: &str) -> Option<SystemTime> {
     UNIX_EPOCH.checked_add(Duration::from_secs(total_secs))
 }
 
-/// Howard Hinnant civil-to-days 算法：返回相对 1970-01-01 的天数。
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = y - i64::from(m <= 2);
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -819,16 +661,13 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe as i64 - 719_468
 }
 
-/// 基于 [`SharedNetworkProfile`] 构造统一出站 `reqwest::blocking::Client` 的工厂与镜像传输执行器。
 #[derive(Clone)]
 pub struct MirrorHttpClient {
     profile: SharedNetworkProfile,
     user_agent: String,
     proxied_client: Client,
     direct_client: Client,
-    /// 分片下载专用 HTTP/1.1 独立连接池（防止 HTTP/2 单 TCP 多路复用退化）。
     chunked_proxied_client: Client,
-    /// 分片下载专用直连 HTTP/1.1 独立连接池。
     chunked_direct_client: Client,
     health_tracker: Arc<Mutex<MirrorHealthTracker>>,
     race_cache: Arc<Mutex<MirrorRaceCache>>,
@@ -851,7 +690,6 @@ impl std::fmt::Debug for MirrorHttpClient {
 }
 
 impl MirrorHttpClient {
-    /// 根据共享网络档案与 User-Agent 构造统一出站传输客户端。
     pub fn new(
         profile: SharedNetworkProfile,
         user_agent: impl Into<String>,
@@ -893,49 +731,42 @@ impl MirrorHttpClient {
         })
     }
 
-    /// 注入自定义退避等待钩子（便于离线确定性单测避免真实 `sleep`）。
     #[must_use]
     pub fn with_backoff_sleeper(mut self, sleeper: BackoffSleeper) -> Self {
         self.backoff_sleeper = Some(sleeper);
         self
     }
 
-    /// 注入自定义会话镜像健康度追踪器（便于跨客户端共享或测试自定义熔断阈值）。
     #[must_use]
     pub fn with_health_tracker(mut self, tracker: Arc<Mutex<MirrorHealthTracker>>) -> Self {
         self.health_tracker = tracker;
         self
     }
 
-    /// 注入自定义按需并发竞速缓存（便于在运行时跨检查/下载共享 6 小时测速结果或单测隔离）。
     #[must_use]
     pub fn with_race_cache(mut self, cache: Arc<Mutex<MirrorRaceCache>>) -> Self {
         self.race_cache = cache;
         self
     }
 
-    /// 显式覆写本地区域启发结果（便于离线确定性单测）。
     #[must_use]
     pub const fn with_region_hint(mut self, hint: LocalRegionHint) -> Self {
         self.region_hint_override = Some(hint);
         self
     }
 
-    /// 显式覆写系统代理活跃判定（便于离线确定性单测）。
     #[must_use]
     pub const fn with_system_proxy_active(mut self, active: bool) -> Self {
         self.system_proxy_active_override = Some(active);
         self
     }
 
-    /// 控制下载前是否自动触发按需并发竞速（默认 `true`，对本地回环地址默认跳过以免干扰测试桩）。
     #[must_use]
     pub const fn with_auto_race(mut self, enabled: bool) -> Self {
         self.auto_race_enabled = enabled;
         self
     }
 
-    /// 配置运行时低速熔断阈值与观察窗口（`limit_bps == 0` 或 `window.is_zero()` 表示关闭）。
     #[must_use]
     pub const fn with_low_speed_breaker(mut self, limit_bps: u64, window: Duration) -> Self {
         self.low_speed_limit_bps = limit_bps;
@@ -943,13 +774,11 @@ impl MirrorHttpClient {
         self
     }
 
-    /// 获取会话内镜像健康度追踪器句柄。
     #[must_use]
     pub fn health_tracker(&self) -> Arc<Mutex<MirrorHealthTracker>> {
         Arc::clone(&self.health_tracker)
     }
 
-    /// 获取按需并发竞速缓存句柄。
     #[must_use]
     pub fn race_cache(&self) -> Arc<Mutex<MirrorRaceCache>> {
         Arc::clone(&self.race_cache)
@@ -970,25 +799,21 @@ impl MirrorHttpClient {
         }
     }
 
-    /// 导出底层遵循代理配置的 `reqwest::blocking::Client`（供宿主资产下载器复用）。
     #[must_use]
     pub fn raw_proxied_client(&self) -> &Client {
         &self.proxied_client
     }
 
-    /// 导出底层强制直连（绕过代理）的 `reqwest::blocking::Client`。
     #[must_use]
     pub fn raw_direct_client(&self) -> &Client {
         &self.direct_client
     }
 
-    /// 获取当前生效的网络档案引用。
     #[must_use]
     pub fn profile(&self) -> &SharedNetworkProfile {
         &self.profile
     }
 
-    /// 获取当前配置的 User-Agent。
     #[must_use]
     pub fn user_agent(&self) -> &str {
         &self.user_agent
@@ -1025,7 +850,6 @@ impl MirrorHttpClient {
         }
     }
 
-    /// 下载完整字节内容（支持镜像重写、会话健康度降权、302 链防环、认证头剥离、自动回退原站与流式进度回调）。
     pub fn get_bytes(
         &self,
         origin_url: &str,
@@ -1039,10 +863,6 @@ impl MirrorHttpClient {
         self.execute_get(&parsed_origin, options, &mut on_chunk)
     }
 
-    /// 拉取并严格通过 Ed25519 验签的远程内置镜像目录（`mirrors.json`）。
-    ///
-    /// 目录本身已受 Ed25519 签名校验保护，因此默认启用 `allow_mirror = true` 经镜像池拉取，
-    /// 并启用发现级超时预算与 JSON 内容劫持哨兵。
     pub fn fetch_signed_mirror_catalog(
         &self,
         catalog_url: &str,
@@ -1053,15 +873,6 @@ impl MirrorHttpClient {
         SignedMirrorCatalog::parse_and_verify(&response.bytes, verifier)
     }
 
-    /// 单流 HTTP `Range` 磁盘断点续传下载（写入 `<dest>.part` 与 `<dest>.part.meta.json`）。
-    ///
-    /// - 若 `dest_path` 已存在且与 `expected_sha256` 一致，直接复用缓存零网络请求；
-    /// - 存在 `.part` 时发送 `Range: bytes=<offset>-`，仅同源时附带 `If-Range`，跨镜像切换通过
-    ///   `Content-Range` 总长度一致性兜底；
-    /// - 完整处理 `206 Partial Content`、`200 OK` 与 `416 Range Not Satisfiable`；
-    /// - 单候选遇瞬断 I/O、5xx、429 时执行指数退避重试（含 `Retry-After` 与实时响应暂停/取消），
-    ///   耗尽后记录会话失败降权并无缝切换下一镜像或原站续传同一 `.part`；
-    /// - 下载完成后强制校验 SHA-256；若来自续传的 `.part` 校验失败，自动删除 `.part` 并干净重下 1 次。
     pub fn download_to_file_resumable(
         &self,
         origin_url: &str,
@@ -1087,7 +898,6 @@ impl MirrorHttpClient {
         ensure_not_symlink(&part_path)?;
         ensure_not_symlink(&meta_path)?;
 
-        // 若目标文件已落盘且哈希与预期完全一致，直接复用已校验缓存
         let dest_is_regular = fs::symlink_metadata(&req.dest_path)
             .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file());
         if dest_is_regular
@@ -1112,7 +922,6 @@ impl MirrorHttpClient {
             });
         }
 
-        // 若满足按需竞速条件且 6 小时缓存未命中，先做一次并发 64 KiB Range 竞速选出真实最快线路
         self.maybe_auto_race_for_download(&parsed_origin, req.options.allow_mirror);
 
         let mut total_retries: u32 = 0;
@@ -1158,7 +967,6 @@ impl MirrorHttpClient {
                 )? {
                     Some(completed) => completed,
                     None => {
-                        // 服务端不支持 Range、体积不足或发生 206->200 / ETag 变更，清理脏状态后无缝回退单流
                         if !meta.chunks.is_empty() || part_path.exists() {
                             meta = fresh_part_meta(origin_url, req);
                             let _ = fs::remove_file(&part_path);
@@ -1204,7 +1012,6 @@ impl MirrorHttpClient {
                 if actual_sha != expected_norm {
                     let _ = fs::remove_file(&part_path);
                     let _ = fs::remove_file(&meta_path);
-                    // 来自续传的 `.part` 哈希不匹配时，自动清理并干净重下 1 次
                     if resumed_from_part && clean_round == 0 {
                         continue;
                     }
@@ -1258,7 +1065,6 @@ impl MirrorHttpClient {
         let pause_flag = req.options.pause_flag.as_deref();
         check_control_flags(cancel_flag, pause_flag)?;
 
-        // 1. 若已有完整且合法的分片断点元信息，优先复用总长；否则发送 1 字节 Range 探测确认服务端支持 206
         let probe = if let Some(total) = meta.total_bytes
             && chunks_cover_total(&meta.chunks, total)
             && part_file_len(part_path) == total
@@ -1325,7 +1131,6 @@ impl MirrorHttpClient {
             max_limit
         };
 
-        // 2. 初始化或复用分片表与预分配 `.part` 文件（使用 set_len，禁用 glibc posix_fallocate）
         if !chunks_cover_total(&meta.chunks, total_bytes) || part_file_len(part_path) != total_bytes
         {
             meta.chunks = build_equal_chunks(total_bytes, initial_target);
@@ -1348,7 +1153,6 @@ impl MirrorHttpClient {
             *resumed_from_part = true;
         }
 
-        // 若所有分片均已落盘完成，直接交由上层执行终态 SHA-256 校验与原子重命名
         if meta.chunks.iter().all(ResumableChunkMeta::is_complete) {
             if let Some(cb) = on_chunk.as_mut() {
                 cb(
@@ -1365,7 +1169,6 @@ impl MirrorHttpClient {
             }));
         }
 
-        // 自适应最小可切分阈值：默认 1 MiB；小体积自定义阈值场景自适应下调
         let min_split_size = DEFAULT_MIN_SPLIT_SIZE.min((total_bytes / 4).max(16 * 1024));
         let initial_done: u64 = meta.chunks.iter().map(|c| c.downloaded).sum();
         let initial_runtime_chunks: Vec<ChunkRuntime> = meta
@@ -1486,7 +1289,6 @@ impl MirrorHttpClient {
                 }};
             }
 
-            // 初始启动探测并发（Adaptive 默认 2，Fixed 为 max_limit）
             for _ in 0..initial_target {
                 let worker_id = {
                     let (lock, _) = &*shared_state;
@@ -1504,7 +1306,6 @@ impl MirrorHttpClient {
                 spawn_worker!(scope, worker_id, &progress_tx);
             }
 
-            // 750ms 自适应控制环 + 进度排空
             let window_dur = Duration::from_millis(ADAPTIVE_WINDOW_MS);
             let mut window_start = Instant::now();
             let mut prev_window_bytes = initial_done;
@@ -1553,7 +1354,6 @@ impl MirrorHttpClient {
                     continue;
                 }
 
-                // 拥塞信号（429/503/RST）触发 AIMD 乘性减
                 if congested {
                     let cur = target_limit.load(Ordering::Acquire);
                     let reduced = (cur / 2).max(1);
@@ -1562,7 +1362,6 @@ impl MirrorHttpClient {
                     plateau_streak = 0;
                 }
 
-                // 750ms 窗口评估吞吐梯度与平台期探测
                 let elapsed = window_start.elapsed();
                 if is_adaptive && elapsed >= window_dur {
                     let cur_bytes = total_downloaded.load(Ordering::Acquire);
@@ -1593,7 +1392,6 @@ impl MirrorHttpClient {
                     prev_bps = cur_bps;
                 }
 
-                // 按需扩容或补位（若仍有待处理/可窃取分片且活跃数低于目标）
                 let cur_target = target_limit.load(Ordering::Acquire);
                 if active < cur_target && has_work && !abort_flag.load(Ordering::Acquire) {
                     let spawn_count = cur_target - active;
@@ -1622,7 +1420,6 @@ impl MirrorHttpClient {
                         }
                     }
                 } else if active == 0 && has_work && !abort_flag.load(Ordering::Acquire) {
-                    // 安全兜底：只要仍有未完成分片且无活跃 worker，至少拉起 1 个 worker
                     let maybe_id = {
                         let (lock, _) = &*shared_state;
                         let mut guard = lock
@@ -1686,10 +1483,8 @@ impl MirrorHttpClient {
 
         let _ = persist_part_meta(meta_path, meta);
 
-        // 优先响应取消与暂停控制令牌
         check_control_flags(cancel_flag, pause_flag)?;
 
-        // 若触发 206->200 或 ETag/总长变化，返回 None 交由上层清理脏文件并回退单流重下
         if restart_reason.is_some() {
             return Ok(None);
         }
@@ -1713,7 +1508,6 @@ impl MirrorHttpClient {
         Ok(Some(completed))
     }
 
-    /// 发送轻量 `Range: bytes=0-0` 探针确认服务端是否支持 HTTP 206 分片及远端总长度。
     fn probe_range_support(
         &self,
         origin_url: &Url,
@@ -1772,7 +1566,6 @@ impl MirrorHttpClient {
                     continue;
                 }
 
-                // 若明确声明 Accept-Ranges: none 或 Transfer-Encoding: chunked，直接回退单流
                 let accept_ranges_none = resp
                     .headers()
                     .get(ACCEPT_RANGES)
@@ -1794,7 +1587,6 @@ impl MirrorHttpClient {
                         .get(LAST_MODIFIED)
                         .and_then(|v| v.to_str().ok())
                         .map(ToOwned::to_owned);
-                    // 排空 1 字节响应体以归还 keep-alive 连接，确保小文件回退单流复用同一 TCP 连接
                     let _ = std::io::copy(&mut resp, &mut std::io::sink());
                     if let Some(ParsedContentRange::Range {
                         start: 0,
@@ -1817,11 +1609,9 @@ impl MirrorHttpClient {
                 }
 
                 if status_u16 == 200 {
-                    // 服务端明确忽略 Range，直接回退单流
                     return Ok(None);
                 }
 
-                // 其他状态码（5xx/404 等）尝试下一候选，或回退由单流统一产出完整诊断错误
                 break;
             }
         }
@@ -1855,7 +1645,6 @@ impl MirrorHttpClient {
                 return Ok(last_completed);
             }
 
-            // 缩容自检：若当前活跃线程数超出目标上限，完成当前分片后优雅退出（零强杀）
             let assigned = {
                 let (lock, cvar) = &**shared_state;
                 let mut guard = lock
@@ -2055,7 +1844,6 @@ impl MirrorHttpClient {
             let mut resp = match send_res {
                 Ok(r) => r,
                 Err(req_err) => {
-                    // 连接重置/瞬断：仅局部重试本分片剩余区间，并通知控制器拥塞信号
                     {
                         let (lock, cvar) = &**shared_state;
                         let mut guard = lock
@@ -2093,7 +1881,6 @@ impl MirrorHttpClient {
             let status = resp.status();
             let status_u16 = status.as_u16();
 
-            // 过期签名 URL（403/401）自动回源 origin_url 重解析一次
             if matches!(status_u16, 401 | 403) {
                 let refreshed = self.try_refresh_expired_url(
                     origin_url,
@@ -2112,7 +1899,6 @@ impl MirrorHttpClient {
                 ));
             }
 
-            // 429/503/5xx/408 可重试状态：遵守 Retry-After 或 Full Jitter 退避，并通知 AIMD 乘性减
             if is_retryable_status(status_u16) {
                 let retry_after = resp
                     .headers()
@@ -2150,7 +1936,6 @@ impl MirrorHttpClient {
                 ));
             }
 
-            // 服务端中途从 206 切换为 200 OK：丢弃脏分片回退单流重下
             if status_u16 == 200 {
                 let (lock, cvar) = &**shared_state;
                 let mut guard = lock
@@ -2226,7 +2011,6 @@ impl MirrorHttpClient {
                     return Ok(None);
                 }
 
-                // 每次读取前检查最新分片边界与归属权（支持动态窃取截断与慢连接驱逐）
                 let (cur_end, still_owner) = {
                     let (lock, _) = &**shared_state;
                     let guard = lock
@@ -2255,7 +2039,6 @@ impl MirrorHttpClient {
                 let to_read = (buf.len() as u64).min(remaining) as usize;
                 match resp.read(&mut buf[..to_read]) {
                     Ok(0) => {
-                        // 截断 EOF：重新检查最新边界，若未完成则仅局部重试本分片
                         let need_more = {
                             let (lock, _) = &**shared_state;
                             let guard = lock
@@ -2294,7 +2077,6 @@ impl MirrorHttpClient {
                         ));
                     }
                     Ok(n) => {
-                        // 写盘前二次校验最新边界与归属权，防止覆盖已被窃取/驱逐的区间
                         let write_len = {
                             let (lock, _) = &**shared_state;
                             let guard = lock
@@ -2417,7 +2199,6 @@ impl MirrorHttpClient {
         }
     }
 
-    /// 签名 URL 过期（403/401）时回源 `origin_url` 并发去重重解析一次并校验强 ETag / 总长未变。
     fn try_refresh_expired_url(
         &self,
         origin_url: &Url,
@@ -2628,7 +2409,6 @@ impl MirrorHttpClient {
                 if let Ok(range_val) = HeaderValue::from_str(&format!("bytes={current_offset}-")) {
                     req_headers.insert(RANGE, range_val);
                 }
-                // 仅同源且同一候选来源时附带 If-Range，跨镜像切换时不强绑 ETag
                 let same_source = meta.last_mirror_id == candidate.rule_id
                     && meta
                         .last_source_url
@@ -2648,7 +2428,6 @@ impl MirrorHttpClient {
                 }
             }
 
-            // bypass_proxy 仅在与镜像首跳同源时生效；跳离镜像域后立即回归全局代理策略
             let effective_bypass =
                 effective_bypass_proxy(candidate, mirror_origin.as_ref(), &current_url);
             let client = self.select_client(&current_url, effective_bypass);
@@ -2737,7 +2516,6 @@ impl MirrorHttpClient {
                         ParsedContentRange::Range { total, .. } => total,
                     });
 
-                // 若已有 `.part` 实际已完整（哈希匹配，或无哈希时与服务端总长一致），直接完成
                 if current_offset > 0 {
                     if let Some(ref expected) = req.expected_sha256 {
                         if let Ok((actual_sha, _)) = compute_file_sha256_and_len(part_path)
@@ -2820,7 +2598,6 @@ impl MirrorHttpClient {
                     });
                 }
 
-                // 跨镜像续传核心兜底：校验 Content-Range 总长度与既有元信息/预期长度一致
                 let known_total = meta.total_bytes.or(req.expected_total_bytes);
                 if let (Some(expected_total), Some(remote_total)) = (known_total, total)
                     && expected_total != remote_total
@@ -2951,8 +2728,6 @@ impl MirrorHttpClient {
         })
     }
 
-    /// 按需并发竞速测速：并发对所有匹配的健康镜像与直连原站发起 64 KiB `Range` 请求，
-    /// 同时验证 206 支持、首字节延迟与真实吞吐，并将排序结果写入 6 小时竞速缓存。
     #[must_use]
     pub fn race_candidates_for_url(
         &self,
@@ -3170,7 +2945,6 @@ impl MirrorHttpClient {
         {
             return;
         }
-        // 仅对公网 HTTPS 源触发自动按需竞速；明文 HTTP、本地回环及 `.invalid` 测试保留域不触发额外请求
         if !origin_url.scheme().eq_ignore_ascii_case("https")
             || origin_url.host_str().is_some_and(|h| {
                 is_loopback_host(h) || h.to_ascii_lowercase().ends_with(".invalid")
@@ -3237,7 +3011,6 @@ impl MirrorHttpClient {
             }
         }
 
-        // 检查是否存在未过期的按需竞速结果，优先按实测吞吐/延迟排序
         let bucket = race_bucket_for_url(origin_url);
         let cached_race = self
             .race_cache
@@ -3272,9 +3045,7 @@ impl MirrorHttpClient {
                     ordered.push(all_pool.remove(pos));
                 }
             }
-            // 将未参与竞速或降权候选按既有优先级追加在后，直连原站兜底
             ordered.extend(all_pool);
-            // 最后一个候选不可继续回退
             if let Some(last) = ordered.last_mut()
                 && last.rule_id.is_none()
             {
@@ -3283,8 +3054,6 @@ impl MirrorHttpClient {
             return ordered;
         }
 
-        // 无竞速缓存时：在 Auto 模式下依据代理活跃度与本地零隐私区域启发决定内置镜像与原站先后；
-        // 用户显式配置的自定义镜像始终保留在原站之前
         let origin_first_for_builtins = match routing_mode {
             MirrorRoutingMode::MirrorFirst => false,
             MirrorRoutingMode::DirectOnly => true,
@@ -3333,8 +3102,6 @@ impl MirrorHttpClient {
         }
     }
 
-    /// 统一 GET 请求执行器：采用与断点续传对称的“外层有序候选队列 + 内层单候选重定向链”模型；
-    /// 当开启 `race_candidates` 且存在多个候选时，分波并发竞速镜像与原站，首个成功响应立即胜出。
     fn execute_get(
         &self,
         origin_url: &Url,
@@ -3362,7 +3129,6 @@ impl MirrorHttpClient {
                 Err(GetCandidateError::Control(ctrl_err)) => return Err(*ctrl_err),
                 Err(GetCandidateError::Failed { err, hop, endpoint }) => {
                     let err = *err;
-                    // HTTP 404 属于远端资源尚未就绪，绝不惩罚健康镜像节点
                     if !err.is_not_found() {
                         self.record_mirror_failure(candidate.rule_id.as_deref());
                     }
@@ -3384,16 +3150,12 @@ impl MirrorHttpClient {
         Err(attach_failure_traces(fallback_err, &failure_traces))
     }
 
-    /// 面向发现与轻量元数据请求的并发候选竞速执行器：
-    /// 首波同时纳入最高优先级候选与直连原站（最多 `MAX_DISCOVERY_RACE_CONCURRENCY` 路），
-    /// 任一候选返回合法响应立即胜出并取消同波其余慢源，全部失败后再进入下一波直至穷尽。
     fn execute_get_raced(
         &self,
         origin_url: &Url,
         options: &MirrorRequestOptions,
         all_candidates: Vec<TransportCandidate>,
     ) -> UpdaterResult<HttpDownloadResponse> {
-        // 严格遵守 `allow_fallback == false` 截断语义
         let mut eligible = Vec::with_capacity(all_candidates.len());
         for cand in all_candidates {
             let stop_after = !cand.allow_fallback;
@@ -3409,7 +3171,6 @@ impl MirrorHttpClient {
             return self.execute_get(origin_url, &single_opts, &mut no_chunk);
         }
 
-        // 重排为波次友好顺序：首波必含首选候选与直连原站（若在列表中），实现镜像与官网同场竞速
         let mut ordered_for_waves: Vec<TransportCandidate> = Vec::with_capacity(eligible.len());
         let mut used = vec![false; eligible.len()];
         ordered_for_waves.push(eligible[0].clone());
@@ -3455,7 +3216,6 @@ impl MirrorHttpClient {
                 let external_pause = options.pause_flag.clone();
                 let wave_cancel_clone = Arc::clone(&wave_cancel);
 
-                // 使用 detached 线程并发探测，避免某个挂起候选阻塞已胜出的响应返回
                 std::thread::spawn(move || {
                     if wave_cancel_clone.load(Ordering::Relaxed) {
                         let _ = tx_clone.send((
@@ -3572,7 +3332,6 @@ impl MirrorHttpClient {
             )
             .map_err(|e| GetCandidateError::Control(Box::new(e)))?;
 
-            // bypass_proxy 仅在与镜像首跳同源时生效；跨源跳转后立即回归全局代理策略
             let effective_bypass =
                 effective_bypass_proxy(candidate, mirror_origin.as_ref(), &current_url);
             let client = self.select_client(&current_url, effective_bypass);
@@ -3612,7 +3371,6 @@ impl MirrorHttpClient {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
 
-            // HTTP 304 Not Modified 属于 3xx，必须在通用重定向分支前拦截并返回
             if status_u16 == 304 {
                 return Ok(HttpDownloadResponse {
                     bytes: Vec::new(),
@@ -3678,7 +3436,6 @@ impl MirrorHttpClient {
                 });
             }
 
-            // 若响应头已暴露 HTML / XHTML，直接判为疑似劫持并跳过正文缓冲以快速切源
             if options.expected_content != ExpectedContentKind::Any
                 && is_html_content_type(response_content_type.as_deref())
             {
@@ -3783,12 +3540,6 @@ impl MirrorHttpClient {
         })
     }
 
-    /// 手动只读探针测速单条镜像规则（`HEAD` 回退 `Range: bytes=0-0` `GET`，对 3xx 跟随最多 3 跳）。
-    ///
-    /// 当显式传入 `probe_origin_url`（例如尚未发版仓库的清单地址）且探测返回 `HTTP 404` 失败时，
-    /// 若规则具备不同的 `default_probe_origin_url()`，会自动回退探测一次该默认只读探针。
-    ///
-    /// 严禁由后台定时器自动调用；仅响应用户主动测速动作。
     #[must_use]
     pub fn probe_mirror_rule(
         &self,
@@ -3899,7 +3650,6 @@ impl MirrorHttpClient {
 
             let status = resp.status();
             let status_u16 = status.as_u16();
-            // 若远端不支持 HEAD（400/403/405/501），回退至轻量 Range: bytes=0-0 GET
             if method == Method::HEAD && matches!(status_u16, 400 | 403 | 405 | 501) {
                 return ProbeChainOutcome::FallbackToRangeGet;
             }
@@ -3963,9 +3713,6 @@ impl MirrorHttpClient {
         })
     }
 
-    /// 整体分层连通性自检：当显式目标地址（如清单 URL）返回 `HTTP 404` 时，
-    /// 自动回退探测 [`DEFAULT_GITHUB_PROBE_ORIGIN_URL`]，区分
-    /// 「网络与镜像节点可达但目标清单 404」与「网络/TLS 不可达」。
     #[must_use]
     pub fn check_connectivity(
         &self,
@@ -3975,7 +3722,6 @@ impl MirrorHttpClient {
         self.check_connectivity_with_fallback(target_url, DEFAULT_GITHUB_PROBE_ORIGIN_URL, options)
     }
 
-    /// 带显式回退探针 URL 的分层连通性自检（供自定义仓库或本地 mock 测试复用）。
     #[must_use]
     pub fn check_connectivity_with_fallback(
         &self,
@@ -4108,8 +3854,6 @@ impl MirrorHttpClient {
         }
     }
 
-    /// 完整三层连通性探测：分别验证并上报直连 API（`allow_mirror = false`, JSON 校验）、
-    /// 镜像下载（`allow_mirror = true`, 拒绝 HTML 劫持）与可选自定义发现源（`allow_mirror = true`, JSON 校验）。
     #[must_use]
     pub fn check_connectivity_layered(
         &self,
@@ -4203,75 +3947,47 @@ impl MirrorHttpClient {
     }
 }
 
-/// 分层连通性自检状态分类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectivityCheckStatus {
-    /// 目标地址本身直接可达（HTTP 2xx / 304）。
     Reachable,
-    /// 网络与镜像节点可达，但目标清单地址返回 HTTP 404。
     NetworkReachableManifestNotFound,
-    /// 网络或 TLS 不可达（或 404 回退默认探针同样失败）。
     NetworkUnreachable,
 }
 
-/// 单层连通性探测结果（区分直连 API、镜像下载与自定义发现源）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectivityLayerProbe {
-    /// 探测目标 URL。
     pub url: String,
-    /// 是否可达且通过内容合法性校验。
     pub reachable: bool,
-    /// 成功路径的往返耗时（毫秒）；失败时为 `None`。
     pub latency_ms: Option<u64>,
-    /// HTTP 状态码（若有）。
     pub status_code: Option<u16>,
-    /// 最终命中的镜像规则名称（直连或失败时为 `None`）。
     pub active_mirror_name: Option<String>,
-    /// 失败诊断信息（成功时为 `None`）。
     pub error: Option<String>,
-    /// 是否命中疑似 HTML 劫持 / Captive Portal 拦截。
     pub suspected_hijack: bool,
 }
 
-/// 分层连通性自检结果，明确区分清单路径 404、劫持拦截与各层网络故障。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectivityCheckResult {
-    /// 分层连通性判定状态。
     pub status: ConnectivityCheckStatus,
-    /// 成功路径的往返耗时（毫秒）；不可达时为 `None`。
     pub latency_ms: Option<u64>,
-    /// 主目标探测 URL（如更新清单地址）。
     pub primary_url: String,
-    /// 主目标探测返回的 HTTP 状态码（若有）。
     pub primary_status_code: Option<u16>,
-    /// 主目标探测失败诊断信息（成功时为 `None`）。
     pub primary_error: Option<String>,
-    /// 触发 404 回退时使用的默认连通性探针 URL。
     pub fallback_url: Option<String>,
-    /// 回退探针返回的 HTTP 状态码（若有）。
     pub fallback_status_code: Option<u16>,
-    /// 回退探针失败诊断信息（若有）。
     pub fallback_error: Option<String>,
-    /// 最终命中的镜像规则名称（直连原站或失败时为 `None`）。
     pub active_mirror_name: Option<String>,
-    /// 最终成功响应的 URL（若有）。
     pub final_url: Option<String>,
-    /// 直连 API 层探测结果（`check_connectivity_layered` 填充）。
     pub api_probe: Option<ConnectivityLayerProbe>,
-    /// 镜像下载层探测结果。
     pub mirror_probe: Option<ConnectivityLayerProbe>,
-    /// 可选自定义发现源层探测结果。
     pub custom_discovery_probe: Option<ConnectivityLayerProbe>,
 }
 
 impl ConnectivityCheckResult {
-    /// 网络与镜像节点是否整体可达（目标直接可达或 404 回退探针可达均返回 `true`）。
     #[must_use]
     pub const fn is_network_reachable(&self) -> bool {
         !matches!(self.status, ConnectivityCheckStatus::NetworkUnreachable)
     }
 
-    /// 是否命中「网络正常但目标清单地址返回 404」分层状态。
     #[must_use]
     pub const fn is_manifest_not_found(&self) -> bool {
         matches!(
@@ -4280,7 +3996,6 @@ impl ConnectivityCheckResult {
         )
     }
 
-    /// 生成纯英文、可排查的分层连通性诊断摘要（供上层 UI 展示与复制详情）。
     #[must_use]
     pub fn diagnostic_summary(&self) -> String {
         let mut base = match self.status {
@@ -4400,22 +4115,18 @@ enum GetCandidateError {
 }
 
 enum CandidateAttemptError {
-    /// 可重试错误（瞬断 I/O、超时、5xx、429、408）。
     Retryable {
         err: Box<UpdaterError>,
         retry_after: Option<Duration>,
         hop: usize,
         endpoint: String,
     },
-    /// 416 区间不可满足，需删除 `.part` 并从 0 重下。
     Reset416AndRetry,
-    /// 当前候选不可重试错误（如 404、非法重定向、协议降级、成环或跨镜像总长不匹配），允许回退下一候选。
     Fatal {
         err: Box<UpdaterError>,
         hop: usize,
         endpoint: String,
     },
-    /// 控制或硬错误（取消、暂停、本地磁盘 I/O），立即终止整个下载。
     Control(Box<UpdaterError>),
 }
 
@@ -4442,7 +4153,6 @@ fn effective_bypass_proxy(
         && mirror_origin.is_some_and(|origin| is_same_origin(origin, current_url))
 }
 
-/// 将 URL 脱敏为仅保留 `scheme://host[:port]` 的安全诊断形式（剥离凭据、路径与 query）。
 fn sanitize_url_for_diag(url: &Url) -> String {
     let scheme = url.scheme();
     let host = url.host_str().unwrap_or("<unknown>");
@@ -4453,7 +4163,6 @@ fn sanitize_url_for_diag(url: &Url) -> String {
     }
 }
 
-/// 校验初始请求 URL 的协议与主机合法性（仅允许 `http` / `https` 且必须包含有效主机名）。
 fn validate_origin_url(url: &Url) -> Result<(), UpdaterError> {
     let scheme = url.scheme();
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
@@ -4471,7 +4180,6 @@ fn validate_origin_url(url: &Url) -> Result<(), UpdaterError> {
     Ok(())
 }
 
-/// 判断 IPv4 地址是否属于非公网范围（回环、私网、链路本地/云元数据、CGNAT、未指定、广播等）。
 fn is_non_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
     let octets = ip.octets();
     let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
@@ -4485,7 +4193,6 @@ fn is_non_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
         || is_cgnat
 }
 
-/// 判断 URL 主机是否为回环、私网、链路本地或云元数据等非公网目标（用于防公网重定向 SSRF 逃逸）。
 fn is_non_public_host(url: &Url) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(ip)) => is_non_public_ipv4(ip),
@@ -4511,10 +4218,6 @@ fn is_non_public_host(url: &Url) -> bool {
     }
 }
 
-/// 校验重定向目标 URL 的安全性：
-/// - 仅允许 `http`/`https` 且必须包含有效主机名；
-/// - 严禁 `https -> http` 协议降级与 URL 嵌入明文凭据；
-/// - 当当前跳位于公网主机时，严禁重定向至回环、私网、链路本地或云元数据主机（防 SSRF 逃逸）。
 fn validate_redirect_target(current_url: &Url, target_url: &Url) -> Result<(), UpdaterError> {
     let target_scheme = target_url.scheme();
     if !target_scheme.eq_ignore_ascii_case("http") && !target_scheme.eq_ignore_ascii_case("https") {
@@ -4552,7 +4255,6 @@ fn validate_redirect_target(current_url: &Url, target_url: &Url) -> Result<(), U
     Ok(())
 }
 
-/// 解析单跳 3xx 重定向的 `Location` 头并执行协议校验与环路检测。
 fn resolve_redirect_url(
     current_url: &Url,
     status_u16: u16,
@@ -4761,9 +4463,7 @@ struct RangeProbeInfo {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChunkedRestartReason {
-    /// 服务端中途从 206 切换至 200 OK 或不支持分片，回退单流重下。
     FallbackSingleStream,
-    /// 强 `ETag` 或远端总长发生变更，丢弃脏 `.part` 并干净重下。
     ValidatorOrLengthChanged,
 }
 
@@ -4814,7 +4514,6 @@ struct SchedulerState {
     total_bytes_written: u64,
 }
 
-/// 判断是否存在未分配分片或满足切分/驱逐条件的在途分片。
 fn has_pending_or_stealable(state: &SchedulerState, min_split_size: u64) -> bool {
     let min_victim_rem = min_split_size.saturating_mul(2);
     state.chunks.iter().any(|c| {
@@ -4825,7 +4524,6 @@ fn has_pending_or_stealable(state: &SchedulerState, min_split_size: u64) -> bool
     })
 }
 
-/// 为 worker 分配未领取分片，否则尝试慢连接驱逐或基于 ETA 的动态二分任务窃取。
 fn assign_or_steal_chunk(
     state: &mut SchedulerState,
     worker_id: usize,
@@ -4833,7 +4531,6 @@ fn assign_or_steal_chunk(
 ) -> Option<(usize, u64)> {
     let now = Instant::now();
 
-    // 1. 优先领取剩余字节数最大的未分配未完成分片
     let unassigned = state
         .chunks
         .iter()
@@ -4851,7 +4548,6 @@ fn assign_or_steal_chunk(
         return Some((idx, c.evicted_generation));
     }
 
-    // 2. 慢连接驱逐（宽限期 4s、低于中位数速率 20% 或停滞、全局无拥塞冷却、单分片上限 2 次）
     let in_cooldown = state
         .congestion_cooldown_until
         .is_some_and(|until| now < until);
@@ -4905,7 +4601,6 @@ fn assign_or_steal_chunk(
         }
     }
 
-    // 3. ETA 优先动态二分任务窃取（remaining >= 2 * min_split_size）
     let min_victim_rem = min_split_size.saturating_mul(2);
     let victim_idx = state
         .chunks
@@ -5000,19 +4695,16 @@ fn fresh_part_meta(origin_url: &str, req: &ResumableDownloadRequest) -> Resumabl
     }
 }
 
-/// 判定给定 ETag 字符串是否为强校验器（严格拒绝 `W/"..."` 弱 ETag）。
 fn is_strong_etag(raw: &str) -> bool {
     let trimmed = raw.trim();
     !trimmed.is_empty() && !trimmed.starts_with("W/") && !trimmed.starts_with("w/")
 }
 
-/// 从 HTTP 响应头提取强 `ETag`；若缺失或为弱 `ETag` 则返回 `None`。
 fn extract_strong_etag(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(ETAG)?.to_str().ok()?.trim();
     is_strong_etag(raw).then(|| raw.to_string())
 }
 
-/// 判断响应头是否明确声明 `Transfer-Encoding: chunked`（未知长度场景）。
 fn has_chunked_transfer_encoding(headers: &HeaderMap) -> bool {
     headers
         .get_all(TRANSFER_ENCODING)
@@ -5021,7 +4713,6 @@ fn has_chunked_transfer_encoding(headers: &HeaderMap) -> bool {
         .any(|s| s.to_ascii_lowercase().contains("chunked"))
 }
 
-/// 位置无关写入整段缓冲区（Unix 使用 `write_at`，Windows 使用 `seek_write`），免共享指针锁。
 fn write_all_at(file: &fs::File, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
     #[cfg(unix)]
     use std::os::unix::fs::FileExt;
@@ -5045,7 +4736,6 @@ fn write_all_at(file: &fs::File, mut buf: &[u8], mut offset: u64) -> std::io::Re
     Ok(())
 }
 
-/// 若目标路径存在且为符号链接则直接拒绝，防止下载落盘或断点元信息读写被软链劫持。
 fn ensure_not_symlink(path: &Path) -> UpdaterResult<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(UpdaterError::InvalidConfig(format!(
@@ -5080,7 +4770,6 @@ fn load_compatible_part_meta(
         if compatible {
             return parsed;
         }
-        // 元信息指向不同制品或版本，安全清理旧 `.part`
         let _ = fs::remove_file(part_path);
         let _ = fs::remove_file(meta_path);
     }
@@ -5100,7 +4789,6 @@ fn update_part_meta_from_response(
             meta.etag = Some(trimmed.to_string());
             meta.strong_etag = Some(trimmed.to_string());
         } else {
-            // 弱 ETag 严禁写入 strong_etag 或用于 If-Range 续传。
             meta.etag = None;
             meta.strong_etag = None;
         }
@@ -5176,22 +4864,14 @@ fn default_interruptible_sleep(
     }
 }
 
-/// 强制剥离跨镜像/跨域场景下的敏感认证请求头。
 pub fn strip_sensitive_auth_headers(headers: &mut HeaderMap) {
     headers.remove(AUTHORIZATION);
     headers.remove(COOKIE);
     headers.remove(PROXY_AUTHORIZATION);
-    // 防御性移除常见自定义令牌头大小写变体
     let custom_auth = HeaderName::from_static("x-api-key");
     headers.remove(custom_auth);
 }
 
-/// 将原始 User-Agent 字符串规范化为严格符合 RFC 9110 可见 ASCII（`0x20..=0x7E`）的安全值。
-///
-/// `http::HeaderValue::from_str` 会放行 RFC 7230 `obs-text`（`0x80..=0xFF`，例如中文 UTF-8 字节），
-/// 但 GitHub Release 资产底层 Azure Blob Storage（`release-assets.githubusercontent.com`）与
-/// 多数边缘代理节点会对含非 ASCII 字节的 `User-Agent` 直接返回 HTTP 400 Bad Request。
-/// 本函数保留合法 ASCII 标识，对含非 ASCII 的产品段降级回退到 `unbound-updater` 并保留合法版本后缀。
 #[must_use]
 pub fn sanitize_http_user_agent(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -5233,7 +4913,6 @@ pub fn sanitize_http_user_agent(raw: &str) -> String {
     }
 }
 
-/// 根据 [`NetworkProxyConfig`] 构建统一出站 `reqwest::blocking::Client`。
 pub fn build_reqwest_client(
     proxy_cfg: &NetworkProxyConfig,
     force_direct: bool,
@@ -5242,7 +4921,6 @@ pub fn build_reqwest_client(
     build_reqwest_client_with_pool(proxy_cfg, force_direct, user_agent, false, None)
 }
 
-/// 根据 [`NetworkProxyConfig`] 构建支持可选 HTTP/1.1 独立连接池的 `reqwest::blocking::Client`。
 fn build_reqwest_client_with_pool(
     proxy_cfg: &NetworkProxyConfig,
     force_direct: bool,
@@ -5365,7 +5043,6 @@ fn classify_error_messages(
 }
 
 fn sanitize_reqwest_error(err: &reqwest::Error) -> String {
-    // 遍历 `source()` 错误链提取脱敏分层分类，严格剥离代理凭据与 query，仅保留 `scheme://host[:port]`
     let mut chain_messages: Vec<String> = Vec::new();
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
     let mut depth: usize = 0;
@@ -5426,7 +5103,6 @@ mod tests {
         })
     }
 
-    /// 启动本地一次性/有限次数回环 HTTP 测试桩，记录收到的请求头。
     fn spawn_loopback_server<F>(max_requests: usize, handler: F) -> (String, thread::JoinHandle<()>)
     where
         F: Fn(&str, &[(String, String)]) -> String + Send + 'static,
@@ -5467,7 +5143,6 @@ mod tests {
         let full_payload = b"0123456789abcdefghij".to_vec();
         let full_sha = sha256_hex(&full_payload);
 
-        // 1) 206 Partial Content 追加续传（同源应携带 Range 与 If-Range）
         let seen_headers_206 = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let seen_206_clone = Arc::clone(&seen_headers_206);
         let payload_206 = full_payload.clone();
@@ -5519,7 +5194,6 @@ mod tests {
         assert!(h206.iter().any(|(k, v)| k == "range" && v == "bytes=10-"));
         assert!(h206.iter().any(|(k, v)| k == "if-range" && v == "\"v1\""));
 
-        // 2) 200 OK 全量重置截断（服务端不支持 Range 时从 0 重下）
         let payload_200 = full_payload.clone();
         let (base_200, handle_200) = spawn_loopback_server(1, move |_, _| {
             let body = std::str::from_utf8(&payload_200).unwrap();
@@ -5541,7 +5215,6 @@ mod tests {
         assert_eq!(res_200.status_code, 200);
         assert_eq!(fs::read(&dest_200).unwrap(), full_payload);
 
-        // 3) 416 已完整直接通过校验完成
         let (base_416_ok, handle_416_ok) = spawn_loopback_server(1, |_, _| {
             String::from(
                 "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */20\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -5558,7 +5231,6 @@ mod tests {
         assert_eq!(fs::read(&dest_416_ok).unwrap(), full_payload);
         assert_eq!(res_416_ok.sha256, full_sha);
 
-        // 4) 416 越界损坏 `.part` 自动重置并重下
         let req_idx = Arc::new(AtomicUsize::new(0));
         let req_idx_clone = Arc::clone(&req_idx);
         let payload_416 = full_payload.clone();
@@ -5604,14 +5276,12 @@ mod tests {
         let full_payload = b"AAAAABBBBBCCCCCDDDDD".to_vec();
         let full_sha = sha256_hex(&full_payload);
 
-        // 镜像 1 返回错误的总长度（Content-Range 宣称总长 999 而非 20），应被拒绝并切至镜像 2
         let (bad_mirror, bad_handle) = spawn_loopback_server(1, |_, _| {
             String::from(
                 "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 10-19/999\r\nContent-Length: 10\r\nConnection: close\r\n\r\nXXXXXXXXXX",
             )
         });
 
-        // 镜像 2 校验未携带旧镜像的 If-Range，并返回正确总长 20 的后半段
         let seen_m2_headers = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let seen_m2_clone = Arc::clone(&seen_m2_headers);
         let tail = std::str::from_utf8(&full_payload[10..])
@@ -5694,7 +5364,6 @@ mod tests {
 
         assert_eq!(res.active_mirror_name.as_deref(), Some("Good Mirror"));
         assert_eq!(fs::read(&dest).unwrap(), full_payload);
-        // 跨镜像切换不得携带旧镜像 ETag 的 If-Range
         let m2_headers = seen_m2_headers.lock().unwrap();
         assert!(
             m2_headers
@@ -5702,7 +5371,6 @@ mod tests {
                 .any(|(k, v)| k == "range" && v == "bytes=10-")
         );
         assert!(!m2_headers.iter().any(|(k, _)| k == "if-range"));
-        // 故障镜像应被记录会话失败降权
         assert_eq!(
             client
                 .health_tracker()
@@ -5722,7 +5390,6 @@ mod tests {
         let full_payload = b"retry-switch-success".to_vec();
         let full_sha = sha256_hex(&full_payload);
 
-        // 候选 1 连续返回 429 (Retry-After: 3) 与 2 次 503，耗尽 2 次重试后应切至候选 2
         let m1_calls = Arc::new(AtomicUsize::new(0));
         let m1_calls_clone = Arc::clone(&m1_calls);
         let (m1_base, m1_handle) = spawn_loopback_server(3, move |_, _| {
@@ -5806,12 +5473,9 @@ mod tests {
         assert_eq!(fs::read(&dest).unwrap(), full_payload);
         let recorded_sleeps = sleeps.lock().unwrap().clone();
         assert_eq!(recorded_sleeps.len(), 2);
-        // 首次 429 应严格遵守 Retry-After: 3s
         assert_eq!(recorded_sleeps[0], Duration::from_secs(3));
-        // 第二次 503 应走 Full Jitter 指数退避（0..=1000ms）
         assert!(recorded_sleeps[1] <= Duration::from_millis(1000));
 
-        // 退避期间触发暂停令牌应立即中断，绝不继续发起后续重试
         let (pause_base, pause_handle) = spawn_loopback_server(1, |_, _| {
             String::from(
                 "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -5820,7 +5484,6 @@ mod tests {
         let pause_flag = Arc::new(AtomicBool::new(false));
         let pause_flag_in_sleeper = Arc::clone(&pause_flag);
         let pause_sleeper: BackoffSleeper = Arc::new(move |_delay, cancel, pause| {
-            // 模拟退避等待期间收到外部暂停信号
             pause_flag_in_sleeper.store(true, Ordering::SeqCst);
             check_control_flags(cancel, pause)
         });
@@ -5853,7 +5516,6 @@ mod tests {
         let (base, handle) = spawn_loopback_server(2, move |_, headers| {
             let n = call_clone.fetch_add(1, Ordering::SeqCst);
             if n == 0 {
-                // 第一次是续传：拼接损坏的本地前缀 + 正常后半段 -> 终态 SHA-256 必失败
                 assert!(
                     headers
                         .iter()
@@ -5866,7 +5528,6 @@ mod tests {
                     tail
                 )
             } else {
-                // 第二次必须是删除 `.part` 后的干净全量重下（不带 Range）
                 assert!(!headers.iter().any(|(k, _)| k == "range"));
                 let body = std::str::from_utf8(&payload_clone).unwrap();
                 format!(
@@ -5878,7 +5539,6 @@ mod tests {
         });
 
         let dest = dir.join("verify.bin");
-        // 预先写入内容被破坏的 10 字节 `.part`
         fs::write(part_file_path(&dest), b"CORRUPTED!").unwrap();
 
         let mut profile = SharedNetworkProfile::default();
@@ -5966,14 +5626,12 @@ mod tests {
 
     #[test]
     fn mirror_failure_falls_back_to_origin_and_cross_origin_302_strips_auth() {
-        // 1. 故障镜像始终返回 503
         let (bad_mirror, bad_handle) = spawn_loopback_server(1, |_, _| {
             String::from(
                 "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             )
         });
 
-        // 2. 跨域目标服务器检查 Authorization 是否已被剥离
         let seen_target_headers = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let seen_target_clone = Arc::clone(&seen_target_headers);
         let (target_base, target_handle) = spawn_loopback_server(1, move |_, headers| {
@@ -5986,7 +5644,6 @@ mod tests {
             )
         });
 
-        // 3. 原站返回 302 指向跨域目标（不同端口即跨域）
         let redirect_loc = format!("{target_base}/final.bin?ok=1");
         let (origin_base, origin_handle) = spawn_loopback_server(1, move |_, _| {
             format!(
@@ -6120,7 +5777,6 @@ mod tests {
 
     #[test]
     fn execute_get_mirror_redirect_anomalies_fall_back_to_origin_and_record_failure() {
-        // 镜像 1：返回重定向环
         let (loop_mirror, loop_handle) = spawn_loopback_server(1, |_, _| {
             String::from(
                 "HTTP/1.1 302 Found
@@ -6131,7 +5787,6 @@ Connection: close
 ",
             )
         });
-        // 镜像 2：返回非法非 HTTP 协议跳转
         let (bad_scheme_mirror, bad_scheme_handle) = spawn_loopback_server(1, |_, _| {
             String::from(
                 "HTTP/1.1 302 Found
@@ -6142,7 +5797,6 @@ Connection: close
 ",
             )
         });
-        // 镜像 3：缺失 Location 头
         let (no_loc_mirror, no_loc_handle) = spawn_loopback_server(1, |_, _| {
             String::from(
                 "HTTP/1.1 302 Found
@@ -6152,7 +5806,6 @@ Connection: close
 ",
             )
         });
-        // 原站正常返回 200
         let (origin_base, origin_handle) = spawn_loopback_server(1, |_, _| {
             let body = "origin-survived";
             format!(
@@ -6244,7 +5897,6 @@ Connection: close
 
     #[test]
     fn bypass_proxy_applies_only_to_mirror_origin_and_cross_origin_redirect_uses_proxy() {
-        // 1. 本地回环 HTTP 代理桩：拦截跳离镜像域后的跨域请求
         let proxy_seen = Arc::new(Mutex::new(Vec::<String>::new()));
         let proxy_seen_clone = Arc::clone(&proxy_seen);
         let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -6272,7 +5924,6 @@ Connection: close
             let _ = stream.flush();
         });
 
-        // 2. 镜像桩（开启 bypass_proxy）：首跳直连命中后 302 跳转至跨域外部主机
         let mirror_seen = Arc::new(Mutex::new(Vec::<String>::new()));
         let mirror_seen_clone = Arc::clone(&mirror_seen);
         let (mirror_base, mirror_handle) = spawn_loopback_server(1, move |req_line, _| {
@@ -6385,7 +6036,6 @@ Connection: close
             "https://mirror.example:8443"
         );
 
-        // 多候选全部失败时，错误消息应汇总脱敏轨迹且绝不泄露 query 中的敏感参数
         let (m1_base, m1_handle) = spawn_loopback_server(1, |_, _| {
             String::from(
                 "HTTP/1.1 503 Service Unavailable
@@ -6448,7 +6098,6 @@ Connection: close
         profile.proxy.mode = ProxyMode::Direct;
         let client = MirrorHttpClient::new(profile, "unbound-updater-test/0.1").unwrap();
 
-        // 1. 首跳 302 -> 200：真实可达
         let (ok_base, ok_handle) = spawn_loopback_server(2, |req_line, _| {
             if req_line.contains("/step1") {
                 String::from(
@@ -6487,7 +6136,6 @@ Connection: close
         assert!(ok_res.reachable);
         assert_eq!(ok_res.status_code, Some(200));
 
-        // 2. 首跳 302 -> 503：必须判为不可达，杜绝首跳假绿
         let (bad_base, bad_handle) = spawn_loopback_server(2, |req_line, _| {
             if req_line.contains("/step1") {
                 String::from(
@@ -6526,7 +6174,6 @@ Connection: close
         assert!(!bad_res.reachable);
         assert_eq!(bad_res.status_code, Some(503));
 
-        // 3. 连续 4 跳 302（超过最大 3 跳上限）：必须判为不可达
         let hop_idx = Arc::new(AtomicUsize::new(0));
         let hop_idx_clone = Arc::clone(&hop_idx);
         let (deep_base, deep_handle) = spawn_loopback_server(4, move |_, _| {
@@ -6780,7 +6427,6 @@ Connection: close
         profile.proxy.mode = ProxyMode::Direct;
         let client = MirrorHttpClient::new(profile, "unbound-updater-test/0.1").unwrap();
 
-        // 绑定后立即释放端口，确定性触发本地连接拒绝
         let closed_port = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.local_addr().unwrap().port()
@@ -6960,7 +6606,6 @@ Connection: close
             "expected parallel range requests, max_in_flight={}",
             max_in_flight.load(Ordering::SeqCst)
         );
-        // 1 probe (bytes=0-0) + 4 parallel chunk ranges
         assert!(seen_ranges.lock().unwrap().len() >= 5);
 
         let _ = fs::remove_dir_all(&dir);
@@ -6978,7 +6623,6 @@ Connection: close
         let part = part_file_path(&dest);
         let meta_path = part_meta_path(&dest);
 
-        // 模拟上次暂停时前 2 个分片已完成、第 3 个分片完成一半、第 4 个分片未开始
         let total = payload.len() as u64;
         let mut chunks = build_equal_chunks(total, 4);
         chunks[0].downloaded = chunks[0].len();
@@ -7030,7 +6674,6 @@ Connection: close
         assert!(resp.resumed_from_part);
         assert_eq!(resp.sha256, expected_sha);
         assert_eq!(fs::read(&dest).unwrap(), payload);
-        // 仅请求了未完成的 2 个分片（未重复下载前 2 个已完成分片）
         let ranges = seen_ranges.lock().unwrap();
         assert_eq!(
             ranges.len(),
@@ -7081,7 +6724,6 @@ Connection: close
         let origin =
             Url::parse("https://github.com/org/repo/releases/download/v1.0.0/app.zip").unwrap();
 
-        // 1. Auto + Global + 无代理 -> 原站优先，失败时允许回退内置镜像
         let global_client = MirrorHttpClient::new(profile.clone(), "unbound-updater-test/0.1")
             .unwrap()
             .with_region_hint(LocalRegionHint::Global)
@@ -7089,9 +6731,8 @@ Connection: close
         let global_cands = global_client.build_ordered_candidates(&origin, true);
         assert!(global_cands[0].rule_id.is_none());
         assert!(global_cands[0].allow_fallback);
-        assert_eq!(global_cands.len(), 8); // origin + 7 builtins
+        assert_eq!(global_cands.len(), 8);
 
-        // 2. Auto + ChinaMainland + 无代理 -> 内置镜像优先（HK Direct 第一），原站兜底
         let cn_client = MirrorHttpClient::new(profile.clone(), "unbound-updater-test/0.1")
             .unwrap()
             .with_region_hint(LocalRegionHint::ChinaMainland)
@@ -7103,7 +6744,6 @@ Connection: close
         );
         assert!(cn_cands.last().unwrap().rule_id.is_none());
 
-        // 3. Auto + ChinaMainland + 系统代理活跃 -> 原站优先（走代理），内置镜像兜底
         let mut auto_proxy_profile = profile.clone();
         auto_proxy_profile.proxy.mode = ProxyMode::Auto;
         let cn_proxy_client = MirrorHttpClient::new(auto_proxy_profile, "unbound-updater-test/0.1")
@@ -7114,7 +6754,6 @@ Connection: close
         assert!(cn_proxy_cands[0].rule_id.is_none());
         assert!(cn_proxy_cands[0].allow_fallback);
 
-        // 4. DirectOnly -> 仅原站，不走任何镜像
         let mut direct_profile = profile.clone();
         direct_profile.mirror_routing_mode = MirrorRoutingMode::DirectOnly;
         let direct_client = MirrorHttpClient::new(direct_profile, "unbound-updater-test/0.1")
@@ -7125,7 +6764,6 @@ Connection: close
         assert_eq!(direct_cands.len(), 1);
         assert!(direct_cands[0].rule_id.is_none());
 
-        // 5. MirrorFirst + Global -> 仍然镜像优先
         let mut mf_profile = profile;
         mf_profile.mirror_routing_mode = MirrorRoutingMode::MirrorFirst;
         let mf_client = MirrorHttpClient::new(mf_profile, "unbound-updater-test/0.1")
@@ -7201,13 +6839,10 @@ Connection: close
     fn concurrent_race_probe_selects_faster_range_mirror_and_caches_order() {
         let payload = vec![b'R'; 128 * 1024];
 
-        // 原站延迟 450ms（超过 400ms 直连快速阈值）
         let (origin_base, origin_handle) =
             spawn_test_range_server(1, Duration::from_millis(450), payload.clone());
-        // 慢镜像延迟 300ms
         let (slow_base, slow_handle) =
             spawn_test_range_server(1, Duration::from_millis(300), payload.clone());
-        // 快镜像无延迟（1 次竞速 + 1 次实际下载）
         let (fast_base, fast_handle) = spawn_test_range_server(2, Duration::ZERO, payload.clone());
 
         let mut profile = SharedNetworkProfile::default();
@@ -7248,11 +6883,9 @@ Connection: close
         assert_eq!(measurements.len(), 3);
         assert!(measurements.iter().all(|m| m.reachable && m.supports_range));
 
-        // 竞速后，原本 priority=20 的 fast-mirror 应自动升至第 1 位
         let ordered = client.build_ordered_candidates(&origin_url, true);
         assert_eq!(ordered[0].rule_id.as_deref(), Some("fast-mirror"));
 
-        // 发起实际 GET 请求应直接命中 fast-mirror
         let resp = client
             .get_bytes(
                 origin_url.as_str(),
@@ -7275,7 +6908,6 @@ Connection: close
             .collect();
         let expected_sha = sha256_hex(&payload);
 
-        // 极慢主镜像：每次只发 1 KiB 后休眠 120ms（~8 KB/s），触发低速熔断
         let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let slow_addr = slow_listener.local_addr().unwrap();
         let slow_payload = payload.clone();
@@ -7298,7 +6930,6 @@ Connection: close
             }
         });
 
-        // 快速原站：支持 206 Range 断点续传
         let (origin_base, origin_handle) =
             spawn_test_range_server(1, Duration::ZERO, payload.clone());
 
@@ -7318,7 +6949,6 @@ Connection: close
             builtin: false,
         }];
 
-        // 设置低速熔断：低于 500 KiB/s 持续 150ms 即切走
         let client = MirrorHttpClient::new(profile, "unbound-updater-test/0.1")
             .unwrap()
             .with_low_speed_breaker(500 * 1024, Duration::from_millis(150));
@@ -7338,7 +6968,6 @@ Connection: close
             resp.active_mirror_name.is_none(),
             "should have failed over to fast origin"
         );
-        // 慢镜像应已被健康追踪器降权
         assert_eq!(
             client
                 .health_tracker()
@@ -7378,12 +7007,10 @@ Connection: close
         let mut profile = SharedNetworkProfile::default();
         profile.proxy.mode = ProxyMode::Direct;
 
-        // 控制字符注入必须继续被拒绝
         let err = MirrorHttpClient::new(profile.clone(), "bad\r\nInjected: 1")
             .expect_err("control characters in User-Agent must be rejected");
         assert!(matches!(err, UpdaterError::InvalidConfig(_)));
 
-        // 非 ASCII 应用名必须在真实 HTTP 请求中降级为合法纯 ASCII User-Agent
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = thread::spawn(move || {
@@ -7433,7 +7060,6 @@ Connection: close
     #[test]
     fn execute_get_raced_returns_fast_mirror_when_origin_stalls_and_falls_back_to_origin_when_mirror_fails()
      {
-        // 场景 1：origin 卡顿 2s，快速镜像立即返回 200 -> 竞速应在 <600ms 内直接胜出
         let slow_origin = TcpListener::bind("127.0.0.1:0").unwrap();
         let slow_origin_addr = slow_origin.local_addr().unwrap();
         let _slow_handle = thread::spawn(move || {
@@ -7499,7 +7125,6 @@ Connection: close
         );
         fast_handle.join().unwrap();
 
-        // 场景 2：镜像返回 503，而 origin 正常返回 200 -> 竞速中 origin 立即胜出
         let ok_origin = TcpListener::bind("127.0.0.1:0").unwrap();
         let ok_origin_addr = ok_origin.local_addr().unwrap();
         let ok_origin_handle = thread::spawn(move || {
@@ -7560,11 +7185,9 @@ Connection: close
     fn redirect_validation_blocks_ssrf_to_non_public_targets_and_embedded_creds() {
         let public_origin = Url::parse("https://github.com/unbound-ui/unbound-updater").unwrap();
 
-        // 公网到公网 HTTPS 正常放行
         let public_cdn = Url::parse("https://objects.githubusercontent.com/pkg.zip").unwrap();
         assert!(validate_redirect_target(&public_origin, &public_cdn).is_ok());
 
-        // 公网重定向至回环、私网、链路本地/云元数据、IPv4 映射 IPv6 与嵌密凭据均须拦截
         for blocked in [
             "https://127.0.0.1/admin",
             "https://[::1]/admin",
@@ -7589,12 +7212,10 @@ Connection: close
             );
         }
 
-        // 本地回环测试服务之间的重定向保持兼容
         let local_a = Url::parse("http://127.0.0.1:8080/a").unwrap();
         let local_b = Url::parse("http://127.0.0.1:8081/b").unwrap();
         assert!(validate_redirect_target(&local_a, &local_b).is_ok());
 
-        // 初始 URL 非 http/https 协议必须被拦截
         let file_url = Url::parse("file:///etc/passwd").unwrap();
         assert!(matches!(
             validate_origin_url(&file_url),

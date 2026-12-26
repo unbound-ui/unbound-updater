@@ -1,28 +1,16 @@
-//! 零第三方依赖的 RFC 8259 轻量 JSON 解析器与确定性格式化器。
-//!
-//! 仅供 crate 内部序列化与解析 `update-manifest.json`、`update-channels.json` 与
-//! 外部更新器事务清单使用，避免引入额外第三方依赖，同时内置输入体积、单字符串长度、
-//! 数组/对象成员数与嵌套深度硬上限，防御恶意远端响应触发内存放大或栈溢出。
-
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-/// 单个 JSON 文档允许的最大输入字节数（16 MiB），与清单原文上限对齐。
 pub(crate) const MAX_JSON_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
-/// 单个 JSON 字符串（含对象键名与字符串值）解码后的最大字节数（256 KiB）。
 pub(crate) const MAX_STRING_BYTES: usize = 256 * 1024;
 
-/// 单个 JSON 数组允许的最大元素数量（65,536 条）。
 pub(crate) const MAX_ARRAY_ELEMENTS: usize = 65_536;
 
-/// 单个 JSON 对象允许的最大键值对数量（4,096 项）。
 pub(crate) const MAX_OBJECT_MEMBERS: usize = 4_096;
 
-/// JSON 容器最大嵌套深度上限（64 层），防止递归解析触发栈溢出。
 pub(crate) const MAX_NESTING_DEPTH: usize = 64;
 
-/// 内部轻量 JSON 值树。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum JsonValue {
     Null,
@@ -34,7 +22,6 @@ pub(crate) enum JsonValue {
 }
 
 impl JsonValue {
-    /// 以稳定字段顺序与 2 空格缩进输出可读 JSON 文本。
     pub(crate) fn to_pretty_string(&self) -> String {
         let mut out = String::new();
         write_pretty(self, 0, &mut out);
@@ -42,7 +29,6 @@ impl JsonValue {
         out
     }
 
-    /// 以紧凑格式（无多余空白）输出确定性 JSON，供规范化签名载荷使用。
     pub(crate) fn to_compact_string(&self) -> String {
         let mut out = String::new();
         write_compact(self, &mut out);
@@ -60,7 +46,6 @@ impl JsonValue {
         Ok(map)
     }
 
-    /// 消费当前节点并直接取出对象键值对列表，避免反序列化时重复构造 `BTreeMap` 与克隆键名。
     pub(crate) fn into_object(self) -> Result<Vec<(String, JsonValue)>, String> {
         match self {
             Self::Object(entries) => Ok(entries),
@@ -68,7 +53,6 @@ impl JsonValue {
         }
     }
 
-    /// 消费当前节点并直接取出字符串所有权，避免额外堆克隆。
     pub(crate) fn into_string(self) -> Result<String, String> {
         match self {
             Self::String(s) => Ok(s),
@@ -105,7 +89,6 @@ impl JsonValue {
     }
 }
 
-/// 解析完整 JSON 文本为 [`JsonValue`]，并在解析全流程强制执行安全配额上限。
 pub(crate) fn parse_json(input: &str) -> Result<JsonValue, String> {
     if input.len() > MAX_JSON_INPUT_BYTES {
         return Err(format!(
@@ -214,7 +197,6 @@ impl<'a> JsonParser<'a> {
         }
         self.pos += 1;
 
-        // 快路径：无转义字符时直接按整段切片一次性拷贝，且先校验长度上限避免内存放大。
         let first_run_start = self.pos;
         while let Some(&b) = self.bytes.get(self.pos) {
             if b == b'"' {
@@ -273,8 +255,6 @@ impl<'a> JsonParser<'a> {
                     return Err(format!("unescaped control byte 0x{b:02x} in JSON string"));
                 }
                 _ => {
-                    // `self.input` 已保证是合法 UTF-8，且多字节 UTF-8 均 >= 0x80，
-                    // 因此扫描至 ASCII 控制符、`"` 或 `\` 必然落在合法字符边界上。
                     let run_start = self.pos;
                     self.pos += 1;
                     while let Some(&next) = self.bytes.get(self.pos) {
@@ -332,7 +312,7 @@ impl<'a> JsonParser<'a> {
                 "JSON nesting depth exceeds maximum allowed {MAX_NESTING_DEPTH}"
             ));
         }
-        self.pos += 1; // '['
+        self.pos += 1;
         let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
@@ -372,7 +352,7 @@ impl<'a> JsonParser<'a> {
                 "JSON nesting depth exceeds maximum allowed {MAX_NESTING_DEPTH}"
             ));
         }
-        self.pos += 1; // '{'
+        self.pos += 1;
         let mut entries = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
@@ -588,12 +568,10 @@ mod tests {
         let err = parse_json(&over_plain).expect_err("plain string over limit must fail");
         assert!(err.contains("JSON string length exceeds"));
 
-        // 覆盖含转义字符的慢路径：解码后刚好超 1 字节须被拒绝。
         let over_escaped = format!("\"\\n{}\"", "b".repeat(MAX_STRING_BYTES));
         let esc_err = parse_json(&over_escaped).expect_err("escaped string over limit must fail");
         assert!(esc_err.contains("JSON string length exceeds"));
 
-        // 覆盖 Unicode 代理对解析正确性。
         let surrogate = parse_json("\"\\uD83D\\uDE80\"").expect("surrogate pair");
         assert_eq!(surrogate.as_str().expect("rocket"), "\u{1F680}");
     }

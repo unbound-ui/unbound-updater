@@ -1,18 +1,3 @@
-//! `unbound-updater` —— 与 UI 框架解耦的跨平台增量更新引擎、共享网络档案与镜像传输层。
-//!
-//! 本 crate 基于零依赖核心 [`unbound_updater_core`] 构建，不依赖任何 UI crate，向桌面应用与后台服务提供四大能力：
-//! 1. [`network`]：跨应用共享网络档案（[`SharedNetworkProfile`]）、代理配置（[`NetworkProxyConfig`]）、
-//!    受控内置公开 HTTPS GitHub 镜像预设与会话降权防环路 URL 镜像重写引擎（[`UrlMirrorRule`]、
-//!    [`MirrorHealthTracker`]）及支持多线程 HTTP `Range` 断点续传与竞速回退的出站传输客户端（[`MirrorHttpClient`]）；
-//! 2. [`engine`]：基于 `unbound-updater-core` 的严格单槽防重入增量更新协调器（[`UpdateCoordinator`]），
-//!    支持手动下载链接推导（[`UpdateDownloadLinks`]）、持久化下载缓存分离、暂停/恢复状态机、
-//!    `immutable` 组件跳过、`.pjdelta` 差分还原、单文件归档回退、整包兜底（排除 `.portable`）、
-//!    SHA-256 与可选 Ed25519 验签及隔离暂存；
-//! 3. [`local_package`]：本地离线安装包（`.zip` / `.tar.gz` / `.tgz`）防路径穿越解包、单层包装目录剥离、
-//!    `.portable` 排除与三级安全校验暂存（[`LocalPackageVerificationLevel`]）；
-//! 4. [`handoff`]：延迟重启交接协议（[`PendingUpdateHandoff`]）、三类安装目录权限边界判定
-//!    （[`InstallCapability`]）与退出临界区外部更新器拉起器（Windows 受保护目录走 UAC 提权）。
-
 pub mod discovery;
 pub mod engine;
 pub mod error;
@@ -97,7 +82,6 @@ pub use signature::{
     resolve_configured_release_key, resolve_configured_release_key_with_policy,
 };
 
-// 重导出 unbound-updater-core 核心清单、版本、通道索引与通用外部更新器配置类型，便于宿主复用
 pub use unbound_updater_core::{
     CHANNEL_INDEX_FILENAME, CHANNEL_INDEX_SCHEMA_VERSION, ChannelEntry, ChannelIndex,
     ChannelPlatformAsset, ExternalUpdaterOptions, ManifestSignatureVerifier, ReleaseAsset,

@@ -1,10 +1,3 @@
-//! 签名的统一静态通道索引（`update-channels.json`）协议契约与验签接口。
-//!
-//! 本模块保持零第三方依赖，复用 crate 内部轻量 JSON 解析器与 [`ManifestSignatureVerifier`]
-//! 验签抽象，定义覆盖 `stable` 与 `preview` 双通道、各平台清单元信息、单调递增 `sequence`
-//! 高水位序号、`generated_at` 时间戳及 Ed25519 十六进制签名的统一静态索引结构，
-//! 用于多途径版本发现与防冻结回放校验。
-
 use std::collections::BTreeMap;
 
 use crate::error::{UpdateError, UpdateResult};
@@ -12,117 +5,83 @@ use crate::json::{JsonValue, parse_json};
 use crate::manifest::ManifestSignatureVerifier;
 use crate::version::{ReleaseChannel, SemVer};
 
-/// 当前支持的静态通道索引 Schema 版本号。
 pub const CHANNEL_INDEX_SCHEMA_VERSION: u32 = 1;
 
-/// 静态通道索引默认发布资产文件名。
 pub const CHANNEL_INDEX_FILENAME: &str = "update-channels.json";
 
-/// 静态通道索引 JSON 原文最大允许字节数（2 MiB），防止恶意远端响应触发解析 OOM。
 pub const MAX_CHANNEL_INDEX_JSON_BYTES: usize = 2 * 1024 * 1024;
 
-/// 静态通道索引允许的最大通道条目数（仅支持 `stable` 与 `preview`）。
 pub const MAX_CHANNEL_INDEX_CHANNELS: usize = 2;
 
-/// 单个通道条目下允许的最大平台资产条目数（64 个平台）。
 pub const MAX_PLATFORMS_PER_CHANNEL: usize = 64;
 
-/// 通道索引中单个目标平台的增量清单资产元信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelPlatformAsset {
-    /// 目标平台标识（如 `linux-x64`、`windows-x64`）。
     pub platform: String,
-    /// 目标平台增量更新清单下载 URL。
     pub manifest_url: String,
-    /// 可选清单文件 SHA-256 小写十六进制摘要（64 位十六进制字符）。
     pub manifest_sha256: Option<String>,
-    /// 可选清单文件字节大小。
     pub manifest_size: Option<u64>,
-    /// 可选该版本对应平台的资产下载基址（不含末尾斜杠）。
     pub asset_base_url: Option<String>,
 }
 
-/// 通道索引中单个发布通道（`stable` 或 `preview`）的当前版本条目。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelEntry {
-    /// 发布通道类型。
     pub channel: ReleaseChannel,
-    /// 规范化 Git Tag（如 `v1.2.0`、`v1.3.0-rc.1`）。
     pub tag: String,
-    /// 语义化版本号字符串（须可通过 [`SemVer::parse`] 校验）。
     pub version: String,
-    /// 是否为预发布版本。
     pub prerelease: bool,
-    /// 可选 RFC 3339 发布时间戳。
     pub published_at: Option<String>,
-    /// 可选发布详情页 URL。
     pub release_url: Option<String>,
-    /// 按平台标识索引的清单元信息表（使用 `BTreeMap` 保证序列化与签名字节顺序确定）。
     pub assets: BTreeMap<String, ChannelPlatformAsset>,
 }
 
 impl ChannelEntry {
-    /// 解析该通道条目对应的 [`SemVer`] 版本号。
     pub fn semver(&self) -> UpdateResult<SemVer> {
         SemVer::parse(&self.version)
     }
 
-    /// 按平台标识查询对应的清单元信息。
     #[must_use]
     pub fn find_platform_asset(&self, platform: &str) -> Option<&ChannelPlatformAsset> {
         self.assets.get(platform)
     }
 }
 
-/// 统一单文件静态通道索引（`update-channels.json`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelIndex {
-    /// 协议版本号，固定为 [`CHANNEL_INDEX_SCHEMA_VERSION`]（`1`）。
     pub schema_version: u32,
-    /// 目标仓库标识（`owner/repo`）。
     pub repo: String,
-    /// 单调递增索引序号，供客户端持久化高水位线并抵御陈旧镜像回放冻结攻击。
     pub sequence: u64,
-    /// RFC 3339 索引生成时间戳。
     pub generated_at: String,
-    /// 各通道当前版本条目映射（键仅允许 `stable` 或 `preview`）。
     pub channels: BTreeMap<String, ChannelEntry>,
-    /// 可选 Ed25519 十六进制签名（128 位十六进制字符，对应 64 字节签名）。
     pub signature_ed25519_hex: Option<String>,
 }
 
 impl ChannelIndex {
-    /// 序列化为确定性、2 空格缩进的 JSON 文本。
     #[must_use]
     pub fn to_json_pretty(&self) -> String {
         self.to_json_value(true).to_pretty_string()
     }
 
-    /// 构造用于签名与验签的确定性紧凑字节载荷（自动剥离 `signature_ed25519_hex` 字段）。
     #[must_use]
     pub fn canonical_signing_bytes(&self) -> Vec<u8> {
         self.to_json_value(false).to_compact_string().into_bytes()
     }
 
-    /// 按 [`ReleaseChannel`] 获取对应通道条目。
     #[must_use]
     pub fn channel(&self, channel: ReleaseChannel) -> Option<&ChannelEntry> {
         self.channels.get(channel_key(channel))
     }
 
-    /// 获取 `stable` 通道条目。
     #[must_use]
     pub fn stable(&self) -> Option<&ChannelEntry> {
         self.channel(ReleaseChannel::Stable)
     }
 
-    /// 获取 `preview` 通道条目。
     #[must_use]
     pub fn preview(&self) -> Option<&ChannelEntry> {
         self.channel(ReleaseChannel::Preview)
     }
 
-    /// 解析 JSON 文本为 [`ChannelIndex`] 并执行严格结构与字段合法性校验。
     pub fn from_json(raw: &str) -> UpdateResult<Self> {
         if raw.len() > MAX_CHANNEL_INDEX_JSON_BYTES {
             return Err(UpdateError::InvalidManifest(format!(
@@ -216,7 +175,6 @@ impl ChannelIndex {
         Ok(index)
     }
 
-    /// 校验静态通道索引协议版本、必填字段、条目数配额、通道语义一致性、SHA-256 与签名格式。
     pub fn validate(&self) -> UpdateResult<()> {
         if self.schema_version != CHANNEL_INDEX_SCHEMA_VERSION {
             return Err(UpdateError::InvalidManifest(format!(
@@ -305,7 +263,6 @@ impl ChannelIndex {
         Ok(())
     }
 
-    /// 使用外部验签器校验索引中的 `signature_ed25519_hex` 字段。
     pub fn verify_signature(&self, verifier: &dyn ManifestSignatureVerifier) -> UpdateResult<()> {
         let Some(sig) = &self.signature_ed25519_hex else {
             return Err(UpdateError::Signature(String::from(
@@ -396,7 +353,6 @@ impl ChannelIndex {
     }
 }
 
-/// 解析静态通道索引 JSON 并强制执行 Ed25519 签名校验（Fail-Closed）。
 pub fn parse_and_verify_channel_index(
     raw: &str,
     verifier: &dyn ManifestSignatureVerifier,

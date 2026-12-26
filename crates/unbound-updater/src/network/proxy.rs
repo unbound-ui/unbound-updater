@@ -1,11 +1,3 @@
-//! 网络代理配置（[`NetworkProxyConfig`]）、系统代理探测与脱敏日志规范。
-//!
-//! 关键安全与行为约束：
-//! - 代理鉴权密码在 [`fmt::Debug`] 与 [`fmt::Display`] 输出中严格脱敏，绝不打印明文；
-//! - `Socks5` 默认映射为 `socks5h://` 以确保 DNS 解析经由代理远端执行；
-//! - `localhost`、`127.0.0.1`、`::1`、`[::1]` 与 `*.localhost` 在传输层无条件强制绕过代理；
-//! - 超时时间严格钳制于 `5..=300` 秒（默认 `30` 秒）。
-
 use std::env;
 use std::fmt;
 use std::time::Duration;
@@ -15,44 +7,31 @@ use url::Url;
 
 use crate::error::{UpdaterError, UpdaterResult};
 
-/// 默认请求超时时间（秒）。
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
-/// 允许的最小超时时间（秒）。
 pub const MIN_TIMEOUT_SECS: u64 = 5;
-/// 允许的最大超时时间（秒）。
 pub const MAX_TIMEOUT_SECS: u64 = 300;
 
-/// 无条件强制绕过代理的本地回环主机条目。
 pub const FORCED_LOOPBACK_NO_PROXY: &[&str] = &["localhost", "127.0.0.1", "::1", ".localhost"];
 
-/// 网络代理模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProxyMode {
-    /// 自动跟随系统代理环境变量或操作系统设置。
     #[default]
     Auto,
-    /// 使用用户显式配置的手动代理端点。
     Manual,
-    /// 直连，不使用任何代理。
     Direct,
 }
 
-/// 手动代理协议类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProxyProtocol {
-    /// HTTP 代理。
     #[default]
     Http,
-    /// HTTPS 代理。
     Https,
-    /// SOCKS5 代理（使用 `socks5h://` 启用远端 DNS 解析）。
     Socks5,
 }
 
 impl ProxyProtocol {
-    /// 转换为 `reqwest::Proxy` 协议前缀。
     #[must_use]
     pub const fn scheme(self) -> &'static str {
         match self {
@@ -63,21 +42,15 @@ impl ProxyProtocol {
     }
 }
 
-/// 代理可选用户名/密码鉴权凭据。
-///
-/// 实现自定义 [`fmt::Debug`] 与 [`fmt::Display`]，严禁输出明文密码。
 #[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ProxyAuth {
-    /// 代理鉴权用户名。
     #[serde(default)]
     pub username: String,
-    /// 代理鉴权密码（导出配置文件时默认剥离，日志严禁打印）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
 }
 
 impl ProxyAuth {
-    /// 构造带明文密码的代理鉴权配置。
     #[must_use]
     pub fn new(username: impl Into<String>, password: impl Into<String>) -> Self {
         Self {
@@ -86,7 +59,6 @@ impl ProxyAuth {
         }
     }
 
-    /// 返回剥离密码后的脱敏副本（用于导出配置与安全快照）。
     #[must_use]
     pub fn redacted_clone(&self) -> Self {
         Self {
@@ -95,7 +67,6 @@ impl ProxyAuth {
         }
     }
 
-    /// 是否配置了非空用户名。
     #[must_use]
     pub fn has_credentials(&self) -> bool {
         !self.username.trim().is_empty()
@@ -123,19 +94,14 @@ impl fmt::Display for ProxyAuth {
     }
 }
 
-/// 手动代理服务器端点配置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManualProxyEndpoint {
-    /// 代理协议（`http` / `https` / `socks5`）。
     #[serde(default)]
     pub protocol: ProxyProtocol,
-    /// 代理主机名或 IP（不含端口）。
     #[serde(default)]
     pub host: String,
-    /// 代理监听端口。
     #[serde(default = "default_proxy_port")]
     pub port: u16,
-    /// 可选鉴权凭据（`Debug` 自动脱敏）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<ProxyAuth>,
 }
@@ -156,7 +122,6 @@ impl Default for ManualProxyEndpoint {
 }
 
 impl ManualProxyEndpoint {
-    /// 拆分形如 `127.0.0.1:7890`、`proxy.example.com:8080` 或 `[::1]:1080` 的主机端口串。
     #[must_use]
     pub fn split_host_port(raw: &str) -> Option<(String, u16)> {
         let trimmed = raw.trim();
@@ -176,7 +141,6 @@ impl ManualProxyEndpoint {
         Some((host.trim().to_string(), port))
     }
 
-    /// 返回不含凭据的基础代理 URL（如 `socks5h://127.0.0.1:7890`）。
     pub fn base_url(&self) -> UpdaterResult<String> {
         let host = self.host.trim();
         if host.is_empty() {
@@ -202,7 +166,6 @@ impl ManualProxyEndpoint {
         ))
     }
 
-    /// 返回用于日志与 UI 展示的脱敏端点字符串。
     #[must_use]
     pub fn redacted_display(&self) -> String {
         let host = self.host.trim();
@@ -231,7 +194,6 @@ impl ManualProxyEndpoint {
         }
     }
 
-    /// 返回剥离密码后的脱敏副本。
     #[must_use]
     pub fn redacted_clone(&self) -> Self {
         Self {
@@ -243,21 +205,14 @@ impl ManualProxyEndpoint {
     }
 }
 
-/// 统一网络代理与超时配置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkProxyConfig {
-    /// 代理模式（`Auto` / `Manual` / `Direct`）。
     #[serde(default)]
     pub mode: ProxyMode,
-    /// 手动代理端点（仅 `mode == ProxyMode::Manual` 时生效）。
     #[serde(default)]
     pub manual: ManualProxyEndpoint,
-    /// 绕过代理的主机或后缀列表（如 `*.internal.example`、`10.0.0.0/8`）。
-    ///
-    /// 本地回环地址（`localhost`、`127.0.0.1`、`::1`）在传输层始终强制绕过，无需手动列出。
     #[serde(default)]
     pub no_proxy: Vec<String>,
-    /// 单次 HTTP 请求超时秒数（自动钳制在 `5..=300`，默认 `30`）。
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
 }
@@ -278,13 +233,11 @@ impl Default for NetworkProxyConfig {
 }
 
 impl NetworkProxyConfig {
-    /// 返回钳制到 `5..=300` 秒的合法超时 [`Duration`]。
     #[must_use]
     pub fn clamped_timeout(&self) -> Duration {
         Duration::from_secs(self.timeout_secs.clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS))
     }
 
-    /// 返回合并了无条件本地回环绕过项的完整 `no_proxy` 规则串（逗号分隔）。
     #[must_use]
     pub fn effective_no_proxy_string(&self) -> String {
         let mut entries: Vec<String> = FORCED_LOOPBACK_NO_PROXY
@@ -300,7 +253,6 @@ impl NetworkProxyConfig {
         entries.join(",")
     }
 
-    /// 判断给定目标 URL 是否应绕过代理（包含无条件回环绕过与 `no_proxy` 规则匹配）。
     #[must_use]
     pub fn should_bypass_proxy(&self, url: &Url) -> bool {
         let Some(host) = url.host_str() else {
@@ -330,7 +282,6 @@ impl NetworkProxyConfig {
         false
     }
 
-    /// 构造脱敏副本（剥离手动代理密码，供导出与共享模板使用）。
     #[must_use]
     pub fn redacted_clone(&self) -> Self {
         Self {
@@ -341,7 +292,6 @@ impl NetworkProxyConfig {
         }
     }
 
-    /// 返回用于日志输出的安全脱敏摘要。
     #[must_use]
     pub fn redacted_summary(&self) -> String {
         match self.mode {
@@ -356,7 +306,6 @@ impl NetworkProxyConfig {
         }
     }
 
-    /// 校验配置合法性（在 `Manual` 模式下要求非空主机与非零端口）。
     pub fn validate(&self) -> UpdaterResult<()> {
         if self.mode == ProxyMode::Manual {
             let _ = self.manual.base_url()?;
@@ -365,7 +314,6 @@ impl NetworkProxyConfig {
     }
 }
 
-/// 判断主机名是否为本地回环地址。
 #[must_use]
 pub fn is_loopback_host(host: &str) -> bool {
     let lower = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
@@ -376,23 +324,16 @@ pub fn is_loopback_host(host: &str) -> bool {
         || lower.starts_with("127.")
 }
 
-/// 系统探测到的代理摘要（所有 URL 中的鉴权密码均已脱敏）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DetectedSystemProxy {
-    /// 探测到的 HTTPS 代理（脱敏）。
     pub https_proxy: Option<String>,
-    /// 探测到的 HTTP 代理（脱敏）。
     pub http_proxy: Option<String>,
-    /// 探测到的全局代理（如 `ALL_PROXY`，脱敏）。
     pub all_proxy: Option<String>,
-    /// 探测到的 `NO_PROXY` 原始列表。
     pub no_proxy: Option<String>,
-    /// 探测到的 PAC 自动配置脚本 URL（脱敏）。
     pub auto_config_url: Option<String>,
 }
 
 impl DetectedSystemProxy {
-    /// 是否探测到任意有效代理端点或 PAC 自动配置脚本。
     #[must_use]
     pub fn has_any_proxy(&self) -> bool {
         self.https_proxy.is_some()
@@ -402,20 +343,14 @@ impl DetectedSystemProxy {
     }
 }
 
-/// Windows WinINET 注册表代理原始键值快照（用于跨平台纯函数解析与离线单测）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WinInetProxySettings {
-    /// `ProxyEnable` 注册表 DWORD 值（非 0 表示启用手动代理）。
     pub proxy_enable: u32,
-    /// `ProxyServer` 注册表字符串值（支持单一 `host:port` 或分号分隔的 `http=...;https=...;socks=...`）。
     pub proxy_server: Option<String>,
-    /// `ProxyOverride` 注册表字符串值（分号分隔的绕过规则列表）。
     pub proxy_override: Option<String>,
-    /// `AutoConfigURL` 注册表字符串值（PAC 自动配置脚本地址）。
     pub auto_config_url: Option<String>,
 }
 
-/// 将任意代理 URL 中的明文密码脱敏为 `[REDACTED]`。
 #[must_use]
 pub fn redact_proxy_url(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -428,7 +363,6 @@ pub fn redact_proxy_url(raw: &str) -> String {
         }
         return parsed.to_string();
     }
-    // 兜底：若缺失协议前缀导致解析失败，避免直接泄露 `@` 之前的敏感凭据
     if let Some((_, right)) = trimmed.rsplit_once('@') {
         return format!("[REDACTED]@{right}");
     }
@@ -466,12 +400,6 @@ fn normalize_wininet_proxy_override(raw: &str) -> Option<String> {
     }
 }
 
-/// 将 Windows WinINET 注册表原始键值解析为脱敏后的 [`DetectedSystemProxy`]。
-///
-/// - 当 `proxy_enable == 0` 时忽略 `proxy_server` 与 `proxy_override`，但仍解析 `auto_config_url`；
-/// - `proxy_server` 同时支持单一端点（如 `127.0.0.1:7890`）与分协议映射
-///   （如 `http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:7892`）；
-/// - 所有代理与 PAC 地址均经 [`redact_proxy_url`] 脱敏，严禁泄露内嵌凭据。
 #[must_use]
 pub fn parse_wininet_proxy_settings(settings: &WinInetProxySettings) -> DetectedSystemProxy {
     let mut detected = DetectedSystemProxy {
@@ -517,7 +445,6 @@ pub fn parse_wininet_proxy_settings(settings: &WinInetProxySettings) -> Detected
                     detected.http_proxy = normalize_wininet_endpoint(addr, "http");
                 }
                 "https" => {
-                    // WinINET 中 `https=host:port` 默认表示用于 HTTPS 流量的 HTTP CONNECT 代理
                     detected.https_proxy = normalize_wininet_endpoint(addr, "http");
                 }
                 "socks" | "socks4" | "socks5" | "socks5h" => {
@@ -554,7 +481,6 @@ mod wininet_registry {
     const INTERNET_SETTINGS_SUBKEY: &str =
         r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
-    /// RAII 注册表句柄守卫，确保离开作用域时无条件调用 `RegCloseKey`。
     struct RegKeyGuard(HKEY);
 
     impl Drop for RegKeyGuard {
@@ -679,10 +605,6 @@ mod wininet_registry {
     }
 }
 
-/// 探测当前进程环境与操作系统中的系统代理设置并返回脱敏摘要。
-///
-/// 保持环境变量优先（`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY`）；
-/// 当环境变量未配置任何代理时，在 Windows 下回退读取 WinINET 注册表代理与 PAC 设置。
 #[must_use]
 pub fn detect_system_proxy() -> DetectedSystemProxy {
     let read_first = |keys: &[&str]| -> Option<String> {
@@ -727,7 +649,6 @@ pub fn detect_system_proxy() -> DetectedSystemProxy {
     env_detected
 }
 
-/// 将探测到的系统代理状态格式化为可读摘要。
 pub fn format_detected_system_proxy(detected: &DetectedSystemProxy) -> String {
     let mut parts = Vec::new();
     if let Some(ref p) = detected.https_proxy {
@@ -839,7 +760,6 @@ mod tests {
 
     #[test]
     fn wininet_parser_handles_single_proxy_per_protocol_map_and_redaction() {
-        // 1. 单一 host:port 映射同时覆盖 HTTP/HTTPS 并规范化分号分隔的 ProxyOverride
         let single = parse_wininet_proxy_settings(&WinInetProxySettings {
             proxy_enable: 1,
             proxy_server: Some(String::from("127.0.0.1:7890")),
@@ -858,7 +778,6 @@ mod tests {
             Some("localhost,127.0.0.1,*.corp.local,<local>")
         );
 
-        // 2. 分协议映射与密码脱敏
         let mapped = parse_wininet_proxy_settings(&WinInetProxySettings {
             proxy_enable: 1,
             proxy_server: Some(String::from(

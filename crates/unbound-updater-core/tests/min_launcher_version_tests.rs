@@ -81,7 +81,6 @@ fn pack_manifest_roundtrips_min_launcher_version_and_validates_semver() {
     let parsed = UpdateManifest::from_json(&json).expect("parse roundtrip");
     assert_eq!(parsed.min_launcher_version.as_deref(), Some("0.7.0"));
 
-    // canonical_signing_bytes must cover min_launcher_version
     let mut altered = parsed.clone();
     altered.min_launcher_version = Some(String::from("0.8.0"));
     assert_ne!(
@@ -89,7 +88,6 @@ fn pack_manifest_roundtrips_min_launcher_version_and_validates_semver() {
         altered.canonical_signing_bytes()
     );
 
-    // Invalid SemVer must be rejected
     let invalid_json = json.replace("\"0.7.0\"", "\"not-a-semver\"");
     assert!(UpdateManifest::from_json(&invalid_json).is_err());
 
@@ -162,7 +160,6 @@ fn external_updater_skip_installer_version_sync_preserves_game_version_and_arp()
     );
     assert!(updated_receipt.contains("unbound-launcher.exe"));
 
-    // Public helper with Some("0.2.0") updates receipt version
     let game_file = target_dir.join("game").join("survivor-demo.exe");
     let (synced, _) = sync_installer_receipt(&target_dir, Some("0.2.0"), &[game_file], &[]);
     assert!(synced);

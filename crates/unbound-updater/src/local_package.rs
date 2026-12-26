@@ -1,15 +1,3 @@
-//! 本地离线安装包（`.zip` / `.tar.gz` / `.tgz`）安全解包与分级校验引擎。
-//!
-//! 严守离线导入安全边界：
-//! - 仅接受 `.zip` 与 `.tar.gz`/`.tgz` 归档文件，拒绝目录或其他格式；
-//! - 流式计算归档整包 SHA-256（固定 64 KiB 缓冲，不整包读入内存），并在落盘前预检所有条目路径，
-//!   拦截路径穿越（zip-slip）、绝对路径、驱动器前缀及符号/硬链接，同时施加累计解压体积与文件数配额上限防 OOM；
-//! - 自动剥离单层顶层包装目录，强制排除 `.portable` 标记文件，并校验归档内存在预期主程序文件；
-//! - 支持三级校验策略（[`LocalPackageVerificationLevel`]）：
-//!   1. `SignedManifest`：归档含 `manifest.json` 且提供签名校验器时，强制验签与逐文件 SHA-256；
-//!   2. `HashVerified`：提供 `expected_sha256` 时，强制校验归档整包 SHA-256 一致；
-//!   3. `LocalUnverified`：纯离线无参考哈希时，通过结构安全校验后允许暂存并显式标记未校验远端哈希。
-
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
@@ -26,36 +14,26 @@ use unbound_updater_core::{
 use crate::error::{UpdaterError, UpdaterResult};
 use crate::handoff::{PORTABLE_MARKER_FILE_NAME, PendingUpdateHandoff};
 
-/// 本地离线安装包累计解压体积默认上限（512 MiB，与核心解压上限对齐）。
 pub const DEFAULT_MAX_LOCAL_PACKAGE_BYTES: usize = DEFAULT_MAX_OUTPUT_BYTES;
 
-/// 本地离线安装包最大常规文件条目配额上限，防止海量空文件归档触发 OOM。
 pub const DEFAULT_MAX_LOCAL_PACKAGE_FILES: usize = 4_096;
 
-/// 流式哈希与流式解压固定缓冲大小（64 KiB）。
 const STREAM_IO_BUFFER_BYTES: usize = 64 * 1024;
 
-/// ZIP Central Directory 元数据读取上限（16 MiB），防止伪造超大目录头触发 OOM。
 const MAX_ZIP_CENTRAL_DIRECTORY_BYTES: usize = 16 * 1024 * 1024;
 
-/// TAR 扩展元数据（GNU LongName / PAX）单条载荷上限（64 KiB）。
 const MAX_TAR_METADATA_BYTES: usize = 64 * 1024;
 
-/// 单文件 `Vec::with_capacity` 初始预分配封顶（64 KiB），防止伪造头部长度提前触发大块分配。
 const INITIAL_ENTRY_CAPACITY_CAP: usize = 64 * 1024;
 
-/// 本地离线安装包支持的归档格式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LocalPackageArchiveFormat {
-    /// `.zip` 归档格式（支持 Store 与 Deflate 压缩方式）。
     Zip,
-    /// `.tar.gz` 或 `.tgz` 归档格式。
     TarGz,
 }
 
 impl LocalPackageArchiveFormat {
-    /// 根据文件路径后缀识别支持的归档格式。
     pub fn detect_from_path(path: &Path) -> UpdaterResult<Self> {
         let lower = path
             .file_name()
@@ -75,38 +53,24 @@ impl LocalPackageArchiveFormat {
     }
 }
 
-/// 本地离线安装包的安全校验等级。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LocalPackageVerificationLevel {
-    /// 归档内含 `manifest.json`，已通过 Ed25519 签名校验与逐文件 SHA-256 校验。
     SignedManifest,
-    /// 已通过归档整包 SHA-256 校验（用户输入或远端参考哈希一致）。
     HashVerified,
-    /// 纯离线手动导入且无参考哈希（仅通过结构安全检查与主程序存在校验）。
     LocalUnverified,
 }
 
-/// 本地离线安装包暂存请求参数。
 #[derive(Clone)]
 pub struct LocalPackageStageRequest {
-    /// 本地归档文件路径（仅支持 `.zip`、`.tar.gz`、`.tgz`）。
     pub archive_path: PathBuf,
-    /// 归档内预期存在的主程序文件名（例如 `app.exe` 或 `my-app`）。
     pub expected_executable_name: String,
-    /// 可选目标版本号（归档含 `manifest.json` 时优先取清单版本号）。
     pub target_version: Option<String>,
-    /// 应用当前安装根目录（用于权限形态检测与最终替换目标目录）。
     pub app_dir: PathBuf,
-    /// 更新工作目录（保存 `staging/`、`pending-update.json` 与 `updater.log`）。
     pub updates_dir: PathBuf,
-    /// 外部更新器可执行文件路径。
     pub updater_binary: PathBuf,
-    /// 更新完成后重启的主程序路径。
     pub relaunch_exe: PathBuf,
-    /// 可选参考 SHA-256（用户输入或当前已检查到的远端 `full_package.sha256`）。
     pub expected_sha256: Option<String>,
-    /// 可选 Ed25519 清单签名校验器（归档内含 `manifest.json` 且提供该校验器时强制验签）。
     pub signature_verifier: Option<Arc<dyn ManifestSignatureVerifier + Send + Sync>>,
 }
 
@@ -124,32 +88,21 @@ impl std::fmt::Debug for LocalPackageStageRequest {
     }
 }
 
-/// 本地离线安装包暂存完成报告。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalPackageStageReport {
-    /// 最终确定的目标版本号。
     pub target_version: String,
-    /// 识别到的归档格式。
     pub archive_format: LocalPackageArchiveFormat,
-    /// 归档整包实际 SHA-256（小写十六进制）。
     pub archive_sha256: String,
-    /// 本次本地导入采用的安全校验等级。
     pub verification_level: LocalPackageVerificationLevel,
-    /// 若归档包含单层顶层包装目录并已自动剥离，记录被剥离的目录名。
     pub stripped_top_level_dir: Option<String>,
-    /// 已写入隔离暂存目录的相对路径列表（已排除 `.portable` 与字节未变更文件）。
     pub staged_paths: Vec<String>,
-    /// 与当前安装目录字节完全一致而跳过暂存的文件数。
     pub skipped_count: usize,
-    /// 隔离暂存目录路径。
     pub staging_dir: PathBuf,
-    /// 已原子落盘的延迟重启交接事务。
     pub handoff: PendingUpdateHandoff,
 }
 
 type RawArchiveEntry = (String, Vec<u8>, bool);
 
-/// 离线包解压资源配额（总解压字节、最大常规文件数、最大总条目头数）。
 #[derive(Debug, Clone, Copy)]
 struct LocalPackageLimits {
     max_total_bytes: usize,
@@ -174,7 +127,6 @@ impl LocalPackageLimits {
     }
 }
 
-/// 解包并通过安全校验的单条归档文件记录。
 #[derive(Debug, Clone)]
 pub(crate) struct ExtractedPackageFile {
     pub relative_path: String,
@@ -183,7 +135,6 @@ pub(crate) struct ExtractedPackageFile {
     pub executable: bool,
 }
 
-/// 归档预检与分级校验产出（尚未落盘至暂存目录）。
 pub(crate) struct VerifiedLocalPackage {
     pub archive_format: LocalPackageArchiveFormat,
     pub archive_sha256: String,
@@ -193,14 +144,12 @@ pub(crate) struct VerifiedLocalPackage {
     pub files: Vec<ExtractedPackageFile>,
 }
 
-/// 读取、安全解包并按三级策略校验本地离线安装包。
 pub(crate) fn inspect_and_verify_local_package(
     req: &LocalPackageStageRequest,
 ) -> UpdaterResult<VerifiedLocalPackage> {
     inspect_and_verify_local_package_with_limits(req, LocalPackageLimits::DEFAULT)
 }
 
-/// 带显式资源配额的本地离线安装包流式校验与解包实现。
 fn inspect_and_verify_local_package_with_limits(
     req: &LocalPackageStageRequest,
     limits: LocalPackageLimits,
@@ -221,10 +170,8 @@ fn inspect_and_verify_local_package_with_limits(
 
     let archive_format = LocalPackageArchiveFormat::detect_from_path(&req.archive_path)?;
     let mut archive_file = File::open(&req.archive_path)?;
-    // 流式计算整包 SHA-256，避免将百兆级离线归档一次性读入内存并重复拷贝填充缓冲
     let archive_sha256 = StreamingSha256::hash_reader(&mut archive_file)?;
 
-    // 若调用方提供了参考 SHA-256，先行强制比对整包哈希，失配时零解压直接失败
     let normalized_expected_sha = req
         .expected_sha256
         .as_deref()
@@ -241,7 +188,6 @@ fn inspect_and_verify_local_package_with_limits(
         }));
     }
 
-    // 在写盘前流式解析并校验所有条目路径（防 zip-slip / 符号链接 / 炸弹体积与文件数爆炸）
     let raw_entries = match archive_format {
         LocalPackageArchiveFormat::Zip => extract_zip_entries_from_file(&mut archive_file, limits)?,
         LocalPackageArchiveFormat::TarGz => {
@@ -255,10 +201,8 @@ fn inspect_and_verify_local_package_with_limits(
         )));
     }
 
-    // 自动剥离单层顶层包装目录
     let (stripped_top_level_dir, stripped_entries) = strip_single_top_level_dir(raw_entries);
 
-    // 强制排除 `.portable` 标记文件，并零额外拷贝计算单文件 SHA-256
     let mut files: Vec<ExtractedPackageFile> = Vec::with_capacity(stripped_entries.len());
     for (rel_path, bytes, executable) in stripped_entries {
         if is_portable_marker(&rel_path) {
@@ -276,7 +220,6 @@ fn inspect_and_verify_local_package_with_limits(
         });
     }
 
-    // 校验归档内存在预期主程序文件
     let has_expected_exe = files.iter().any(|entry| {
         entry.relative_path.eq_ignore_ascii_case(expected_exe)
             || Path::new(&entry.relative_path)
@@ -290,7 +233,6 @@ fn inspect_and_verify_local_package_with_limits(
         )));
     }
 
-    // 三级安全校验判定
     let manifest_entry = files
         .iter()
         .find(|f| f.relative_path.eq_ignore_ascii_case("manifest.json"));
@@ -307,7 +249,6 @@ fn inspect_and_verify_local_package_with_limits(
         manifest.validate()?;
         manifest.verify_signature(verifier.as_ref())?;
 
-        // 逐文件校验清单中声明的所有文件哈希
         let file_map: BTreeMap<&str, &ExtractedPackageFile> = files
             .iter()
             .map(|f| (f.relative_path.as_str(), f))
@@ -370,7 +311,6 @@ fn is_portable_marker(rel_path: &str) -> bool {
         .is_some_and(|name| name == PORTABLE_MARKER_FILE_NAME)
 }
 
-/// 严格校验并归一化归档内条目路径，拦截 `..`、绝对路径、驱动器前缀与 NUL 字符。
 fn sanitize_archive_entry_path(raw: &str) -> UpdaterResult<Option<String>> {
     if raw.contains('\0') {
         return Err(UpdaterError::CoreUpdate(UpdateError::UnsafePath(
@@ -406,7 +346,6 @@ fn sanitize_archive_entry_path(raw: &str) -> UpdaterResult<Option<String>> {
     Ok(Some(clean.to_string()))
 }
 
-/// 若所有文件均位于同一个单层顶层包装目录下，则剥离该顶层目录名。
 fn strip_single_top_level_dir(
     entries: Vec<RawArchiveEntry>,
 ) -> (Option<String>, Vec<RawArchiveEntry>) {
@@ -440,7 +379,6 @@ fn strip_single_top_level_dir(
     (Some(root_name), stripped)
 }
 
-/// 纯 Rust 流式 ZIP 归档解析器（基于文件 `Seek`，支持 Store=0 与 Deflate=8，防 zip-slip、符号链接与 OOM）。
 fn extract_zip_entries_from_file(
     archive_file: &mut File,
     limits: LocalPackageLimits,
@@ -456,7 +394,6 @@ fn extract_zip_entries_from_file(
         )));
     }
 
-    // 仅读取文件尾部最多 65535 + 22 字节定位 EOCD，避免整包读入内存
     let tail_len = archive_len.min(65_557) as usize;
     let tail_start = archive_len - tail_len as u64;
     archive_file.seek(SeekFrom::Start(tail_start))?;
@@ -567,7 +504,6 @@ fn extract_zip_entries_from_file(
                 )))
             })?;
 
-        // 拒绝 Unix 符号链接条目（S_IFLNK = 0o120000）
         let unix_mode = (external_attr >> 16) & 0o170_000;
         if unix_mode == 0o120_000 {
             return Err(UpdaterError::CoreUpdate(UpdateError::UnsafePath(
@@ -575,7 +511,6 @@ fn extract_zip_entries_from_file(
             )));
         }
 
-        // 目录条目仅做路径安全检查后跳过
         if raw_name.ends_with('/') || raw_name.ends_with('\\') {
             let _ = sanitize_archive_entry_path(raw_name)?;
             continue;
@@ -686,7 +621,6 @@ fn extract_zip_entries_from_file(
     Ok(out)
 }
 
-/// 纯 Rust 流式 `.tar.gz` / `.tgz` 归档解析器（边解压边解析 TAR 块，不整体缓存在内存中）。
 fn extract_tar_gz_entries_from_file(
     archive_file: &mut File,
     limits: LocalPackageLimits,
@@ -695,7 +629,6 @@ fn extract_tar_gz_entries_from_file(
     let buffered = BufReader::with_capacity(STREAM_IO_BUFFER_BYTES, archive_file);
     let gz = GzDecoder::new(buffered);
 
-    // 限制底层 TAR 解压流总字节数（有效文件载荷上限 + 条目头与对齐填充合理余量），防御空洞炸弹流
     let max_tar_stream_bytes = (limits.max_total_bytes as u64)
         .saturating_add((limits.max_total_entries as u64).saturating_mul(1024))
         .max(64 * 1024);
@@ -707,7 +640,6 @@ fn extract_tar_gz_entries_from_file(
     let mut pending_long_name: Option<String> = None;
 
     while let Some(header) = read_tar_header(&mut reader)? {
-        // 连续全零块标志 TAR 归档结束
         if header.iter().all(|&b| b == 0) {
             break;
         }
@@ -732,7 +664,6 @@ fn extract_tar_gz_entries_from_file(
         let padding = padded - size;
 
         match typeflag {
-            // GNU LongName
             b'L' => {
                 let meta_size = usize::try_from(size)
                     .ok()
@@ -758,7 +689,6 @@ fn extract_tar_gz_entries_from_file(
                     .trim_end_matches('\0');
                 pending_long_name = Some(raw.to_string());
             }
-            // PAX 扩展头（仅提取 `path=`）
             b'x' => {
                 let meta_size = usize::try_from(size)
                     .ok()
@@ -779,18 +709,15 @@ fn extract_tar_gz_entries_from_file(
                     pending_long_name = Some(pax_path);
                 }
             }
-            // 全局 PAX 头忽略并跳过载荷
             b'g' => {
                 discard_exact(&mut reader, padded)?;
             }
-            // 符号链接与硬链接一律拒绝
             b'1' | b'2' => {
                 let raw_name = pending_long_name
                     .take()
                     .unwrap_or_else(|| parse_tar_name(&header));
                 return Err(UpdaterError::CoreUpdate(UpdateError::UnsafePath(raw_name)));
             }
-            // 目录条目仅做路径安全校验
             b'5' => {
                 let raw_name = pending_long_name
                     .take()
@@ -798,7 +725,6 @@ fn extract_tar_gz_entries_from_file(
                 let _ = sanitize_archive_entry_path(&raw_name)?;
                 discard_exact(&mut reader, padded)?;
             }
-            // 普通文件
             b'0' | 0 => {
                 let raw_name = pending_long_name
                     .take()
@@ -843,7 +769,6 @@ fn extract_tar_gz_entries_from_file(
     Ok(out)
 }
 
-/// 带总读取字节上限的流包装器，用于限制流式解压总吞吐量。
 struct BoundedReader<R> {
     inner: R,
     read_bytes: u64,
@@ -875,7 +800,6 @@ impl<R: Read> Read for BoundedReader<R> {
     }
 }
 
-/// 从流中读取单个 512 字节 TAR 头块；遇到正常 EOF 返回 `Ok(None)`。
 fn read_tar_header<R: Read>(reader: &mut R) -> UpdaterResult<Option<[u8; 512]>> {
     let mut header = [0u8; 512];
     let mut filled = 0usize;
@@ -893,7 +817,6 @@ fn read_tar_header<R: Read>(reader: &mut R) -> UpdaterResult<Option<[u8; 512]>> 
     Ok(Some(header))
 }
 
-/// 从流中精确跳过 `bytes` 字节（用于 TAR 512 字节对齐填充或被忽略条目）。
 fn discard_exact<R: Read>(reader: &mut R, mut remaining: u64) -> UpdaterResult<()> {
     let mut scratch = [0u8; 8 * 1024];
     while remaining > 0 {
@@ -913,7 +836,6 @@ fn discard_exact<R: Read>(reader: &mut R, mut remaining: u64) -> UpdaterResult<(
     Ok(())
 }
 
-/// 从流中精确读取 `exact_bytes` 字节且不得超过 `max_bytes`，限制初始容量预分配以防伪造头触发 OOM。
 fn read_exact_bounded<R: Read>(
     reader: &mut R,
     exact_bytes: usize,
@@ -1026,7 +948,6 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> UpdaterResult<u32> {
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-/// 零额外整包拷贝的流式 FIPS 180-4 SHA-256 摘要器，用于降低大体积离线包内存峰值。
 struct StreamingSha256 {
     state: [u32; 8],
     block: [u8; 64],
@@ -1242,7 +1163,6 @@ mod tests {
                 0o100_644 << 16
             };
 
-            // Local File Header
             out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
             out.extend_from_slice(&20u16.to_le_bytes());
             out.extend_from_slice(&0u16.to_le_bytes());
@@ -1257,7 +1177,6 @@ mod tests {
             out.extend_from_slice(name_bytes);
             out.extend_from_slice(&payload);
 
-            // Central Directory Header
             central.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
             central.extend_from_slice(&0x031eu16.to_le_bytes());
             central.extend_from_slice(&20u16.to_le_bytes());
@@ -1282,7 +1201,6 @@ mod tests {
         let cd_size = central.len() as u32;
         out.extend_from_slice(&central);
 
-        // End of Central Directory
         out.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
@@ -1341,7 +1259,6 @@ mod tests {
             let expected = sha256_hex(&data);
             assert_eq!(StreamingSha256::digest_hex(&data), expected);
 
-            // 非对齐分块增量喂入
             let mut hasher = StreamingSha256::new();
             for chunk in data.chunks(17) {
                 hasher.update(chunk);
@@ -1354,7 +1271,6 @@ mod tests {
     fn zip_enforces_total_decompressed_bytes_and_file_count_quotas() {
         let dir = TestTempDir::new("zip-quota");
 
-        // 1. 超过解压总字节配额（含 Deflate 压缩炸弹场景）
         let big_payload = vec![b'A'; 4096];
         let zip_bytes = build_zip(&[
             ("pkg/app.exe", &big_payload, true, true),
@@ -1377,7 +1293,6 @@ mod tests {
             UpdaterError::CoreUpdate(UpdateError::Extract(_))
         ));
 
-        // 2. 超过文件数配额上限
         let many_bytes = build_zip(&[
             ("app.exe", b"bin", false, true),
             ("a.txt", b"1", false, false),
@@ -1399,7 +1314,6 @@ mod tests {
             UpdaterError::CoreUpdate(UpdateError::Extract(_))
         ));
 
-        // 恰好等于文件数与字节上限应通过
         let ok = inspect_and_verify_local_package_with_limits(
             &req_many,
             LocalPackageLimits::for_test(6, 4),
@@ -1412,7 +1326,6 @@ mod tests {
     fn tar_gz_enforces_streaming_quotas_and_rejects_symlink_or_hash_mismatch() {
         let dir = TestTempDir::new("targz-quota");
 
-        // 1. 超过解压总字节配额
         let payload = vec![b'Z'; 2048];
         let tgz_bytes = build_tar_gz(&[
             ("pkg/app.exe", &payload, b'0'),
@@ -1435,7 +1348,6 @@ mod tests {
             UpdaterError::CoreUpdate(UpdateError::Extract(_))
         ));
 
-        // 2. 超过文件数配额上限
         let many_tgz = build_tar_gz(&[
             ("app.exe", b"exe", b'0'),
             ("f1.txt", b"a", b'0'),
@@ -1456,7 +1368,6 @@ mod tests {
             UpdaterError::CoreUpdate(UpdateError::Extract(_))
         ));
 
-        // 3. 流式哈希失配应在解压前立刻拒绝（即便文件本身不是有效压缩包）
         let corrupt_path = dir.path.join("corrupt.tar.gz");
         fs::write(&corrupt_path, b"not-a-valid-gzip-stream").expect("write corrupt");
         let mut req_bad_hash = base_request(&dir.path, corrupt_path);

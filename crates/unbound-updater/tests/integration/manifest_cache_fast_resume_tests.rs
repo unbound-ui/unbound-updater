@@ -1,5 +1,3 @@
-//! 已验签清单内存缓存与恢复下载快速路径集成测试（零外网依赖）。
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -371,7 +369,6 @@ fn pause_then_resume_hits_cache_and_skips_discovery_and_checking() {
 
     let req = make_request(&dir, "org/repo", "1.0.0", "linux-x64", None, None);
 
-    // 首次下载走完整发现并写入缓存，随后在资产下载时触发暂停
     let first = coord_arc.stage_incremental_update(&fetcher, &req, None);
     assert!(matches!(first, Err(UpdaterError::Paused)));
     assert_eq!(fetcher.discovery_calls.load(Ordering::SeqCst), 1);
@@ -379,7 +376,6 @@ fn pause_then_resume_hits_cache_and_skips_discovery_and_checking() {
     assert!(matches!(coord_arc.phase(), CoordinatorPhase::Paused { .. }));
     drain_phases(&phases);
 
-    // 恢复下载不再触发暂停，应直接命中缓存并跳过发现与 Checking
     fetcher.pause_on_asset = None;
     let report = coord_arc
         .stage_incremental_update(&fetcher, &req, None)
@@ -420,7 +416,6 @@ fn fixed_ttl_expires_without_sliding_on_hit() {
         .expect("initial check");
     assert_eq!(fetcher.discovery_calls.load(Ordering::SeqCst), 1);
 
-    // 45ms 时命中缓存，不应延长固定 TTL
     thread::sleep(Duration::from_millis(45));
     drain_phases(&phases);
     coord
@@ -429,7 +424,6 @@ fn fixed_ttl_expires_without_sliding_on_hit() {
     assert_eq!(fetcher.discovery_calls.load(Ordering::SeqCst), 1);
     assert!(!drain_phases(&phases).contains(&UpdateProgressPhase::Checking));
 
-    // 再过 55ms（总计 ~100ms > 80ms），即便中间命中过也必须过期
     thread::sleep(Duration::from_millis(55));
     drain_phases(&phases);
     coord
@@ -493,7 +487,6 @@ fn capacity_limit_evicts_oldest_entry() {
 
     let (coord, _) = make_recording_coordinator();
 
-    // 插入 9 条不同仓库上下文，第 0 条应按 verified_at 最旧被淘汰
     let reqs: Vec<IncrementalUpdateRequest> = (0..9)
         .map(|i| {
             make_request(
@@ -514,13 +507,11 @@ fn capacity_limit_evicts_oldest_entry() {
     }
     assert_eq!(fetcher.discovery_calls.load(Ordering::SeqCst), 9);
 
-    // 第 8 条仍在缓存中 -> 命中，发现计数不变
     coord
         .stage_incremental_update(&fetcher, &reqs[8], None)
         .expect("newest entry hits cache");
     assert_eq!(fetcher.discovery_calls.load(Ordering::SeqCst), 9);
 
-    // 第 0 条已被淘汰 -> 未命中，触发重新发现
     coord
         .stage_incremental_update(&fetcher, &reqs[0], None)
         .expect("oldest entry evicted and rediscovers");
@@ -568,7 +559,6 @@ fn verifier_identity_switch_invalidates_cache_hit() {
         .expect("check with v1");
     assert_eq!(fetcher.discovery_calls.load(Ordering::SeqCst), 1);
 
-    // 即使公钥字节相同，不同 Arc 实例必须 miss（Arc::ptr_eq）
     coord
         .stage_incremental_update(&fetcher, &req_v2, None)
         .expect("stage with distinct verifier arc");
@@ -643,7 +633,6 @@ fn cache_hit_asset_404_falls_back_once_to_full_discovery() {
     assert_eq!(fetcher.discovery_calls.load(Ordering::SeqCst), 1);
     drain_phases(&phases);
 
-    // 远端版本升级到 v2.1.0 且旧资产已 404：命中缓存 -> 资产 404 -> 失效并切回 Checking -> 单次回退成功
     fetcher.set_default_discovery(Some(discovered_release(
         "2.1.0",
         "https://example.invalid/v2.1.0",
@@ -707,7 +696,6 @@ fn security_error_is_fail_closed_and_invalidates_cache() {
         &asset_bytes,
         Some(&signing_key),
     );
-    // 构造未签名的伪造清单触发验签失败
     let tampered_manifest =
         build_manifest_json("2.0.0", "linux-x64", asset_url, &asset_bytes, None);
 
@@ -737,20 +725,17 @@ fn security_error_is_fail_closed_and_invalidates_cache() {
         Some(fallback),
     );
 
-    // 首次检查写入合法缓存
     coord
         .check_incremental_update(&fetcher, &req, None)
         .expect("initial valid check");
     assert_eq!(fetcher.discovery_calls.load(Ordering::SeqCst), 1);
 
-    // 第二次检查遭遇验签失败：必须 Fail-Closed 且失效同键缓存
     let err = coord
         .check_incremental_update(&fetcher, &req, None)
         .expect_err("tampered manifest must fail closed");
     assert!(err.is_security_or_integrity_error());
     assert_eq!(fetcher.discovery_calls.load(Ordering::SeqCst), 2);
 
-    // 随后发起暂存：缓存已失效，必须重新发现并拉取清单，绝不能命中旧缓存或回退整包
     fetcher.push_discovery_result(Err(UpdaterError::http_status("forbidden", 403)));
     let stage_err = coord
         .stage_incremental_update(&fetcher, &req, None)

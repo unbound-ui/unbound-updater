@@ -1,12 +1,3 @@
-//! 增量更新清单协议（`UpdateManifest` v1）、增量更新规划器（[`UpdatePlan`]）、
-//! 端到端增量应用执行器与发布打包器。
-//!
-//! 本模块保持零第三方依赖，提供：
-//! - Schema v1 JSON 序列化、反序列化、安全相对路径校验与可选 Ed25519 验签抽象；
-//! - 基于本地文件 SHA-256 的确定性增量规划（`Skip` / `ApplyDelta` / `DownloadFull` / `Remove`）与收益统计；
-//! - 支持差分失败单文件无缝回退完整包的事务性原子更新执行器；
-//! - 供 CLI 与 CI 发布流水线复用的 `pack_manifest` 打包与 `verify_manifest_assets` 校验实现。
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
@@ -26,142 +17,89 @@ use crate::layout::{FileReplacement, apply_file_transaction};
 use crate::source::ReleaseSource;
 use crate::version::SemVer;
 
-/// 当前支持的增量更新清单 Schema 版本号。
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 
-/// 单个增量更新清单 JSON 原文体积上限（16 MiB，防超大恶意清单触发解析 OOM）。
 pub const MAX_MANIFEST_JSON_BYTES: usize = 16 * 1024 * 1024;
 
-/// 单个增量更新清单允许包含的最大文件条目数（同时约束 `files`、`removed_files` 与 `components`）。
 pub const MAX_MANIFEST_FILES: usize = 16_384;
 
-/// 单个目标文件允许关联的最大差分补丁数量（覆盖滑动窗口历史版本）。
 pub const MAX_DELTAS_PER_FILE: usize = 64;
 
-/// 单个清单允许携带的发布说明最大字节数（64 KiB，防恶意超大文本）。
 pub const MAX_RELEASE_NOTES_BYTES: usize = 64 * 1024;
 
 static DELTA_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// 全量兜底包元信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FullPackage {
-    /// 全量包下载地址。
     pub url: String,
-    /// 全量包小写十六进制 SHA-256 摘要。
     pub sha256: String,
-    /// 全量包字节大小。
     pub size: u64,
-    /// 归档/压缩格式（如 `tar.gz`、`zip`、`none`）。
     pub compression: String,
 }
 
-/// 逻辑组件策略声明。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComponentSpec {
-    /// 组件标识符（通常对应顶层目录名或逻辑分组名）。
     pub id: String,
-    /// 是否启用跨版本不可变 URL 复用策略。
     pub immutable: bool,
 }
 
-/// 目标版本中的单个文件条目。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestFile {
-    /// 相对应用根目录的规范化 POSIX 路径（以 `/` 分隔）。
     pub path: String,
-    /// 还原后目标文件的完整 SHA-256 小写十六进制摘要。
     pub sha256: String,
-    /// 还原后目标文件的字节大小。
     pub size: u64,
-    /// 在类 Unix 平台上是否需要可执行权限位。
     pub executable: bool,
-    /// 所属逻辑组件 ID。
     pub component: String,
-    /// 完整单文件归档下载 URL（不可变组件可复用历史 Release URL）。
     pub archive_url: String,
-    /// 下载归档的 SHA-256 小写十六进制摘要。
     pub archive_sha256: String,
-    /// 下载归档的字节大小。
     pub archive_size: u64,
-    /// 单文件归档压缩方式（如 `none`、`lz`）。
     pub compression: String,
 }
 
-/// 针对单个目标文件的二进制差分补丁条目。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeltaPatch {
-    /// 目标文件相对路径（必须与 `files` 中某条目精确对应）。
     pub target_path: String,
-    /// 基线来源版本号。
     pub from_version: String,
-    /// 基线文件的 SHA-256 小写十六进制摘要。
     pub from_sha256: String,
-    /// 补丁还原后的预期目标文件 SHA-256。
     pub target_sha256: String,
-    /// 差分算法标识（默认 `pengj-delta-v1`）。
     pub algorithm: String,
-    /// 差分补丁文件下载 URL。
     pub patch_url: String,
-    /// 差分补丁文件 SHA-256 小写十六进制摘要。
     pub patch_sha256: String,
-    /// 差分补丁文件字节大小。
     pub patch_size: u64,
 }
 
-/// 增量更新清单协议（Schema v1）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateManifest {
-    /// 清单协议版本，固定为 [`MANIFEST_SCHEMA_VERSION`]（`1`）。
     pub schema_version: u32,
-    /// 目标语义化版本号（如 `1.2.0`）。
     pub version: String,
-    /// 发布通道（如 `stable`、`beta`）。
     pub channel: String,
-    /// 目标平台标识（如 `linux-x64`、`windows-x64`）。
     pub platform: String,
-    /// RFC 3339 发布时间戳。
     pub published_at: String,
-    /// 可选全量兜底包元信息。
     pub full_package: Option<FullPackage>,
-    /// 可选逻辑组件策略声明列表。
     pub components: Vec<ComponentSpec>,
-    /// 目标版本完整文件清单。
     pub files: Vec<ManifestFile>,
-    /// 滑动窗口二进制差分补丁列表。
     pub deltas: Vec<DeltaPatch>,
-    /// 相对历史版本已废弃、需要在更新时事务性删除的文件相对路径列表。
     pub removed_files: Vec<String>,
-    /// 可选最低兼容启动器语义化版本号（双轨更新兼容门禁，缺省为 `None`）。
     pub min_launcher_version: Option<String>,
-    /// 可选版本发布说明（Markdown 或纯文本，供启动器展示更新日志）。
     pub release_notes: Option<String>,
-    /// 可选 Ed25519 十六进制签名（128 位十六进制字符串，对应 64 字节签名）。
     pub signature_ed25519_hex: Option<String>,
 }
 
-/// 可选 Ed25519 清单签名校验抽象接缝。
-///
-/// 消费方可在不给核心库引入加密重依赖的前提下，按需注入外部 Ed25519 验签实现。
 pub trait ManifestSignatureVerifier {
-    /// 校验规范化清单字节载荷与十六进制 Ed25519 签名是否匹配。
     fn verify(&self, canonical_payload: &[u8], signature_hex: &str) -> UpdateResult<()>;
 }
 
 impl UpdateManifest {
-    /// 序列化为确定性、2 空格缩进的 JSON 文本。
     #[must_use]
     pub fn to_json_pretty(&self) -> String {
         self.to_json_value(true).to_pretty_string()
     }
 
-    /// 构造用于签名与验签的确定性紧凑字节载荷（自动剥离 `signature_ed25519_hex` 字段）。
     #[must_use]
     pub fn canonical_signing_bytes(&self) -> Vec<u8> {
         self.to_json_value(false).to_compact_string().into_bytes()
     }
 
-    /// 解析 JSON 文本为 [`UpdateManifest`] 并执行严格结构与路径安全校验。
     pub fn from_json(raw: &str) -> UpdateResult<Self> {
         if raw.len() > MAX_MANIFEST_JSON_BYTES {
             return Err(UpdateError::InvalidManifest(format!(
@@ -322,7 +260,6 @@ impl UpdateManifest {
         Ok(manifest)
     }
 
-    /// 校验清单协议版本、语义化版本、哈希格式、相对路径安全及交叉引用一致性。
     pub fn validate(&self) -> UpdateResult<()> {
         if self.schema_version != MANIFEST_SCHEMA_VERSION {
             return Err(UpdateError::InvalidManifest(format!(
@@ -492,7 +429,6 @@ impl UpdateManifest {
         Ok(())
     }
 
-    /// 使用外部验签器校验清单中的 `signature_ed25519_hex` 字段。
     pub fn verify_signature(&self, verifier: &dyn ManifestSignatureVerifier) -> UpdateResult<()> {
         let Some(sig) = &self.signature_ed25519_hex else {
             return Err(UpdateError::Signature(String::from(
@@ -672,80 +608,49 @@ impl UpdateManifest {
     }
 }
 
-/// 针对单个文件的确定性增量更新动作。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanAction {
-    /// 本地文件存在且 SHA-256 与目标一致，免下载。
     Skip {
-        /// 相对路径。
         path: String,
-        /// 已命中的 SHA-256 摘要。
         sha256: String,
-        /// 文件大小（字节）。
         size: u64,
     },
-    /// 本地文件命中某条差分补丁基线，优先下载差分补丁并在失败时无缝回退至 `fallback_full`。
     ApplyDelta {
-        /// 相对路径。
         path: String,
-        /// 命中的二进制差分补丁条目。
         delta: DeltaPatch,
-        /// 差分失败时的单文件完整归档回退元信息。
         fallback_full: ManifestFile,
     },
-    /// 本地缺失或无匹配差分补丁，下载该文件的完整单文件归档。
     DownloadFull {
-        /// 目标文件完整元信息。
         file: ManifestFile,
     },
-    /// 存在于 `removed_files` 且本地存在，将在原子事务中删除。
     Remove {
-        /// 待删除文件的相对路径。
         path: String,
     },
 }
 
-/// 增量更新计划的字节与数量统计摘要。
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlanSummary {
-    /// 目标版本清单中的总文件数。
     pub total_files: usize,
-    /// 免下载跳过的文件数。
     pub skip_count: usize,
-    /// 计划采用差分补丁更新的文件数。
     pub delta_count: usize,
-    /// 计划下载完整单文件归档的文件数。
     pub download_full_count: usize,
-    /// 计划删除的废弃文件数。
     pub remove_count: usize,
-    /// 本次预计需要下载的总字节数（差分补丁 + 完整单文件归档）。
     pub download_bytes: u64,
-    /// 因本地哈希命中而跳过下载的归档字节数。
     pub skipped_bytes: u64,
-    /// 若不做增量复用与差分，全量下载全部单文件归档所需的总字节数。
     pub full_equivalent_bytes: u64,
-    /// 本次增量策略节省的下载字节数。
     pub saved_bytes: u64,
-    /// 下载流量节省比例（`0.0..=1.0`）。
     pub savings_ratio: f64,
 }
 
-/// 给定本地应用目录与远端清单后生成的确定性更新计划。
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpdatePlan {
-    /// 目标版本号。
     pub target_version: String,
-    /// 目标发布通道。
     pub channel: String,
-    /// 目标平台标识。
     pub platform: String,
-    /// 逐文件动作列表。
     pub actions: Vec<PlanAction>,
-    /// 统计摘要。
     pub summary: PlanSummary,
 }
 
-/// 扫描本地应用目录 `app_dir` 与远端 [`UpdateManifest`]，生成确定性增量 [`UpdatePlan`]。
 pub fn plan_update(
     app_dir: &Path,
     manifest: &UpdateManifest,
@@ -757,7 +662,6 @@ pub fn plan_update(
         .and_then(|v| SemVer::parse(v).ok())
         .map(|v| v.to_version_string());
 
-    // 预构建按目标路径分组的差分补丁索引，消除规划阶段 O(files * deltas) 二次扫描
     let mut deltas_by_path: BTreeMap<&str, Vec<&DeltaPatch>> = BTreeMap::new();
     for delta in &manifest.deltas {
         deltas_by_path
@@ -794,7 +698,6 @@ pub fn plan_update(
                 continue;
             }
 
-            // 按基线 SHA-256 精确匹配候选补丁；多条命中时优先匹配当前版本号，其次选体积最小者
             let matched_delta = deltas_by_path
                 .get(file.path.as_str())
                 .into_iter()
@@ -877,27 +780,17 @@ pub fn plan_update(
     })
 }
 
-/// 端到端增量更新执行结果报告。
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeltaApplyReport {
-    /// 已落盘的目标版本号。
     pub target_version: String,
-    /// 免下载跳过的文件相对路径列表。
     pub skipped_paths: Vec<String>,
-    /// 成功通过二进制差分还原的文件相对路径列表。
     pub delta_applied_paths: Vec<String>,
-    /// 直接下载完整单文件归档的文件相对路径列表。
     pub full_downloaded_paths: Vec<String>,
-    /// 差分失败后自动回退至完整单文件归档并成功落盘的文件相对路径列表。
     pub fallback_to_full_paths: Vec<String>,
-    /// 本次事务性删除的废弃文件相对路径列表。
     pub removed_paths: Vec<String>,
-    /// 执行前的增量规划摘要。
     pub summary: PlanSummary,
 }
 
-/// 按 [`UpdateManifest`] 执行完整的增量更新：
-/// 规划 -> 下载校验 -> staging 还原（差分失败自动单文件回退完整包）-> 完整 SHA-256 核验 -> 原子事务替换与删除。
 pub fn apply_manifest_update<S: ReleaseSource>(
     source: &S,
     app_dir: &Path,
@@ -955,7 +848,6 @@ fn execute_staged_plan<S: ReleaseSource>(
                         bytes
                     }
                     Err(_) => {
-                        // 差分下载、哈希校验或还原任一步失败均自动单文件回退至完整归档
                         let bytes = download_and_verify_full_file(source, fallback_full)?;
                         fallback_to_full_paths.push(path.clone());
                         bytes
@@ -1006,7 +898,6 @@ fn execute_staged_plan<S: ReleaseSource>(
     })
 }
 
-/// 以不跟随符号链接且严格受限于 `max_bytes` 的方式读取本地普通文件，防止符号链接劫持与 OOM。
 fn read_regular_file_bounded(path: &Path, max_bytes: usize, label: &str) -> UpdateResult<Vec<u8>> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -1080,42 +971,24 @@ fn download_and_verify_full_file<S: ReleaseSource>(
     Ok(raw_bytes)
 }
 
-/// 增量发布打包选项（供 `pack-manifest` CLI 子命令与 Rust 调用方共用）。
 #[derive(Debug, Clone)]
 pub struct PackManifestOptions {
-    /// 打包后的应用根目录。
     pub root_dir: PathBuf,
-    /// 目标语义化版本号。
     pub version: String,
-    /// 发布通道（如 `stable`）。
     pub channel: String,
-    /// 目标平台标识（如 `linux-x64`）。
     pub platform: String,
-    /// 新发布资产的基础下载 URL（不含末尾斜杠）。
     pub asset_base_url: String,
-    /// 可选 RFC 3339 发布时间戳（为空时使用当前 UTC 时间）。
     pub published_at: Option<String>,
-    /// 不可变组件 ID 或精确相对路径列表（命中历史清单同 SHA-256 时复用历史 URL）。
     pub immutable_components: Vec<String>,
-    /// 指定参与二进制差分生成的目标相对路径或组件名（为空时默认对所有变更的非不可变文件生成差分）。
     pub delta_targets: Vec<String>,
-    /// 历史版本 `update-manifest.json` 路径列表（建议按从新到旧或任意顺序传入，内部按 SemVer 降序排序）。
     pub prev_manifests: Vec<PathBuf>,
-    /// 历史版本基线应用根目录列表（用于按基线 SHA-256 定位旧文件字节并生成差分补丁）。
     pub prev_dirs: Vec<PathBuf>,
-    /// 差分补丁体积收益阈值（默认 `0.70`）。
     pub patch_threshold: f64,
-    /// 单文件归档压缩模式（`none` 或 `lz`，默认 `none`）。
     pub compression: String,
-    /// 可选全量兜底包元信息。
     pub full_package: Option<FullPackage>,
-    /// 可选最低兼容启动器语义化版本号（写入 `UpdateManifest.min_launcher_version`）。
     pub min_launcher_version: Option<String>,
-    /// 可选版本发布说明（写入 `UpdateManifest.release_notes`）。
     pub release_notes: Option<String>,
-    /// 生成的单文件归档与差分补丁输出目录。
     pub out_dir: PathBuf,
-    /// 生成的 `update-manifest.json` 输出路径。
     pub out_manifest: PathBuf,
 }
 
@@ -1143,33 +1016,23 @@ impl Default for PackManifestOptions {
     }
 }
 
-/// 增量发布打包执行汇总。
 #[derive(Debug, Clone)]
 pub struct PackManifestReport {
-    /// 生成并通过校验的清单对象。
     pub manifest: UpdateManifest,
-    /// 清单输出路径。
     pub manifest_path: PathBuf,
-    /// 跨版本复用的不可变文件数量（未重复输出资产）。
     pub reused_files: usize,
-    /// 本次新产出的单文件归档数量。
     pub emitted_files: usize,
-    /// 本次成功产出的二进制差分补丁数量。
     pub emitted_deltas: usize,
-    /// 因超过收益阈值而自动省略的差分补丁数量。
     pub omitted_deltas: usize,
-    /// 相对最近历史清单检测出的废弃文件数量。
     pub removed_files: usize,
 }
 
-/// `pack_manifest` 支持的单文件压缩模式（提前解析以消除运行时分支兜底）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PackCompression {
     None,
     Lz,
 }
 
-/// 扫描应用目录并结合历史清单/基线目录生成增量清单、单文件资产与滑动窗口差分补丁。
 pub fn pack_manifest(opts: &PackManifestOptions) -> UpdateResult<PackManifestReport> {
     SemVer::parse(&opts.version)?;
     if !opts.root_dir.is_dir() {
@@ -1200,7 +1063,6 @@ pub fn pack_manifest(opts: &PackManifestOptions) -> UpdateResult<PackManifestRep
         fs::create_dir_all(parent)?;
     }
 
-    // 1. 加载并按语义化版本降序排列全部历史清单（拒绝软链并强制体积上限）
     let mut prev_manifests = Vec::with_capacity(opts.prev_manifests.len());
     for path in &opts.prev_manifests {
         let raw_bytes =
@@ -1220,7 +1082,6 @@ pub fn pack_manifest(opts: &PackManifestOptions) -> UpdateResult<PackManifestRep
         vb.cmp(&va)
     });
 
-    // 构建不可变文件复用索引：按相对路径分桶，热路径查询零 String 克隆
     let mut reusable_by_path: BTreeMap<&str, Vec<&ManifestFile>> = BTreeMap::new();
     for hist in &prev_manifests {
         for f in &hist.files {
@@ -1228,7 +1089,6 @@ pub fn pack_manifest(opts: &PackManifestOptions) -> UpdateResult<PackManifestRep
         }
     }
 
-    // 构建历史基线文件内容索引：按相对路径分桶，热路径查询零 String 克隆
     let mut prev_file_index: BTreeMap<String, Vec<(String, PathBuf)>> = BTreeMap::new();
     for dir in &opts.prev_dirs {
         if !dir.is_dir() {
@@ -1251,7 +1111,6 @@ pub fn pack_manifest(opts: &PackManifestOptions) -> UpdateResult<PackManifestRep
     let delta_target_set: BTreeSet<&str> = opts.delta_targets.iter().map(String::as_str).collect();
     let base_url = opts.asset_base_url.trim_end_matches('/');
 
-    // 2. 扫描目标根目录并产出文件条目与组件声明
     let current_files = collect_files_sorted(&opts.root_dir)?;
     let mut current_paths = BTreeSet::new();
     let mut component_ids = BTreeSet::new();
@@ -1299,7 +1158,6 @@ pub fn pack_manifest(opts: &PackManifestOptions) -> UpdateResult<PackManifestRep
                     true,
                 )
             } else {
-                // `none` 压缩模式直接复用原始字节与已计算摘要，消除整文件克隆与二次 SHA-256 计算
                 let (archive_sha, archive_sz) = match pack_compression {
                     PackCompression::None => {
                         let asset_name = make_file_asset_name(rel_path, &sha256, &opts.compression);
@@ -1339,7 +1197,6 @@ pub fn pack_manifest(opts: &PackManifestOptions) -> UpdateResult<PackManifestRep
             compression,
         });
 
-        // 3. 按滑动窗口历史清单与基线目录为符合条件的变更文件生成差分补丁
         let delta_eligible = if delta_target_set.is_empty() {
             !reused && !is_immutable
         } else {
@@ -1398,7 +1255,6 @@ pub fn pack_manifest(opts: &PackManifestOptions) -> UpdateResult<PackManifestRep
         }
     }
 
-    // 4. 自动检测相对最近历史清单已废弃的文件列表
     let mut removed_files = Vec::new();
     if let Some(latest_prev) = prev_manifests.first() {
         for prev_file in &latest_prev.files {
@@ -1455,9 +1311,6 @@ pub fn pack_manifest(opts: &PackManifestOptions) -> UpdateResult<PackManifestRep
     })
 }
 
-/// 校验清单及 `assets_dir` 中存在的对应资产文件的大小与 SHA-256 完整性，返回成功校验的资产数量。
-///
-/// 采用 O(1) 固定内存流式哈希并严格拒绝符号链接资产与越界文件名。
 pub fn verify_manifest_assets(manifest: &UpdateManifest, assets_dir: &Path) -> UpdateResult<usize> {
     manifest.validate()?;
     let mut verified = 0usize;
@@ -1495,7 +1348,6 @@ pub fn verify_manifest_assets(manifest: &UpdateManifest, assets_dir: &Path) -> U
     Ok(verified)
 }
 
-/// 以流式零整文件分配方式校验单个资产文件（若不存在返回 `Ok(false)`；若为符号链接直接拒绝）。
 fn verify_single_asset_streaming(
     candidate: &Path,
     asset_name: &str,
@@ -1694,7 +1546,6 @@ fn extract_url_basename(url: &str) -> Option<&str> {
     }
 }
 
-/// 使用标准库 `SystemTime` 生成零依赖 RFC 3339 UTC 时间戳（Howard Hinnant 历法转换算法）。
 #[must_use]
 pub fn current_utc_rfc3339() -> String {
     let secs = SystemTime::now()
@@ -1776,7 +1627,6 @@ mod tests {
 
     #[test]
     fn from_json_rejects_excessive_files_array_before_entry_deserialization() {
-        // 构造体积远低于 16 MiB 但 files 条目数超出 MAX_MANIFEST_FILES 的恶意清单 JSON
         let mut json = String::from(
             r#"{"schema_version":1,"version":"1.0.0","channel":"stable","platform":"linux-x64","published_at":"2026-12-24T00:00:00Z","files":["#,
         );
@@ -1810,7 +1660,6 @@ mod tests {
 
     #[test]
     fn validate_enforces_max_manifest_files_removed_files_and_components() {
-        // 1. 恰好等于上限的文件条目数应校验通过
         let exact_files: Vec<ManifestFile> = (0..MAX_MANIFEST_FILES)
             .map(|i| sample_file(&format!("assets/file-{i}.bin")))
             .collect();
@@ -1819,7 +1668,6 @@ mod tests {
             .validate()
             .expect("manifest at exact MAX_MANIFEST_FILES limit must pass");
 
-        // 2. 超出 MAX_MANIFEST_FILES 的 files 必须被拒绝
         let mut too_many_files = valid_manifest;
         too_many_files
             .files
@@ -1832,7 +1680,6 @@ mod tests {
             "unexpected error: {err:?}"
         );
 
-        // 3. 超出 MAX_MANIFEST_FILES 的 removed_files 必须被拒绝
         let mut too_many_removed = sample_manifest(vec![sample_file("app/main.bin")], Vec::new());
         too_many_removed.removed_files = (0..=MAX_MANIFEST_FILES)
             .map(|i| format!("legacy/old-{i}.bin"))
@@ -1845,7 +1692,6 @@ mod tests {
             "unexpected error: {err:?}"
         );
 
-        // 4. 超出 MAX_MANIFEST_FILES 的 components 必须被拒绝
         let mut too_many_components =
             sample_manifest(vec![sample_file("app/main.bin")], Vec::new());
         too_many_components.components = (0..=MAX_MANIFEST_FILES)
@@ -1865,7 +1711,6 @@ mod tests {
 
     #[test]
     fn validate_and_from_json_enforce_max_deltas_per_file() {
-        // 1. 单文件恰好包含 MAX_DELTAS_PER_FILE 条差分补丁应可通过校验与 JSON 往返
         let exact_deltas: Vec<DeltaPatch> = (0..MAX_DELTAS_PER_FILE)
             .map(|i| sample_delta("bin/app", i))
             .collect();
@@ -1877,7 +1722,6 @@ mod tests {
             .expect("from_json at exact MAX_DELTAS_PER_FILE must pass");
         assert_eq!(reparsed.deltas.len(), MAX_DELTAS_PER_FILE);
 
-        // 2. 单文件包含 MAX_DELTAS_PER_FILE + 1 条差分补丁：validate 与 from_json 均须拒绝
         let mut single_file_overflow = valid_manifest;
         single_file_overflow
             .deltas
@@ -1896,8 +1740,6 @@ mod tests {
             "unexpected error: {err:?}"
         );
 
-        // 3. 多文件偏斜场景：总 deltas 数低于总配额（65 <= 128），但单文件超过 MAX_DELTAS_PER_FILE，
-        // 必须由单文件计数上限精准拦截
         let skewed_deltas: Vec<DeltaPatch> = (0..=MAX_DELTAS_PER_FILE)
             .map(|i| sample_delta("bin/app", i))
             .collect();
@@ -1987,7 +1829,6 @@ mod tests {
 
         assert_eq!(verify_manifest_assets(&manifest, &root).unwrap(), 1);
 
-        // 将资产替换为符号链接后必须被拒绝
         let outside = root.join("outside.bin");
         fs::write(&outside, payload).unwrap();
         fs::remove_file(&asset_path).unwrap();

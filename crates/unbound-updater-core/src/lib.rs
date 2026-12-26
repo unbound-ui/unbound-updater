@@ -1,31 +1,3 @@
-//! # unbound-updater-core
-//!
-//! 零重型依赖的跨平台 Rust 自更新核心引擎。
-//!
-//! 本 crate 仅依赖 Rust 标准库（`std`），内置 FIPS 180-4 SHA-256 计算与 `SHA256SUMS.txt` 校验、
-//! 语义化版本比较与发布通道过滤、四种统一安装布局原子替换与失败自动回滚能力，
-//! 组件级增量更新清单协议（Schema v1）、确定性更新规划器、纯 Rust 二进制差分引擎
-//! （`pengj-delta-v1`）、独立备份目录原子文件事务替换器与通用外部更新器执行体（[`external_updater`]），
-//! 并通过 [`ReleaseSource`]、[`ArchiveExtractor`] 与 [`ExternalUpdaterRuntime`] trait 接缝支持 100% 离线确定性测试。
-//!
-//! ## 离线快速示例
-//!
-//! ```rust
-//! use unbound_updater_core::{
-//!     MemoryArchiveExtractor, MemoryReleaseSource, ReleaseMetadata, UpdaterEngine, VersionPolicy,
-//! };
-//!
-//! let release = ReleaseMetadata::github("unbound-ui/unbound-updater", "v0.2.0", false).unwrap();
-//! let source = MemoryReleaseSource::new().with_release(release);
-//! let engine = UpdaterEngine::new(source, MemoryArchiveExtractor::new());
-//!
-//! let report = engine
-//!     .check("unbound-ui/unbound-updater", "0.1.0", &VersionPolicy::stable())
-//!     .unwrap();
-//! assert!(report.update_available);
-//! assert_eq!(report.latest_tag, "v0.2.0");
-//! ```
-
 pub mod archive;
 pub mod channel_index;
 pub mod checksum;

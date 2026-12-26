@@ -1,18 +1,3 @@
-//! 单槽防重入增量更新协调器（[`UpdateCoordinator`]）。
-//!
-//! 基于 `pengj-updater` 增量清单协议（Schema v1）与纯 Rust 二进制差分引擎（`pengj-delta-v1`）实现：
-//! - **严格单槽互斥**：任何时刻最多存在 1 个在途更新任务，重复请求直接返回
-//!   [`UpdaterError::AlreadyInProgress`]；暂停、取消或结束时通过终结回调可靠释放槽位，零僵尸残留；
-//! - **四级确定性增量下载链**：
-//!   1. 拉取平台增量清单 `update-manifest-<target>.json` 并执行 SHA-256 + 可选 Ed25519 验签；
-//!   2. 哈希一致的 `immutable` 组件与未变更文件 100% 走 `Skip`；
-//!   3. 变更文件优先 `ApplyDelta`（`.pjdelta`），差分失败或校验不通过自动回退单文件归档（`.pjlz` / raw）；
-//!   4. 增量清单不可用时兜底整包下载解压，并显式排除 `.portable` 标记文件；
-//! - **缓存与暂存分离 + 断点续传**：所有下载制品持久化写入 `updates/downloads/<version>/`（含 `.part`
-//!   与 `.part.meta.json`），暂停或失败重试时绝不清空该缓存目录；校验通过后写入隔离暂存目录
-//!   `updates/staging/<version>/`，仅原子落盘 `updates/pending-update.json` 并转入
-//!   [`CoordinatorPhase::ReadyToRestart`]，绝不提前拉起外部更新器。
-
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -61,21 +46,15 @@ use crate::progress::{
     UpdateProgressSnapshot,
 };
 
-/// 增量更新多文件并发下载默认线程数。
 pub const DEFAULT_MAX_CONCURRENT_FILES: usize = 4;
 
-/// 增量更新多文件并发下载最大线程数上限。
 pub const MAX_CONCURRENT_FILES: usize = 8;
 
-/// 已验签清单内存缓存默认固定 TTL（15 分钟，命中不续命）。
 pub const DEFAULT_MANIFEST_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 
-/// 已验签清单内存缓存最大条目数（超出时按 `verified_at` 淘汰最旧条目）。
 const MANIFEST_CACHE_MAX_ENTRIES: usize = 8;
 
-/// 制品下载抽象接缝（生产环境绑定 [`MirrorHttpClient`]，单测可注入内存/回环桩实现零外网确定性验证）。
 pub trait ArtifactFetcher: Send + Sync {
-    /// 下载公开只读更新制品并返回字节与命中的镜像名。
     fn fetch_bytes(
         &self,
         url: &str,
@@ -83,10 +62,6 @@ pub trait ArtifactFetcher: Send + Sync {
         on_chunk: Option<DownloadChunkCallback<'_>>,
     ) -> UpdaterResult<HttpDownloadResponse>;
 
-    /// 将公开只读更新制品流式落盘至指定路径（支持 HTTP `Range` 磁盘断点续传与缓存复用）。
-    ///
-    /// 默认实现兼容仅实现 `fetch_bytes` 的轻量测试桩；生产环境 [`MirrorArtifactFetcher`]
-    /// 直接委托给 [`MirrorHttpClient::download_to_file_resumable`]。
     fn download_to_file_resumable(
         &self,
         url: &str,
@@ -114,7 +89,6 @@ pub trait ArtifactFetcher: Send + Sync {
             fs::create_dir_all(parent)?;
         }
 
-        // 若目标缓存文件已存在且哈希一致，流式校验后直接复用（避免整文件读入内存）
         if req.dest_path.is_file()
             && let Some(ref expected) = req.expected_sha256
             && let Ok((actual, len)) = sha256_file_and_len(&req.dest_path)
@@ -162,9 +136,6 @@ pub trait ArtifactFetcher: Send + Sync {
         })
     }
 
-    /// 返回当前生效的共享网络档案与会话镜像健康跟踪器（供推导手动下载镜像直链）。
-    ///
-    /// 默认返回 `None`；[`MirrorArtifactFetcher`] 会返回底层 [`MirrorHttpClient`] 持有的上下文。
     fn mirror_routing_context(
         &self,
     ) -> Option<(
@@ -174,10 +145,6 @@ pub trait ArtifactFetcher: Send + Sync {
         None
     }
 
-    /// 查询 GitHub Releases 列表并筛选当前平台清单资产已真实上传的最高版本。
-    ///
-    /// 默认实现通过 `fetch_bytes` 请求 GitHub Releases API 并解析资产列表（便于离线测试桩复用）；
-    /// 生产实现 [`MirrorArtifactFetcher`] 会直接调用禁用下载镜像重写的 [`MirrorHttpClient`] 与 `ETag` 缓存。
     fn discover_github_release(
         &self,
         repo: &str,
@@ -204,10 +171,6 @@ pub trait ArtifactFetcher: Send + Sync {
         )
     }
 
-    /// 按多途径仲裁策略发现可用版本。
-    ///
-    /// 默认实现回退到 [`Self::discover_github_release`]（兼容既有测试桩）；
-    /// 生产实现 [`MirrorArtifactFetcher`] 会并发查询静态通道索引、`Stable` 最新清单兜底与 GitHub API。
     fn discover_release_multi_source(
         &self,
         options: &MultiSourceDiscoveryOptions,
@@ -222,20 +185,17 @@ pub trait ArtifactFetcher: Send + Sync {
     }
 }
 
-/// 基于 [`MirrorHttpClient`] 的生产级制品下载适配器（默认开启公开只读镜像重写与磁盘断点续传）。
 #[derive(Debug, Clone)]
 pub struct MirrorArtifactFetcher {
     client: MirrorHttpClient,
 }
 
 impl MirrorArtifactFetcher {
-    /// 使用共享网络传输客户端构造制品下载器。
     #[must_use]
     pub fn new(client: MirrorHttpClient) -> Self {
         Self { client }
     }
 
-    /// 返回底层共享网络传输客户端引用。
     #[must_use]
     pub fn client(&self) -> &MirrorHttpClient {
         &self.client
@@ -298,22 +258,16 @@ impl ArtifactFetcher for MirrorArtifactFetcher {
     }
 }
 
-/// 返回指定版本的持久化下载缓存目录（`updates/downloads/<version>/`）。
-///
-/// 暂停或失败重试时绝不清空该目录，确保 `.part` 断点与已校验完成的增量制品可跨次续传。
 #[must_use]
 pub fn version_downloads_dir(updates_dir: &Path, version: &str) -> PathBuf {
     updates_dir.join("downloads").join(version)
 }
 
-/// 返回指定版本的隔离暂存目录（`updates/staging/<version>/`）。
 #[must_use]
 pub fn version_staging_dir(updates_dir: &Path, version: &str) -> PathBuf {
     updates_dir.join("staging").join(version)
 }
 
-/// 从整包下载 URL 中提取安全单段归档文件名（剥离 `?query` / `#fragment`，拒绝目录穿越、
-/// 反斜杠、控制字符与 Windows 保留设备名；非法时回退默认安全名 `full-package.tar.gz`）。
 fn sanitize_full_package_archive_name(url: &str) -> &str {
     let without_query = url.split(['?', '#']).next().unwrap_or(url);
     let candidate = without_query.rsplit('/').next().unwrap_or("");
@@ -328,7 +282,6 @@ fn sanitize_full_package_archive_name(url: &str) -> &str {
     }
 }
 
-/// 以不跟随符号链接的方式重建隔离暂存目录，防止符号链接劫持删改外部目录。
 fn recreate_clean_staging_dir(staging_dir: &Path) -> UpdaterResult<()> {
     match fs::symlink_metadata(staging_dir) {
         Ok(meta) => {
@@ -351,25 +304,17 @@ fn recreate_clean_staging_dir(staging_dir: &Path) -> UpdaterResult<()> {
     Ok(())
 }
 
-/// 增量下载体积与节省流量统计（供 UI 展示）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpdateDeltaMetrics {
-    /// 本次预计或实际需要下载的字节数。
     pub download_bytes: u64,
-    /// 等效整包体积（字节）。
     pub full_package_bytes: u64,
-    /// 相比整包节省的字节数。
     pub saved_bytes: u64,
-    /// 节省比例（`0.0..=1.0`）。
     pub savings_ratio: f64,
-    /// 跳过的未变更文件/组件数。
     pub skipped_components: u32,
-    /// 是否走了增量更新主路径（整包兜底时为 `false`）。
     pub is_incremental: bool,
 }
 
 impl UpdateDeltaMetrics {
-    /// 从 `pengj-updater` 规划摘要构造增量流量指标。
     #[must_use]
     pub fn from_plan(plan: &UpdatePlan, manifest: &UpdateManifest) -> Self {
         let full_package_bytes = manifest
@@ -395,57 +340,32 @@ impl UpdateDeltaMetrics {
     }
 }
 
-/// 整包兜底配置（仅当平台增量清单不可用时启用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FullPackageFallback {
-    /// 目标版本号。
     pub target_version: String,
-    /// 整包下载 URL。
     pub url: String,
-    /// 整包预期小写十六进制 SHA-256 摘要。
     pub expected_sha256: String,
-    /// 整包字节大小（用于进度显示）。
     pub size: u64,
 }
 
-/// 更新检查与下载执行参数。
 #[derive(Clone)]
 pub struct IncrementalUpdateRequest {
-    /// 平台标识（如 `windows-x64`、`linux-x64`），用于拼装 `update-manifest-<target>.json`。
     pub target_platform: String,
-    /// 发布资产基址 URL（如 `https://example.org/releases/download/v2.0.0`），
-    /// 若已提供 `manifest_url_override` 则优先使用显式地址。
     pub asset_base_url: String,
-    /// 可选显式增量清单 URL（覆盖 `<asset_base_url>/update-manifest-<target>.json`）。
     pub manifest_url_override: Option<String>,
-    /// 当前已安装版本号。
     pub current_version: String,
-    /// 应用当前安装根目录（扫描本地文件哈希基线与最终更新目标目录）。
     pub app_dir: PathBuf,
-    /// 更新工作目录（保存 `downloads/`、`staging/`、`pending-update.json` 与 `updater.log`）。
     pub updates_dir: PathBuf,
-    /// 外部更新器可执行文件路径。
     pub updater_binary: PathBuf,
-    /// 更新完成后重启的主程序路径。
     pub relaunch_exe: PathBuf,
-    /// 可选 Ed25519 清单签名校验器（配置后强制验签）。
     pub signature_verifier: Option<Arc<dyn ManifestSignatureVerifier + Send + Sync>>,
-    /// 当增量清单不可用时的可选整包兜底信息。
     pub full_package_fallback: Option<FullPackageFallback>,
-    /// 多文件增量/单文件归档并发下载最大线程数（`0` 或未设置时按默认 [`DEFAULT_MAX_CONCURRENT_FILES`]）。
     pub max_concurrent_downloads: usize,
-    /// 单文件多线程 HTTP `Range` 分片并发连接数（`0` 时按默认 [`DEFAULT_DOWNLOAD_CONNECTIONS`]）。
     pub max_connections_per_file: usize,
-    /// 可选运行时下载并发策略（缺省读取 `SharedNetworkProfile.download.resolve_concurrency()`）。
     pub concurrency: Option<ResolvedDownloadConcurrency>,
-    /// 可选 GitHub 仓库标识（`owner/repo`）；提供且未设 `manifest_url_override` 时，
-    /// 先走资产真实存在发现，避免发版编译窗口期 404 误报。
     pub github_repo: Option<String>,
-    /// 目标发布通道（[`ReleaseChannel::Stable`] 或 [`ReleaseChannel::Preview`]）。
     pub channel: ReleaseChannel,
-    /// 宿主配置的自定义静态通道索引 URL 列表（走镜像池 + 直连，与仓库默认静态索引并发仲裁）。
     pub channel_index_urls: Vec<String>,
-    /// 可选发现高水位线持久化文件路径（缺省落盘于 `updates_dir/discovery-high-water.json` 并按仓库隔离）。
     pub discovery_high_water_path: Option<PathBuf>,
 }
 
@@ -469,7 +389,6 @@ impl std::fmt::Debug for IncrementalUpdateRequest {
 }
 
 impl IncrementalUpdateRequest {
-    /// 拼装平台增量清单 URL（`update-manifest-<target>.json`）。
     #[must_use]
     pub fn manifest_url(&self) -> String {
         if let Some(ref explicit) = self.manifest_url_override {
@@ -483,91 +402,55 @@ impl IncrementalUpdateRequest {
     }
 }
 
-/// 在途任务终结状态（传给任务终结回调以清理外部 `TaskHud` 槽位，杜绝僵尸任务）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobTerminalState {
-    /// 任务成功完成并转入下一状态。
     Completed,
-    /// 任务被主动暂停并保留断点缓存。
     Paused,
-    /// 任务被显式取消。
     Cancelled,
-    /// 任务因错误终止。
     Failed,
 }
 
-/// 协调器当前生命周期状态机。
 #[derive(Debug, Clone, PartialEq)]
 pub enum CoordinatorPhase {
-    /// 空闲态。
     Idle,
-    /// 当前已是最新版本。
     UpToDate,
-    /// 正在检查远端清单。
     Checking {
-        /// 当前在途任务 ID。
         job_id: u64,
     },
-    /// 正在下载增量补丁或归档。
     Downloading {
-        /// 当前在途任务 ID。
         job_id: u64,
-        /// 目标版本号。
         target_version: String,
     },
-    /// 下载已暂停（保留 `.part` 与版本下载缓存目录，支持从断点恢复继续）。
     Paused {
-        /// 目标版本号。
         target_version: String,
-        /// 已下载字节数。
         downloaded_bytes: u64,
-        /// 预期总字节数（未知时为 `None`）。
         total_bytes: Option<u64>,
-        /// 暂停前命中的镜像规则名称（直连原站时为 `None`）。
         active_mirror_name: Option<String>,
     },
-    /// 正在校验哈希与签名。
     Verifying {
-        /// 当前在途任务 ID。
         job_id: u64,
-        /// 目标版本号。
         target_version: String,
     },
-    /// 正在写入隔离暂存目录。
     Staging {
-        /// 当前在途任务 ID。
         job_id: u64,
-        /// 目标版本号。
         target_version: String,
     },
-    /// 隔离暂存与事务落盘已完成，等待显式调用 `commit_and_restart()` 或退出钩子交接。
     ReadyToRestart {
-        /// 目标版本号。
         target_version: String,
-        /// 是否需要 UAC 提权。
         requires_elevation: bool,
-        /// 已落盘的待应用更新事务。
         handoff: Box<PendingUpdateHandoff>,
     },
-    /// 更新失败（保留诊断摘要、网络故障标志与可续传上下文）。
     Failed {
-        /// 失败摘要。
         summary: String,
-        /// 是否属于网络故障。
         is_network_related: bool,
-        /// 是否存在可续传上下文（已进入下载阶段并保留版本下载缓存目录）。
         can_resume: bool,
-        /// 本次任务累计执行的重试次数。
         retry_count: u32,
-        /// 失败前命中的镜像规则名称（直连原站时为 `None`）。
         active_mirror_name: Option<String>,
     },
-    /// 更新已被显式取消（放弃在途任务并释放单槽互斥锁）。
     Cancelled,
 }
 
 impl CoordinatorPhase {
-    /// 当前是否处于忙碌不可重入状态。
     #[must_use]
     pub const fn is_busy(&self) -> bool {
         matches!(
@@ -580,30 +463,22 @@ impl CoordinatorPhase {
     }
 }
 
-/// 手动下载链接集合（供设置页提供镜像直链、官方原站直链与 Release 页面入口）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateDownloadLinks {
-    /// 当前生效的镜像直链（仅在共享网络档案存在匹配且启用的镜像规则时填充）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirror_url: Option<String>,
-    /// 官方原站整包直链（例如 GitHub Release 资产 URL）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct_url: Option<String>,
-    /// 对应的 Release 详情页面 URL。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_page_url: Option<String>,
 }
 
 impl UpdateDownloadLinks {
-    /// 是否至少包含一条可展示或打开的手动下载链接。
     #[must_use]
     pub fn has_any(&self) -> bool {
         self.mirror_url.is_some() || self.direct_url.is_some() || self.release_page_url.is_some()
     }
 
-    /// 根据官方直链、共享网络档案与会话镜像健康状态推导三联手动下载链接。
-    ///
-    /// 若档案中无启用且匹配的镜像规则，`mirror_url` 严格保持为 `None`（绝不伪造镜像链接）。
     #[must_use]
     pub fn from_direct_url(
         direct_url: Option<&str>,
@@ -650,10 +525,6 @@ impl UpdateDownloadLinks {
     }
 }
 
-/// 从 GitHub Release 资产直链自动推导对应的 Release 详情页 URL。
-///
-/// 例如将 `https://github.com/org/repo/releases/download/v2.0.0/app.zip`
-/// 推导为 `https://github.com/org/repo/releases/tag/v2.0.0`；非 GitHub Release 链接返回 `None`。
 #[must_use]
 pub fn derive_github_release_page_url(asset_url: &str) -> Option<String> {
     let parsed = Url::parse(asset_url.trim()).ok()?;
@@ -677,52 +548,32 @@ pub fn derive_github_release_page_url(asset_url: &str) -> Option<String> {
     None
 }
 
-/// 增量更新预检报告（不写入磁盘，供 UI 展示增量体积、节省流量与手动下载链接）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpdateCheckSummary {
-    /// 目标版本号。
     pub target_version: String,
-    /// 远端发布时间（RFC 3339）。
     pub published_at: String,
-    /// 是否需要更新。
     pub update_available: bool,
-    /// 增量下载字节与节省统计。
     pub delta: UpdateDeltaMetrics,
-    /// 当前安装目录权限形态。
     pub install_capability: InstallCapability,
-    /// 手动下载链接集合（镜像直链 / 原站直链 / Release 页面）。
     pub download_links: UpdateDownloadLinks,
-    /// 可选最低薄启动器版本要求（来自清单 `min_launcher_version`）。
     pub min_launcher_version: Option<String>,
-    /// 可选版本发布说明（优先取清单 `release_notes`，缺省回退 GitHub Release `body`）。
     pub release_notes: Option<String>,
 }
 
-/// 隔离暂存与延迟重启就绪报告。
 #[derive(Debug, Clone, PartialEq)]
 pub struct StagedUpdateReport {
-    /// 目标版本号。
     pub target_version: String,
-    /// 实际下载字节与节省统计。
     pub delta: UpdateDeltaMetrics,
-    /// 走差分还原成功的相对路径列表。
     pub delta_applied_paths: Vec<String>,
-    /// 差分失败自动回退单文件归档的路径列表。
     pub fallback_single_file_paths: Vec<String>,
-    /// 直接下载单文件归档的路径列表。
     pub full_file_downloaded_paths: Vec<String>,
-    /// 跳过的未变更文件数。
     pub skipped_count: usize,
-    /// 隔离暂存目录路径。
     pub staging_dir: PathBuf,
-    /// 已原子落盘的延迟重启交接事务。
     pub handoff: PendingUpdateHandoff,
 }
 
-/// 单槽在途任务句柄（供调用方暂停、取消或查询在途任务 ID）。
 #[derive(Debug, Clone)]
 pub struct ActiveJobHandle {
-    /// 唯一任务 ID。
     pub job_id: u64,
     cancel_flag: Arc<AtomicBool>,
     pause_flag: Arc<AtomicBool>,
@@ -730,29 +581,24 @@ pub struct ActiveJobHandle {
 }
 
 impl ActiveJobHandle {
-    /// 请求取消当前任务。
     pub fn cancel(&self) {
         self.cancel_flag.store(true, Ordering::SeqCst);
     }
 
-    /// 检查是否已收到取消请求。
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.cancel_flag.load(Ordering::SeqCst)
     }
 
-    /// 请求暂停当前任务（保留 `.part` 与版本下载缓存以支持断点继续）。
     pub fn pause(&self) {
         self.pause_flag.store(true, Ordering::SeqCst);
     }
 
-    /// 检查是否已收到暂停请求。
     #[must_use]
     pub fn is_paused(&self) -> bool {
         self.pause_flag.load(Ordering::SeqCst)
     }
 
-    /// 返回当前任务已累计执行的重试次数。
     #[must_use]
     pub fn retry_count(&self) -> u32 {
         self.retry_counter.load(Ordering::Relaxed)
@@ -836,7 +682,6 @@ struct CachedManifestEntry {
     verified_at: Instant,
 }
 
-/// 进程内有界、固定 TTL 的已验签清单内存缓存（命中不续命）。
 struct VerifiedManifestCache {
     ttl: Duration,
     max_entries: usize,
@@ -886,7 +731,6 @@ impl VerifiedManifestCache {
         let entry = self.entries.iter().find(|entry| {
             entry.key == key && verifiers_match(&entry.verifier, &req.signature_verifier)
         })?;
-        // 保留调用方最新的运行时目录与并发策略，仅复用已验签解析出的远端清单定位信息
         let mut effective_req = req.clone();
         effective_req.asset_base_url = entry.effective_asset_base_url.clone();
         effective_req.manifest_url_override = entry.effective_manifest_url_override.clone();
@@ -905,7 +749,6 @@ impl VerifiedManifestCache {
         }
         self.prune_expired(now);
         let key = ManifestCacheKey::from_request(req);
-        // 同一键与同一验签器实例存在旧记录时先移除，确保仅保留最新一次远端验签时刻
         self.entries.retain(|entry| {
             !(entry.key == key && verifiers_match(&entry.verifier, &req.signature_verifier))
         });
@@ -944,7 +787,6 @@ struct CoordinatorInner {
     manifest_cache: VerifiedManifestCache,
 }
 
-/// 严格单槽互斥的增量更新协调器。
 pub struct UpdateCoordinator {
     next_job_id: AtomicU64,
     inner: Arc<Mutex<CoordinatorInner>>,
@@ -966,7 +808,6 @@ impl Default for UpdateCoordinator {
 }
 
 impl UpdateCoordinator {
-    /// 构造绑定节流进度上报器的增量更新协调器。
     #[must_use]
     pub fn new(reporter: ThrottledProgressReporter) -> Self {
         Self {
@@ -984,7 +825,6 @@ impl UpdateCoordinator {
         }
     }
 
-    /// 配置已验签清单内存缓存的固定 TTL（命中不续命；传 [`Duration::ZERO`] 禁用缓存）。
     #[must_use]
     pub fn with_manifest_cache_ttl(self, ttl: Duration) -> Self {
         self.inner
@@ -995,7 +835,6 @@ impl UpdateCoordinator {
         self
     }
 
-    /// 显式清空已验签清单内存缓存（例如宿主切换更新渠道时调用）。
     pub fn invalidate_manifest_cache(&self) {
         self.inner
             .lock()
@@ -1036,7 +875,6 @@ impl UpdateCoordinator {
             .invalidate_key(req);
     }
 
-    /// 获取当前状态机阶段快照。
     #[must_use]
     pub fn phase(&self) -> CoordinatorPhase {
         self.inner
@@ -1046,7 +884,6 @@ impl UpdateCoordinator {
             .clone()
     }
 
-    /// 是否存在在途任务。
     #[must_use]
     pub fn is_busy(&self) -> bool {
         let guard = self
@@ -1056,7 +893,6 @@ impl UpdateCoordinator {
         guard.active_job.is_some() || guard.phase.is_busy()
     }
 
-    /// 获取当前已就绪的待应用更新事务（若有）。
     #[must_use]
     pub fn pending_handoff(&self) -> Option<PendingUpdateHandoff> {
         self.inner
@@ -1066,7 +902,6 @@ impl UpdateCoordinator {
             .clone()
     }
 
-    /// 尝试占用唯一在途槽位；若已有任务运行中，幂等拒绝并返回 [`UpdaterError::AlreadyInProgress`]。
     pub fn try_acquire_slot(
         &self,
         initial_phase_builder: impl FnOnce(u64) -> CoordinatorPhase,
@@ -1102,9 +937,6 @@ impl UpdateCoordinator {
         })
     }
 
-    /// 主动暂停当前在途任务，保留 `.part` 与版本下载缓存目录，并释放单槽互斥锁以便后续继续下载。
-    ///
-    /// 返回被暂停的任务 ID（若当前无在途任务则返回 `None`）。
     pub fn pause_active(&self) -> Option<u64> {
         let (paused_id, ctx, callback) = {
             let mut guard = self
@@ -1138,9 +970,6 @@ impl UpdateCoordinator {
         Some(paused_id)
     }
 
-    /// 取消当前在途任务，并立即对旧 `job_id` 触发终结回调、释放单槽互斥锁。
-    ///
-    /// 返回被取消的旧任务 ID（若当前无在途任务则返回 `None`）。
     pub fn cancel_active(&self) -> Option<u64> {
         let (cancelled_id, callback) = {
             let mut guard = self
@@ -1239,7 +1068,6 @@ impl UpdateCoordinator {
             if let CoordinatorPhase::ReadyToRestart { ref handoff, .. } = next_phase {
                 guard.pending_handoff = Some(handoff.as_ref().clone());
             }
-            // 若外部已先一步 cancel_active / pause_active 释放槽位并切换阶段，则保持外部状态不被覆盖
             if matched
                 && !matches!(
                     guard.phase,
@@ -1270,7 +1098,6 @@ impl UpdateCoordinator {
         }
     }
 
-    /// 仅检查远端增量清单并规划增量收益（不写入本地磁盘）。
     pub fn check_incremental_update(
         &self,
         fetcher: &dyn ArtifactFetcher,
@@ -1313,7 +1140,6 @@ impl UpdateCoordinator {
                 &handle,
             ) {
                 Ok(manifest) => manifest,
-                // 清单拉取返回 HTTP 404 表示当前平台资产尚未就绪，静默返回 UpToDate 绝不报网络故障
                 Err(err) if err.is_not_found() => return Ok(build_up_to_date_summary(req)),
                 Err(err) => {
                     if err.is_security_or_integrity_error() {
@@ -1399,10 +1225,6 @@ impl UpdateCoordinator {
         }
     }
 
-    /// 执行四级增量下载、校验与隔离暂存，并原子落盘 `pending-update.json` 进入 `ReadyToRestart`。
-    ///
-    /// **安全契约**：本方法绝不提前 `spawn` 外部更新器进程；需在后续显式调用
-    /// [`UpdateCoordinator::commit_and_restart`] 或宿主退出钩子 [`UpdateCoordinator::on_exit`] 时才拉起。
     pub fn stage_incremental_update(
         &self,
         fetcher: &dyn ArtifactFetcher,
@@ -1417,7 +1239,6 @@ impl UpdateCoordinator {
         )
     }
 
-    /// 使用自定义归档解压器执行隔离暂存（便于离线单测覆盖整包兜底与 `.portable` 排除逻辑）。
     pub fn stage_incremental_update_with_extractor(
         &self,
         fetcher: &dyn ArtifactFetcher,
@@ -1432,7 +1253,6 @@ impl UpdateCoordinator {
             });
         }
 
-        // 在抢占单槽前仅做只读 peek：命中则直接以 Downloading 相位抢占，避免闪回 1 帧 Checking
         let cached_hit = self.peek_manifest_cache(req);
         let (handle, used_cache) = match cached_hit {
             Some((cached_effective_req, cached_manifest)) => {
@@ -1518,13 +1338,10 @@ impl UpdateCoordinator {
                 Err(UpdaterError::Cancelled) => Err(UpdaterError::Cancelled),
                 Err(UpdaterError::Paused) => Err(UpdaterError::Paused),
                 Err(manifest_err) => {
-                    // 安全与完整性错误（验签失败、版本降级、哈希不匹配、疑似劫持、非法清单）
-                    // 一律 Fail-Closed，严禁回退至未签名的整包兜底，并失效同键缓存。
                     if manifest_err.is_security_or_integrity_error() {
                         self.invalidate_manifest_cache_for_request(req);
                         return Err(manifest_err);
                     }
-                    // 仅当明确非安全错误（远端无增量清单 HTTP 404）且配置了整包兜底时才回退整包
                     if manifest_err.is_not_found()
                         && let Some(ref fallback) = req.full_package_fallback
                     {
@@ -1549,8 +1366,6 @@ impl UpdateCoordinator {
                     &handle,
                 ) {
                     Ok(report) => Ok(report),
-                    // 仅缓存命中路径在资产阶段遇 HTTP 404 时触发最多 1 次回退：
-                    // 失效该键缓存 -> 切回 Checking 并上报 -> 重跑完整发现与清单验签。
                     Err(stage_err) if stage_err.is_not_found() => {
                         self.invalidate_manifest_cache_for_request(req);
                         self.set_phase_if_active(job_id, CoordinatorPhase::Checking { job_id });
@@ -1616,7 +1431,6 @@ impl UpdateCoordinator {
         let mut metrics = UpdateDeltaMetrics::from_plan(&plan, manifest);
         let total_expected = plan.summary.download_bytes;
 
-        // 持久化下载缓存目录按版本隔离，绝不在开始、暂停或失败时清空
         let downloads_dir = version_downloads_dir(&req.updates_dir, &manifest.version);
         fs::create_dir_all(&downloads_dir)?;
 
@@ -1701,7 +1515,6 @@ impl UpdateCoordinator {
                 (configured_workers.min(cap).max(1), cap)
             }
             None if req.max_concurrent_downloads > 1 => {
-                // 显式传入多文件并发数的旧版调用方按其参数执行
                 let configured_workers =
                     req.max_concurrent_downloads.clamp(1, MAX_CONCURRENT_FILES);
                 (
@@ -1712,7 +1525,6 @@ impl UpdateCoordinator {
                 )
             }
             None => {
-                // 未显式指定并发策略时，默认解析为 Adaptive 并与全局并发预算匹配
                 let configured_workers =
                     effective_concurrent_files(req.max_concurrent_downloads).max(1);
                 (
@@ -1901,7 +1713,6 @@ impl UpdateCoordinator {
                                                 Err(err)
                                             }
                                             Err(_) => {
-                                                // 差分失败自动降级单文件归档下载（仍走持久化缓存与断点续传）
                                                 per_file_bytes_ref[slot]
                                                     .store(0, Ordering::Relaxed);
                                                 self.download_single_file_archive_with_cb(
@@ -2044,7 +1855,6 @@ impl UpdateCoordinator {
             None,
         ));
 
-        // 仅在全部下载校验完成后重建隔离暂存目录（绝不影响 updates/downloads/<version>/）
         let staging_dir = version_staging_dir(&req.updates_dir, &manifest.version);
         recreate_clean_staging_dir(&staging_dir)?;
 
@@ -2232,7 +2042,6 @@ impl UpdateCoordinator {
                 target_version: fallback.target_version.clone(),
             },
         );
-        // 拒绝符号链接并采用 O(1) 固定内存流式 SHA-256 校验整包，消除大包整文件读入内存的 OOM 风险
         let archive_meta = fs::symlink_metadata(&resp.dest_path)?;
         if archive_meta.file_type().is_symlink() || !archive_meta.file_type().is_file() {
             return Err(UpdaterError::CoreUpdate(UpdateError::UnsafePath(format!(
@@ -2257,7 +2066,6 @@ impl UpdateCoordinator {
 
         extractor.extract(&resp.dest_path, &extract_dir)?;
 
-        // 收集解压后的文件，显式排除 `.portable` 标记并跳过与安装目录字节完全一致的文件
         let mut entries = Vec::new();
         let mut downloaded_paths = Vec::new();
         let mut skipped_count: usize = 0;
@@ -2309,13 +2117,6 @@ impl UpdateCoordinator {
         })
     }
 
-    /// 校验并暂存本地离线安装包（`.zip` / `.tar.gz` / `.tgz`），原子落盘 `pending-update.json`
-    /// 进入 `ReadyToRestart`。
-    ///
-    /// **安全契约**：
-    /// - 严格占用单槽互斥锁，校验路径防穿越、剥离单层顶层目录、排除 `.portable` 并检查预期主程序存在；
-    /// - 按三级安全策略（`SignedManifest` / `HashVerified` / `LocalUnverified`）完成校验；
-    /// - 绝不提前拉起外部更新器进程，也绝不清空 `updates/downloads/` 持久化下载缓存目录。
     pub fn stage_local_package(
         &self,
         req: &LocalPackageStageRequest,
@@ -2485,7 +2286,6 @@ impl UpdateCoordinator {
         }
     }
 
-    /// 显式提交并拉起外部更新器进程（仅当处于 `ReadyToRestart` 时允许调用）。
     pub fn commit_and_restart(
         &self,
         updates_dir: &Path,
@@ -2500,7 +2300,6 @@ impl UpdateCoordinator {
         commit_and_launch_updater(&handoff, updates_dir, launcher, known_capability)
     }
 
-    /// 宿主退出钩子：若存在有效未过期的 `updates/pending-update.json`，则在退出临界区拉起外部更新器。
     pub fn on_exit(
         &self,
         updates_dir: &Path,
@@ -2727,7 +2526,6 @@ fn fetch_and_verify_manifest(
     let url = req.manifest_url();
     let resp = fetcher.fetch_bytes(&url, Some(Arc::clone(&handle.cancel_flag)), None)?;
     ensure_not_paused_or_cancelled(handle)?;
-    // 若签名静态通道索引提供了清单 SHA-256，必须在解析前强制校验摘要，不匹配即 Fail-Closed。
     if let Some(expected_sha) = expected_manifest_sha256
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2744,7 +2542,6 @@ fn fetch_and_verify_manifest(
     if let Some(ref verifier) = req.signature_verifier {
         manifest.verify_signature(verifier.as_ref())?;
     }
-    // 防降级校验：目标清单版本严禁低于当前已安装版本（SemVer）
     if let (Ok(target), Ok(current)) = (
         SemVer::parse(&manifest.version),
         SemVer::parse(&req.current_version),
@@ -2785,7 +2582,6 @@ fn write_staged_file(
     })
 }
 
-/// 比对 `app_dir` 目标文件大小与 SHA-256；仅当目标文件存在且字节完全一致时返回 `true`。
 fn is_target_file_identical(
     app_dir: &Path,
     relative_path: &str,
@@ -2817,7 +2613,6 @@ fn collect_extracted_entries_excluding_portable(
     read_dir.sort_by_key(|e| e.file_name());
     for entry in read_dir {
         let path = entry.path();
-        // 使用 symlink_metadata 严禁跟随软链，阻断解压产物中的符号链接逃逸
         let meta = fs::symlink_metadata(&path)?;
         let file_type = meta.file_type();
         if file_type.is_symlink() || (!file_type.is_dir() && !file_type.is_file()) {
@@ -2843,7 +2638,6 @@ fn collect_extracted_entries_excluding_portable(
                 .and_then(|n| n.to_str())
                 .is_some_and(|name| name == PORTABLE_MARKER_FILE_NAME)
             {
-                // 便携模式兜底解压时显式排除 `.portable` 标记文件
                 let _ = fs::remove_file(&path);
                 continue;
             }
@@ -2856,7 +2650,6 @@ fn collect_extracted_entries_excluding_portable(
             }
             let (digest, file_len) = sha256_file_and_len(&path)?;
             if is_target_file_identical(app_dir, &rel_posix, file_len, &digest) {
-                // 目标文件字节与 SHA-256 完全一致，直接跳过写入 manifest.entries
                 let _ = fs::remove_file(&path);
                 *skipped_count += 1;
                 continue;
@@ -2913,7 +2706,6 @@ fn existing_part_file_bytes(dest_path: &Path) -> u64 {
     fs::metadata(part_file_path(dest_path)).map_or(0, |meta| meta.len())
 }
 
-/// 下载会话遥测聚合器（按槽位追踪断点续传基线、会话增量速率与主导源防抖）。
 struct DownloadTelemetry {
     slot_baselines: Vec<Option<u64>>,
     slot_prev_bytes: Vec<u64>,
@@ -2932,7 +2724,6 @@ impl DownloadTelemetry {
             slot_baselines: initial_slot_baselines,
             slot_prev_bytes,
             session_new_bytes: 0,
-            // 速率基线固定为 0，因为我们仅把各槽位相对于自身起始基线的新增字节累加到 session_new_bytes
             speed_tracker: SessionSpeedTracker::with_baseline(started_at, 0),
             source_tracker: DominantSourceTracker::new(),
         }
@@ -2949,13 +2740,7 @@ impl DownloadTelemetry {
             self.slot_baselines.get_mut(slot),
             self.slot_prev_bytes.get_mut(slot),
         ) {
-            if baseline.is_none() {
-                // 该槽位首次回调且磁盘无 .part 基线：锁定首帧存量，避免无侧文件测试桩把历史字节算入速率
-                *baseline = Some(item_done);
-                *prev = item_done;
-                0
-            } else if item_done < *prev {
-                // 差分降级单文件归档等导致槽位字节回退时重置该槽位基线，不计入负向或虚高增量
+            if baseline.is_none() || item_done < *prev {
                 *baseline = Some(item_done);
                 *prev = item_done;
                 0
@@ -3055,10 +2840,9 @@ mod tests {
         }
     }
 
-    /// 可控暂停/失败测试桩：首次下载写入半截 `.part` 后触发暂停或失败，第二次从 `.part` 续传完成。
     struct ScriptedResumableFetcher {
         payload: Vec<u8>,
-        mode: AtomicU32, // 0 = pause halfway, 1 = fail after retries, 2 = resume & complete
+        mode: AtomicU32,
         mirror_name: String,
     }
 
@@ -3110,7 +2894,6 @@ mod tests {
                     Err(UpdaterError::network("simulated upstream 503", Some(503)))
                 }
                 _ => {
-                    // 验证此前写入的 `.part` 仍完整保留在持久化下载缓存目录中
                     let existing = fs::read(&part)?;
                     assert_eq!(existing, self.payload[..half]);
                     fs::write(&req.dest_path, &self.payload)?;
@@ -3153,7 +2936,6 @@ mod tests {
             .unwrap();
         assert!(coordinator.is_busy());
 
-        // 运行中重复占位必须返回 AlreadyInProgress
         let dup =
             coordinator.try_acquire_slot(|job_id| CoordinatorPhase::Checking { job_id }, None);
         assert!(matches!(
@@ -3161,7 +2943,6 @@ mod tests {
             Err(UpdaterError::AlreadyInProgress { active_job_id }) if active_job_id == handle.job_id
         ));
 
-        // 取消时必须先终结旧 TaskId 并释放槽位
         let cancelled = coordinator.cancel_active();
         assert_eq!(cancelled, Some(handle.job_id));
         assert!(handle.is_cancelled());
@@ -3172,7 +2953,6 @@ mod tests {
             vec![(handle.job_id, JobTerminalState::Cancelled)]
         );
 
-        // 释放后可再次获取新槽位
         let next = coordinator
             .try_acquire_slot(|job_id| CoordinatorPhase::Checking { job_id }, None)
             .unwrap();
@@ -3227,7 +3007,6 @@ mod tests {
         let fin_clone = Arc::clone(&finalized);
         let coordinator = UpdateCoordinator::default();
 
-        // 1. 首次下载中途暂停
         let err = coordinator
             .stage_incremental_update_with_extractor(
                 &fetcher,
@@ -3250,13 +3029,11 @@ mod tests {
             }
         );
         assert_eq!(finalized.lock().unwrap()[0].1, JobTerminalState::Paused);
-        // 暂停绝不清空版本下载缓存目录，且不提前生成 pending-update.json
         let part_in_cache =
             part_file_path(&version_downloads_dir(&updates_dir, "2.0.0").join("app-2.0.0.tar.gz"));
         assert!(part_in_cache.is_file());
         assert!(!PendingUpdateHandoff::file_path(&updates_dir).exists());
 
-        // 2. 恢复继续下载至 ReadyToRestart
         fetcher.mode.store(2, Ordering::SeqCst);
         let report = coordinator
             .stage_incremental_update_with_extractor(&fetcher, &extractor, &req, None)
@@ -3337,7 +3114,6 @@ mod tests {
             other => panic!("expected Failed phase with resumable context, got {other:?}"),
         }
 
-        // 失败同样绝不清空版本下载缓存目录，可直接从断点重试完成
         let part_in_cache =
             part_file_path(&version_downloads_dir(&updates_dir, "2.0.0").join("app-2.0.0.tar.gz"));
         assert!(part_in_cache.is_file());
@@ -3360,11 +3136,9 @@ mod tests {
         fs::create_dir_all(app_dir.join("runtime")).unwrap();
         fs::create_dir_all(&updates_dir).unwrap();
 
-        // 1. 不可变组件（哈希一致，应 100% Skip）
         let immutable_bytes = vec![0xAA; 4096];
         fs::write(app_dir.join("runtime/core.dll"), &immutable_bytes).unwrap();
 
-        // 2. 变更主程序（应命中 ApplyDelta）
         let old_exe: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
         let mut new_exe = old_exe.clone();
         new_exe[4000..4016].fill(0x5A);
@@ -3372,7 +3146,6 @@ mod tests {
         let patch_bytes = generate_delta(&old_exe, &new_exe).unwrap();
         let exe_lz = compress_bytes(&new_exe);
 
-        // 3. 损坏差分补丁文件（应自动降级至单文件 .pjlz 归档）
         let old_cfg = b"version=1\nmode=old\n".to_vec();
         let new_cfg = b"version=2\nmode=new\n".to_vec();
         fs::write(app_dir.join("config.bin"), &old_cfg).unwrap();
@@ -3509,23 +3282,18 @@ mod tests {
         assert_eq!(report.fallback_single_file_paths, vec!["config.bin"]);
         assert!(report.delta.is_incremental);
         assert!(report.delta.saved_bytes > 0);
-        // 绝不原地覆盖运行中的 app.exe
         assert_eq!(fs::read(app_dir.join("app.exe")).unwrap(), old_exe);
-        // 隔离暂存中已还原最新字节
         assert_eq!(
             fs::read(report.staging_dir.join("files/app.exe")).unwrap(),
             new_exe
         );
-        // 持久化下载缓存目录已按版本独立落盘
         assert!(version_downloads_dir(&updates_dir, "2.0.0").is_dir());
-        // 状态转入 ReadyToRestart 且尚未拉起任何外部更新器
         assert!(matches!(
             coordinator.phase(),
             CoordinatorPhase::ReadyToRestart { .. }
         ));
         assert!(PendingUpdateHandoff::file_path(&updates_dir).is_file());
 
-        // 显式 commit_and_restart 才拉起外部更新器
         let launch_count = Arc::new(AtomicU64::new(0));
         let launcher = CountingLauncher {
             count: Arc::clone(&launch_count),
@@ -3612,11 +3380,10 @@ mod tests {
             let name_bytes = name.as_bytes();
             let offset = out.len() as u32;
             let crc = crc32_test(data);
-            // Local file header
             out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
             out.extend_from_slice(&20u16.to_le_bytes());
             out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes()); // store
+            out.extend_from_slice(&0u16.to_le_bytes());
             out.extend_from_slice(&0u16.to_le_bytes());
             out.extend_from_slice(&0u16.to_le_bytes());
             out.extend_from_slice(&crc.to_le_bytes());
@@ -3627,7 +3394,6 @@ mod tests {
             out.extend_from_slice(name_bytes);
             out.extend_from_slice(data);
 
-            // Central directory header
             central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
             central.extend_from_slice(&20u16.to_le_bytes());
             central.extend_from_slice(&20u16.to_le_bytes());
@@ -3650,7 +3416,6 @@ mod tests {
         let cd_offset = out.len() as u32;
         let cd_size = central.len() as u32;
         out.extend_from_slice(&central);
-        // EOCD
         out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
@@ -3731,7 +3496,6 @@ mod tests {
         let mut profile = SharedNetworkProfile::default();
         assert!(!profile.mirror_rules.is_empty());
 
-        // 启用内置镜像时应推导出首个健康镜像直链、原站直链与 Release 页面
         let links = UpdateDownloadLinks::from_direct_url(Some(direct), Some(&profile), None, None);
         assert!(links.has_any());
         assert_eq!(links.direct_url.as_deref(), Some(direct));
@@ -3742,7 +3506,6 @@ mod tests {
         let first_mirror = links.mirror_url.clone().expect("mirror_url should exist");
         assert!(first_mirror.ends_with(direct));
 
-        // 若首个内置镜像在会话内连续失败被降权，应自动切换至下一条健康镜像
         let mut tracker = MirrorHealthTracker::default();
         let first_id = profile.mirror_rules[0].id.clone();
         tracker.record_failure(&first_id);
@@ -3756,7 +3519,6 @@ mod tests {
         assert_ne!(demoted_links.mirror_url, links.mirror_url);
         assert!(demoted_links.mirror_url.is_some());
 
-        // 关闭全部镜像规则后 mirror_url 必须为 None，仅保留直链与 Release 页
         for rule in &mut profile.mirror_rules {
             rule.enabled = false;
         }
@@ -3782,7 +3544,6 @@ mod tests {
         let updater_bin = root.join("pengj-updater");
         fs::write(&updater_bin, b"updater").unwrap();
 
-        // 1. `.zip` 带单层顶层包装目录与 `.portable` 标记
         let zip_path = root.join("release-v2.2.0.zip");
         let zip_bytes = build_test_zip(&[
             ("sample-v2.2.0/app.bin", b"new-zip-binary"),
@@ -3831,7 +3592,6 @@ mod tests {
         ));
         assert!(PendingUpdateHandoff::file_path(&updates_dir).is_file());
 
-        // 2. `.tar.gz` 离线导入 + 参考 SHA-256 命中 HashVerified
         let tgz_path = root.join("release-v2.3.0.tar.gz");
         let tgz_bytes = build_test_tar_gz(&[
             ("pkg-v2.3.0/app.bin", b"new-tgz-binary"),
@@ -3878,7 +3638,6 @@ mod tests {
 
         let coordinator = UpdateCoordinator::default();
 
-        // 1. 路径穿越 zip-slip 必须被拦截且不落盘任何文件
         let evil_zip = root.join("evil.zip");
         fs::write(
             &evil_zip,
@@ -3905,7 +3664,6 @@ mod tests {
         ));
         assert!(!PendingUpdateHandoff::file_path(&updates_dir).exists());
 
-        // 2. 缺少预期主程序必须拒绝
         let missing_exe_zip = root.join("missing-exe.zip");
         fs::write(
             &missing_exe_zip,
@@ -3928,7 +3686,6 @@ mod tests {
             Err(UpdaterError::InvalidConfig(_))
         ));
 
-        // 3. 提供了 expected_sha256 但不匹配必须拒绝
         let ok_zip = root.join("ok.zip");
         fs::write(&ok_zip, build_test_zip(&[("app.bin", b"good")])).unwrap();
         let req_bad_hash = LocalPackageStageRequest {
@@ -4024,7 +3781,6 @@ mod tests {
             LocalPackageVerificationLevel::SignedManifest
         );
 
-        // 验签失败必须直接拒绝
         let bad_verifier = Arc::new(StaticSignatureVerifier {
             expected_sig: "b".repeat(128),
         });
@@ -4090,7 +3846,6 @@ mod tests {
             signature_ed25519_hex: None,
         };
 
-        // 1. Unconfigured key degrades smoothly without forced signature verification
         let unsigned_zip = root.join("unsigned-v4.zip");
         fs::write(
             &unsigned_zip,
@@ -4120,11 +3875,9 @@ mod tests {
             LocalPackageVerificationLevel::LocalUnverified
         );
 
-        // 2. RFC 8032 all-zero test seed public key is rejected
         let zero_hex = encode_hex_lower(&RFC8032_ALL_ZERO_SEED_PUBLIC_KEY);
         assert!(Ed25519ManifestVerifier::from_public_key_hex(Some(&zero_hex)).is_none());
 
-        // 3. Valid Ed25519 key signs and verifies end-to-end
         let signing_key = SigningKey::from_bytes(&[0x5au8; 32]);
         let pub_hex = encode_hex_lower(&signing_key.verifying_key().to_bytes());
         let verifier = Arc::new(
@@ -4165,7 +3918,6 @@ mod tests {
             LocalPackageVerificationLevel::SignedManifest
         );
 
-        // 4. Tampered manifest is blocked by signature verification
         let mut tampered_manifest = manifest;
         tampered_manifest.version = String::from("4.0.1");
         let tampered_zip = root.join("tampered-v4.zip");
@@ -4620,7 +4372,6 @@ mod tests {
             discovery_high_water_path: None,
         };
 
-        // 1. Linux 在 Preview 通道遇到 Windows 已发但 Linux 仍在编译 -> 静默返回 UpToDate，绝不报错
         let coordinator = UpdateCoordinator::default();
         let linux_summary = coordinator
             .check_incremental_update(&fetcher, &base_req, None)
@@ -4628,7 +4379,6 @@ mod tests {
         assert!(!linux_summary.update_available);
         assert_eq!(coordinator.phase(), CoordinatorPhase::UpToDate);
 
-        // 2. Windows 在 Preview 通道正常发现 v1.6.0-rc.1
         let mut win_req = base_req.clone();
         win_req.target_platform = String::from("windows-x64");
         let win_summary = coordinator
@@ -4637,7 +4387,6 @@ mod tests {
         assert!(win_summary.update_available);
         assert_eq!(win_summary.target_version, "1.6.0-rc.1");
 
-        // 3. Windows 在 Stable 通道忽略 Preview，静默返回 UpToDate
         let mut win_stable_req = win_req;
         win_stable_req.channel = ReleaseChannel::Stable;
         let stable_summary = coordinator
@@ -4708,10 +4457,8 @@ mod tests {
     #[test]
     fn download_telemetry_excludes_multi_slot_resume_baselines_and_debounces_sources() {
         let t0 = Instant::now();
-        // 槽位 0 已有 50 MB 存量，槽位 1 已有 30 MB 存量
         let mut telemetry = DownloadTelemetry::new(t0, vec![Some(50_000_000), Some(30_000_000)]);
 
-        // 恢复瞬间（10ms）两个槽位仅分别新增 100 KB，速率必须保持 0（小于最小采样窗口）
         let (speed0, dom0, count0) = telemetry.record_at(
             0,
             50_100_000,
@@ -4722,8 +4469,6 @@ mod tests {
         assert_eq!(dom0.as_deref(), Some("Mirror A"));
         assert_eq!(count0, 1);
 
-        // 200ms 后槽位 1 从直连原站（None）新增 100 KB -> 本次会话总新增 200 KB，速率应为 1_000_000 B/s
-        // 而非计入 80 MB 存量字节的 401_000_000 B/s；同时仍在 1.5s 防抖窗口内，主导源保持 Mirror A，活跃源为 2
         let (speed1, dom1, count1) = telemetry.record_at(
             1,
             30_100_000,
@@ -4734,7 +4479,6 @@ mod tests {
         assert_eq!(dom1.as_deref(), Some("Mirror A"));
         assert_eq!(count1, 2);
 
-        // 槽位 0 回退重置（模拟差分降级单文件归档）不计入负向或虚高增量
         let (speed2, _, _) =
             telemetry.record_at(0, 0, None, t0 + std::time::Duration::from_millis(400));
         assert!(speed2 <= 1_000_000);
@@ -4745,7 +4489,6 @@ mod tests {
         let t0 = Instant::now();
         let mut telemetry = DownloadTelemetry::new(t0, vec![None]);
 
-        // 无侧文件基线时首次回调锁定 20 MB，速率为 0
         let (speed0, dom0, count0) = telemetry.record_at(
             0,
             20_000_000,
@@ -4756,7 +4499,6 @@ mod tests {
         assert_eq!(dom0.as_deref(), Some("Mirror Fast"));
         assert_eq!(count0, 1);
 
-        // 500ms 后再新增 500 KB -> 速率为 1_000_000 B/s
         let (speed1, _, _) = telemetry.record_at(
             0,
             20_500_000,

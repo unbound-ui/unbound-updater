@@ -1,5 +1,3 @@
-//! 跨应用共享网络档案、代理配置、受控内置镜像重写引擎与统一出站传输客户端。
-
 pub mod mirror;
 pub mod profile;
 pub mod proxy;

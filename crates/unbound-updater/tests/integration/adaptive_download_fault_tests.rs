@@ -1,9 +1,3 @@
-//! 自适应多线程 HTTP 下载引擎黑盒故障注入测试套件。
-//!
-//! 全部断言仅基于冻结公开 API 与外部可观测契约（字节/SHA-256 精确一致、
-//! HTTP 请求头快照、服务端观测的独立 TCP 连接 ID 峰值、退避时长数组及
-//! 慢分片被其他连接 ID 接管的请求证据），不依赖任何私有实现细节。
-
 use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -70,8 +64,6 @@ fn profile_download_v4_defaults_to_adaptive_and_clamping() {
     );
     assert_eq!(default_req.max_connections, usize::from(auto_max));
 
-    // 已移除 SharedNetworkProfile.download 上的旧配置 serde(default) 兼容垫片：
-    // 缺失 download 字段的旧版 v4 JSON 应明确拒绝反序列化。
     let default_json = serde_json::to_value(&default_profile).expect("serialize");
     let mut legacy = default_json;
     legacy.as_object_mut().expect("object").remove("download");
@@ -80,7 +72,6 @@ fn profile_download_v4_defaults_to_adaptive_and_clamping() {
         "profile JSON without download field should be rejected after removing legacy shim"
     );
 
-    // 验证 manual_threads 非法值钳制边界（0/1/16/99）。
     for (raw, expected) in [
         (0u8, MIN_MANUAL_DOWNLOAD_THREADS),
         (1, 1),
@@ -99,7 +90,6 @@ fn profile_download_v4_defaults_to_adaptive_and_clamping() {
         );
     }
 
-    // 验证 adaptive_max_threads 自动模式（0）与显式边界（1/16/99）。
     let auto_cfg = NetworkDownloadConfig {
         mode: DownloadConcurrencyMode::Adaptive,
         manual_threads: 1,
@@ -133,7 +123,6 @@ fn profile_download_v4_defaults_to_adaptive_and_clamping() {
         );
     }
 
-    // 验证 snake_case 序列化契约。
     let encoded_manual = serde_json::to_string(&DownloadConcurrencyMode::Manual).expect("encode");
     let encoded_adaptive =
         serde_json::to_string(&DownloadConcurrencyMode::Adaptive).expect("encode");
@@ -156,7 +145,6 @@ fn adaptive_breaks_single_connection_rate_limit_with_multiple_tcp_connections() 
     let dir = TempDirGuard::new("adaptive-rate-limit");
     let client = direct_client();
 
-    // 先以 Fixed(1) 记录单连接基线耗时。
     let single_dest = dir.join("single.bin");
     let single_req = ResumableDownloadRequest::public_read_only(single_dest.clone())
         .with_concurrency(ResolvedDownloadConcurrency::Fixed(1));
@@ -168,7 +156,6 @@ fn adaptive_breaks_single_connection_rate_limit_with_multiple_tcp_connections() 
     assert_eq!(single_resp.sha256, expected_sha);
     assert_eq!(single_resp.total_bytes, payload.len() as u64);
 
-    // 再以 Adaptive(4) 下载同一限速文件，验证独立 TCP 连接并发生效且显著快于单流。
     let payload_a = Arc::clone(&payload);
     let adaptive_server = FaultInjectionServer::start(move |ctx| {
         serve_bytes_with_range(ctx, &payload_a, Some("\"rate-limit-v1\""))
@@ -266,7 +253,6 @@ fn range_ignored_200_ok_fallback_to_single_stream() {
     let expected_sha = sha256_hex(&payload);
     let payload_s = Arc::clone(&payload);
 
-    // 即使声明了 Accept-Ranges: bytes，仍故意忽略 Range 返回 200 OK 全文。
     let server = FaultInjectionServer::start(move |_ctx| {
         FaultResponse::ok_bytes((*payload_s).clone()).with_header("Accept-Ranges", "bytes")
     });
@@ -339,7 +325,6 @@ fn weak_etag_rejected_for_if_range_and_chunked_resume() {
     assert_eq!(resp.sha256, expected_sha);
     assert_eq!(fs::read(&dest).expect("read"), *payload);
 
-    // 弱 ETag 严禁被放入 If-Range 请求头。
     for r in server.metrics().requests() {
         if let Some(if_range) = r.headers.get("if-range") {
             assert!(
@@ -360,7 +345,6 @@ fn mid_download_206_to_200_switch_restarts_cleanly() {
 
     let server = FaultInjectionServer::start(move |ctx| {
         if ctx.range.is_some() && !switched_s.swap(true, Ordering::SeqCst) {
-            // 首次 Range 返回 206，后续切换到 200 OK 全量。
             return serve_bytes_with_range(ctx, &payload_s, Some("\"switch-v1\""));
         }
         FaultResponse::ok_bytes((*payload_s).clone())
@@ -576,7 +560,6 @@ fn multi_hop_302_cross_origin_strips_auth_headers_and_refreshes_expired_signed_u
         "origin server must be consulted again after CDN 403 expiration"
     );
 
-    // 跨域跳转到 cdn_server 时不得泄露认证敏感头。
     for r in cdn_server.metrics().requests() {
         assert!(!r.headers.contains_key("authorization"));
         assert!(!r.headers.contains_key("cookie"));
@@ -766,7 +749,6 @@ fn suspected_hijack_html_response_triggers_failover_to_healthy_origin() {
         ExpectedContentKind, MirrorRequestOptions, MirrorRoutingMode, MirrorRuleMode, UrlMirrorRule,
     };
 
-    // 镜像返回 HTTP 200 text/html 劫持页
     let hijack_mirror = FaultInjectionServer::start(|_ctx| {
         let mut resp =
             FaultResponse::ok_bytes(b"<!DOCTYPE html><html><body>portal</body></html>".to_vec());
@@ -776,7 +758,6 @@ fn suspected_hijack_html_response_triggers_failover_to_healthy_origin() {
         ));
         resp
     });
-    // 原站返回合法 JSON
     let origin = FaultInjectionServer::start(|_ctx| {
         let mut resp = FaultResponse::ok_bytes(br#"{"ok":true}"#.to_vec());
         resp.headers

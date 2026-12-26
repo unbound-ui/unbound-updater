@@ -1,8 +1,3 @@
-//! 端到端自更新编排引擎（[`UpdaterEngine`]）。
-//!
-//! 将版本检查、发布源下载、`SHA256SUMS.txt` 完整性校验、归档解压、四种安装布局替换、
-//! 中途失败自动回滚与历史 `.old` 备份清理收敛为统一、可离线验证的状态流。
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,33 +14,21 @@ use crate::version::{SemVer, VersionPolicy};
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// 端到端更新执行配置。
 #[derive(Debug, Clone)]
 pub struct UpdateConfig {
-    /// 目标仓库标识（如 `pengjiaxusz/pengj-env`）。
     pub repo: String,
-    /// 当前已安装版本号（如 `0.2.0` 或 `v0.2.0`）。
     pub current_version: String,
-    /// 可选显式目标版本或 Tag；为空时按 [`VersionPolicy`] 自动发现最新版本。
     pub target_version: Option<String>,
-    /// 目标平台发布资产文件名（如 `pengj-env-linux-x86_64.tar.gz`）。
     pub asset_name: String,
-    /// 校验清单文件名（默认为 `SHA256SUMS.txt`）。
     pub checksum_manifest_name: String,
-    /// 是否强制执行 `SHA256SUMS.txt` 完整性校验（生产环境强烈建议保持 `true`）。
     pub verify_checksum: bool,
-    /// 版本通道、降级与重装策略。
     pub policy: VersionPolicy,
-    /// 演习模式：仅检查版本并返回计划，不下载资产也不修改磁盘。
     pub dry_run: bool,
-    /// 是否在更新前自动清理历史 `.old` / `.old-*` 残留备份文件。
     pub cleanup_old_files: bool,
-    /// 安装布局策略。
     pub layout: InstallLayout,
 }
 
 impl UpdateConfig {
-    /// 以安全默认值构造 [`UpdateConfig`]（默认启用 SHA-256 校验、稳定版通道与旧备份清理）。
     #[must_use]
     pub fn new(
         repo: impl Into<String>,
@@ -68,49 +51,30 @@ impl UpdateConfig {
     }
 }
 
-/// 版本检查返回报告。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateCheckReport {
-    /// 当前已安装版本号（不含前导 `v`）。
     pub current: String,
-    /// 远端选出的目标版本号（不含前导 `v`）。
     pub latest: String,
-    /// 远端选出的完整 Tag（含前导 `v`）。
     pub latest_tag: String,
-    /// 远端选出版本是否为预发布版本。
     pub prerelease: bool,
-    /// 按给定 [`VersionPolicy`] 判定是否需要更新。
     pub update_available: bool,
-    /// 发布详情页 URL。
     pub release_url: String,
 }
 
-/// 端到端自更新执行报告。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateReport {
-    /// 更新前版本号。
     pub current_version: String,
-    /// 目标发布 Tag。
     pub target_tag: String,
-    /// 目标版本号。
     pub target_version: String,
-    /// 使用的发布资产文件名。
     pub asset_name: String,
-    /// 校验通过的 SHA-256 小写十六进制摘要（演习、跳过或关闭校验时为 `None`）。
     pub sha256: Option<String>,
-    /// 本次原子替换落盘的目标路径列表。
     pub replaced_paths: Vec<PathBuf>,
-    /// 本次顺手清理的历史 `.old` 备份数量。
     pub cleaned_backups: usize,
-    /// 若当前版本已满足策略无需更新，则为 `true`。
     pub skipped_up_to_date: bool,
-    /// 是否处于演习模式。
     pub dry_run: bool,
-    /// 当采用 [`InstallLayout::ExternalUpdater`] 布局时返回的外部更新器移交契约。
     pub external_handoff: Option<ExternalUpdaterHandoff>,
 }
 
-/// 通用跨平台自更新编排引擎。
 #[derive(Debug, Clone)]
 pub struct UpdaterEngine<S, E> {
     source: S,
@@ -118,7 +82,6 @@ pub struct UpdaterEngine<S, E> {
 }
 
 impl UpdaterEngine<GitHubReleaseSource, SystemArchiveExtractor> {
-    /// 构造默认生产实例（系统 `curl` GitHub 发布源 + 系统归档解压器）。
     #[must_use]
     pub fn with_default_system() -> Self {
         Self {
@@ -129,13 +92,11 @@ impl UpdaterEngine<GitHubReleaseSource, SystemArchiveExtractor> {
 }
 
 impl<S: ReleaseSource, E: ArchiveExtractor> UpdaterEngine<S, E> {
-    /// 使用自定义发布源与归档解压器构造更新引擎。
     #[must_use]
     pub fn new(source: S, extractor: E) -> Self {
         Self { source, extractor }
     }
 
-    /// 仅检查远端是否存在符合 [`VersionPolicy`] 的可更新版本，不修改本地文件系统。
     pub fn check(
         &self,
         repo: &str,
@@ -155,10 +116,6 @@ impl<S: ReleaseSource, E: ArchiveExtractor> UpdaterEngine<S, E> {
         })
     }
 
-    /// 按通道策略与必需资产清单查找高于当前版本（或满足策略）且资产已就绪的最高发布版本。
-    ///
-    /// 若最新发布的当前平台资产尚未上传，会自动跳过并继续检查更早版本；
-    /// 若无任何资产就绪且满足升级条件的版本，静默返回 `Ok(None)`（绝不报错）。
     pub fn find_ready_release(
         &self,
         repo: &str,
@@ -180,10 +137,6 @@ impl<S: ReleaseSource, E: ArchiveExtractor> UpdaterEngine<S, E> {
         }
     }
 
-    /// 检查远端是否存在符合 [`VersionPolicy`] 且全部 `required_assets` 均真实存在的可更新版本。
-    ///
-    /// 当最新版本仍在编译、目标平台资产尚未上传且不存在其他更高已就绪版本时，
-    /// 静默返回 `update_available: false`（绝不报错）。
     pub fn check_with_required_assets(
         &self,
         repo: &str,
@@ -216,7 +169,6 @@ impl<S: ReleaseSource, E: ArchiveExtractor> UpdaterEngine<S, E> {
         })
     }
 
-    /// 执行完整的自更新流程：版本解析 -> 校验下载 -> 解压预检 -> 事务原子替换（失败自动回滚）-> 清理暂存。
     pub fn update(&self, config: &UpdateConfig) -> UpdateResult<UpdateReport> {
         let current = SemVer::parse(&config.current_version)?;
         let cleaned_backups = if config.cleanup_old_files && !config.dry_run {
@@ -397,7 +349,6 @@ impl<S: ReleaseSource, E: ArchiveExtractor> UpdaterEngine<S, E> {
             } => {
                 let extract_dir = staging_dir.join("extracted");
                 self.extractor.extract(&downloaded_path, &extract_dir)?;
-                // 预检双二进制均存在，避免替换第一个后才发现缺失第二个
                 let staged_primary =
                     locate_extracted_file(&extract_dir, bundle_subdir.as_deref(), primary_binary)
                         .ok_or_else(|| UpdateError::MissingArtifact(primary_binary.clone()))?;

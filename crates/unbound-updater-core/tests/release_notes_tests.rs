@@ -1,5 +1,3 @@
-//! 验证 `UpdateManifest.release_notes` 与 GitHub Release `body` 解析的端到端行为。
-
 use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};

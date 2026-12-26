@@ -1,17 +1,3 @@
-//! 延迟重启交接协议（[`PendingUpdateHandoff`]）、安装目录权限边界判定与外部更新器原地拉起器。
-//!
-//! 核心不变量：
-//! - 下载与隔离暂存完成后**绝不提前 `spawn` 外部更新器进程**，仅原子落盘 `updates/pending-update.json`
-//!   并交由上层进入 `ReadyToRestart` 状态；
-//! - 仅在用户显式触发 `commit_and_restart()` 或宿主退出钩子 `run_exit_handoff()` 检测到有效未过期的
-//!   `pending-update.json` 时，才直接从安装目录原地拉起原外部更新器可执行文件，绝不复制到
-//!   `updates/tmp/runner-*`；
-//! - 拉起前复用已探测的 [`InstallCapability`]（不在安装目录重复写删 `.tmp` 探针），静默清理历史
-//!   `updates/tmp/runner-*` 与旧版延迟回滚备份目录，并为外部更新器 CLI 传入
-//!   `--backup-dir <updates_dir>/rollback/<ver>-<ts>`；
-//! - Windows 受保护目录走 `ShellExecuteW("runas")`（`SW_SHOWNORMAL`）请求 UAC 提权交接，
-//!   Linux/macOS 只读受管目录映射为 [`InstallCapability::ManagedReadOnly`] 并阻断原地更新。
-
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -25,81 +11,54 @@ use unbound_updater_core::{cleanup_rollback_backups, cleanup_stale_backup_dirs};
 use crate::error::{UpdaterError, UpdaterResult};
 use crate::network::profile::write_file_atomic_private;
 
-/// 待应用更新事务清单默认文件名。
 pub const PENDING_HANDOFF_FILE_NAME: &str = "pending-update.json";
-/// 隔离暂存目录内多文件替换事务清单文件名。
 pub const STAGED_MANIFEST_FILE_NAME: &str = "manifest.json";
-/// 外部更新器默认等待主进程退出超时（毫秒，60 秒）。
 pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 60_000;
-/// 外部更新器等待主进程退出超时硬上限（毫秒，10 分钟）。
 pub const MAX_WAIT_TIMEOUT_MS: u64 = 10 * 60 * 1000;
-/// 待应用事务默认有效期（秒，7 天）。
 pub const DEFAULT_HANDOFF_TTL_SECS: u64 = 7 * 24 * 60 * 60;
-/// 待应用事务最大允许有效期（秒，30 天）。
 pub const MAX_HANDOFF_TTL_SECS: u64 = 30 * 24 * 60 * 60;
-/// `pending-update.json` 持久化状态文件读取与写入体积硬上限（64 KiB）。
 pub const MAX_PENDING_HANDOFF_BYTES: usize = 64 * 1024;
-/// `manifest.json` 隔离暂存事务清单写入与校验体积硬上限（16 MiB）。
 pub const MAX_STAGED_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
-/// 交接协议中目标版本号最大字节长度。
 pub const MAX_HANDOFF_VERSION_LEN: usize = 128;
-/// 交接协议中单个路径字段最大字节长度。
 pub const MAX_HANDOFF_PATH_LEN: usize = 4096;
-/// 旧版 `runner-*` 残留目录安全清理最大递归深度。
 pub const LEGACY_CLEANUP_MAX_DEPTH: usize = 8;
-/// 旧版 `runner-*` 残留目录安全清理单目录最大遍历条目数。
 pub const LEGACY_CLEANUP_MAX_ENTRIES: usize = 4096;
-/// 外部更新器默认日志文件名（位于 `updates/updater.log`）。
 pub const DEFAULT_UPDATER_LOG_FILE_NAME: &str = "updater.log";
-/// 便携版标记文件名（全量兜底解压时必须排除，严禁覆盖）。
 pub const PORTABLE_MARKER_FILE_NAME: &str = ".portable";
-/// 延迟回滚备份根目录名（位于 `updates/rollback/`）。
 pub const ROLLBACK_BACKUP_DIR_NAME: &str = "rollback";
-/// 历史临时更新器目录名（位于 `updates/tmp/`，仅用于静默清理旧 `runner-*` 残留）。
 pub const LEGACY_TMP_DIR_NAME: &str = "tmp";
-/// 历史临时更新器副本文件名前缀（仅用于静默清理旧版本残留）。
 pub const LEGACY_RUNNER_PREFIX: &str = "runner-";
-/// Windows UAC `ShellExecuteW("runas")` 窗口显示标志值（对应 Win32 `SW_SHOWNORMAL = 1`）。
 pub const WINDOWS_ELEVATED_SHOW_CMD: i32 = 1;
-/// 待应用事务 Schema 版本号。
 pub const HANDOFF_SCHEMA_VERSION: u32 = 1;
 
 static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// 目标安装目录权限与更新能力分类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InstallCapability {
-    /// 用户可写目录或便携模式目录，可直接原地交接。
     WritableUserOrPortable,
-    /// Windows 受保护系统目录（如 `Program Files`），需经 UAC 提权交接。
     RequiresElevationUac,
-    /// 只读或包管理器受管目录（如 `/usr`、`/opt`、`/snap`、`/nix/store`），阻断原地更新。
     ManagedReadOnly,
 }
 
 impl InstallCapability {
-    /// 是否允许执行本地原地下载与重启交接。
     #[must_use]
     pub const fn allows_in_place_update(self) -> bool {
         !matches!(self, Self::ManagedReadOnly)
     }
 
-    /// 是否在重启交接时要求 UAC 提权。
     #[must_use]
     pub const fn requires_elevation(self) -> bool {
         matches!(self, Self::RequiresElevationUac)
     }
 }
 
-/// 探测当前系统上目标安装目录的更新权限形态。
 #[must_use]
 pub fn detect_install_capability(target_dir: &Path) -> InstallCapability {
     let is_writable = probe_directory_writable(target_dir);
     classify_install_capability(target_dir, is_writable, cfg!(windows))
 }
 
-/// 纯逻辑安装能力分类器（便于跨平台单元测试确定性覆盖三类权限边界）。
 #[must_use]
 pub fn classify_install_capability(
     target_dir: &Path,
@@ -175,7 +134,6 @@ fn resolve_handoff_capability(
     }
 }
 
-/// 校验路径字符串不包含空字节、ASCII 控制字符、`..` 父级穿越段且未超长。
 fn validate_path_syntax(
     field_name: &str,
     path: &Path,
@@ -214,7 +172,6 @@ fn validate_path_syntax(
     Ok(())
 }
 
-/// 校验目标版本号字段非空、无控制字符、无路径分隔符或穿越段且长度受限。
 fn validate_target_version(version: &str) -> UpdaterResult<()> {
     let trimmed = version.trim();
     if trimmed.is_empty() || trimmed != version {
@@ -240,7 +197,6 @@ fn validate_target_version(version: &str) -> UpdaterResult<()> {
     Ok(())
 }
 
-/// 拒绝符号链接或非普通文件目标后执行原子落盘，并在写入前校验体积硬上限。
 fn write_file_atomic_no_follow(path: &Path, content: &[u8], max_bytes: usize) -> UpdaterResult<()> {
     validate_path_syntax("output_path", path, false)?;
     if content.len() > max_bytes {
@@ -297,7 +253,6 @@ fn write_file_atomic_no_follow(path: &Path, content: &[u8], max_bytes: usize) ->
     write_file_atomic_private(path, content)
 }
 
-/// 以有界大小且不跟随符号链接的方式读取普通 UTF-8 文件（不存在返回 `Ok(None)`）。
 fn read_bounded_regular_file_utf8(path: &Path, max_bytes: usize) -> UpdaterResult<Option<String>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -358,7 +313,6 @@ fn read_bounded_regular_file_utf8(path: &Path, max_bytes: usize) -> UpdaterResul
     })
 }
 
-/// 构造本次更新事务专用的独立回滚备份目录路径（`<updates_dir>/rollback/<ver>-<ts>`）。
 #[must_use]
 pub fn build_rollback_backup_dir(
     updates_dir: &Path,
@@ -388,7 +342,6 @@ pub fn build_rollback_backup_dir(
         .join(format!("{version_label}-{timestamp_unix_secs}"))
 }
 
-/// 以有界深度、有界条目数且不跟随符号链接的方式安全删除旧版 `runner-*` 目录树。
 fn remove_dir_bounded_no_follow(root: &Path, max_depth: usize, max_entries: usize) -> bool {
     let Ok(root_meta) = fs::symlink_metadata(root) else {
         return false;
@@ -453,11 +406,6 @@ fn remove_dir_bounded_no_follow(root: &Path, max_depth: usize, max_entries: usiz
     all_ok
 }
 
-/// 静默清理历史遗留的临时更新器副本（`updates/tmp/runner-*`，若 `updates/tmp` 为空一并清理）
-/// 与旧版本延迟留存的回滚备份目录（`updates/rollback/*` 以及 `<target_dir>/.update-rollback`）。
-///
-/// 可通过 `keep_backup_dir` 跳过本次即将使用的备份目录；全部清理操作均为尽力而为（best-effort），
-/// 严禁跟随符号链接并对残留目录树施加深度与条目数上限，不会阻断正常启动或更新交接，返回成功清理的条目数。
 #[must_use]
 pub fn cleanup_legacy_updater_artifacts(
     updates_dir: &Path,
@@ -466,7 +414,6 @@ pub fn cleanup_legacy_updater_artifacts(
 ) -> usize {
     let mut cleaned = 0usize;
 
-    // 若 updates_dir 本身是符号链接或非目录，直接跳过，避免穿透到外部目录。
     let updates_is_real_dir = fs::symlink_metadata(updates_dir)
         .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir());
     if !updates_is_real_dir {
@@ -492,7 +439,6 @@ pub fn cleanup_legacy_updater_artifacts(
             else {
                 continue;
             };
-            // 符号链接仅移除链接本身，绝不跟随指向目录。
             let ok = if ft.is_symlink() {
                 fs::remove_file(&path).is_ok()
             } else if ft.is_dir() {
@@ -508,7 +454,6 @@ pub fn cleanup_legacy_updater_artifacts(
                 cleaned += 1;
             }
         }
-        // 若 `updates/tmp` 已为空目录则一并移除（非空时由文件系统拒绝并静默保留）
         let _ = fs::remove_dir(&legacy_tmp_dir);
     }
 
@@ -533,35 +478,24 @@ pub fn cleanup_legacy_updater_artifacts(
     cleaned
 }
 
-/// 隔离暂存目录中单个待替换文件条目。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StagedReplacementEntry {
-    /// 相对目标安装目录的规范化 POSIX 路径。
     pub relative_path: String,
-    /// 隔离暂存目录内已校验完成的文件绝对路径。
     pub staged_path: PathBuf,
-    /// 预期小写十六进制 SHA-256 摘要。
     pub sha256: String,
-    /// 类 Unix 平台是否需要可执行权限位。
     pub executable: bool,
 }
 
-/// 隔离暂存目录内写入的事务性多文件替换清单（`updates/staging/<version>/manifest.json`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StagedTransactionManifest {
-    /// 清单版本号（固定为 `1`）。
     pub schema_version: u32,
-    /// 目标版本号。
     pub target_version: String,
-    /// 待原子替换文件列表。
     pub entries: Vec<StagedReplacementEntry>,
-    /// 需要在更新时同步删除的废弃文件相对路径。
     #[serde(default)]
     pub removed_files: Vec<String>,
 }
 
 impl StagedTransactionManifest {
-    /// 原子写入 `manifest.json` 到指定路径（不跟随符号链接并校验体积上限）。
     pub fn write_to_path(&self, path: &Path) -> UpdaterResult<()> {
         let json = serde_json::to_vec_pretty(self).map_err(|err| {
             UpdaterError::Handoff(format!("failed to serialize staged manifest: {err}"))
@@ -570,44 +504,29 @@ impl StagedTransactionManifest {
     }
 }
 
-/// 落盘于 `updates/pending-update.json` 的延迟重启待应用更新事务。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingUpdateHandoff {
-    /// 协议版本号（固定为 `1`）。
     pub schema_version: u32,
-    /// 目标版本号。
     pub target_version: String,
-    /// 隔离暂存目录（`updates/staging/<version>`）。
     pub staging_dir: PathBuf,
-    /// 隔离暂存目录内的 `manifest.json` 路径。
     pub staged_manifest_path: PathBuf,
-    /// 最终应用目标安装目录。
     pub target_dir: PathBuf,
-    /// 更新完成后重新拉起的宿主主程序路径。
     pub relaunch_exe: PathBuf,
-    /// 安装目录中的原始外部更新器可执行文件路径（交接期原地直接拉起）。
     pub updater_binary: PathBuf,
-    /// 外部更新器运行日志落盘路径（`updates/updater.log`）。
     pub log_file: PathBuf,
-    /// 事务创建 Unix 秒级时间戳。
     pub created_at_unix_secs: u64,
-    /// 事务过期 Unix 秒级时间戳。
     pub expires_at_unix_secs: u64,
-    /// 是否需要 Windows UAC 提权执行。
     pub requires_elevation: bool,
-    /// 传给外部更新器 `--skip-installer-version-sync`（薄启动器自更新时保留游戏安装版本号）。
     #[serde(default)]
     pub skip_installer_version_sync: bool,
 }
 
 impl PendingUpdateHandoff {
-    /// 返回指定 `updates_dir` 下的 `pending-update.json` 默认路径。
     #[must_use]
     pub fn file_path(updates_dir: &Path) -> PathBuf {
         updates_dir.join(PENDING_HANDOFF_FILE_NAME)
     }
 
-    /// 校验结构化字段语法、路径安全边界与时间戳窗口（不依赖磁盘文件存在性）。
     fn validate_fields(&self) -> UpdaterResult<()> {
         if self.schema_version != HANDOFF_SCHEMA_VERSION {
             return Err(UpdaterError::Handoff(format!(
@@ -648,7 +567,6 @@ impl PendingUpdateHandoff {
         Ok(())
     }
 
-    /// 原子落盘 `pending-update.json`（不跟随符号链接并校验字段与体积边界）。
     pub fn persist_atomic(&self, updates_dir: &Path) -> UpdaterResult<PathBuf> {
         validate_path_syntax("updates_dir", updates_dir, false)?;
         self.validate_fields()?;
@@ -660,7 +578,6 @@ impl PendingUpdateHandoff {
         Ok(path)
     }
 
-    /// 从 `updates_dir` 有界读取并校验 `pending-update.json`（若不存在返回 `Ok(None)`，绝不跟随符号链接）。
     pub fn load_if_present(updates_dir: &Path) -> UpdaterResult<Option<Self>> {
         validate_path_syntax("updates_dir", updates_dir, false)?;
         match fs::symlink_metadata(updates_dir) {
@@ -693,7 +610,6 @@ impl PendingUpdateHandoff {
         Ok(Some(parsed))
     }
 
-    /// 删除已交接或失效的 `pending-update.json`（绝不穿越符号链接目录）。
     pub fn remove_if_present(updates_dir: &Path) -> UpdaterResult<()> {
         validate_path_syntax("updates_dir", updates_dir, false)?;
         match fs::symlink_metadata(updates_dir) {
@@ -717,7 +633,6 @@ impl PendingUpdateHandoff {
         }
     }
 
-    /// 校验待应用事务是否合法、未过期且全部必需产物均以非符号链接形态存在于磁盘。
     pub fn validate(&self, now_unix_secs: u64) -> UpdaterResult<()> {
         self.validate_fields()?;
         if now_unix_secs > self.expires_at_unix_secs {
@@ -799,10 +714,6 @@ impl PendingUpdateHandoff {
         Ok(())
     }
 
-    /// 构造外部更新器标准命令行参数列表。
-    ///
-    /// 固定格式：
-    /// `--wait-pid <pid> --wait-timeout-ms <ms> --manifest <path> --target-dir <dir> --backup-dir <dir> --relaunch <exe> --log-file <log>`
     #[must_use]
     pub fn build_launch_args(
         &self,
@@ -836,24 +747,17 @@ impl PendingUpdateHandoff {
     }
 }
 
-/// 外部更新器最终启动计划（直接指向安装目录中的原外部更新器可执行文件与标准参数）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalUpdaterLaunchPlan {
-    /// 安装目录中的原始外部更新器可执行文件路径。
     pub updater_binary: PathBuf,
-    /// 完整命令行参数列表。
     pub args: Vec<String>,
-    /// 是否需要 Windows UAC 提权拉起。
     pub requires_elevation: bool,
 }
 
-/// 外部更新器进程启动抽象（默认走操作系统原生拉起，单元测试可注入记录桩避免实际起进程）。
 pub trait ProcessLauncher: Send + Sync {
-    /// 拉起外部更新器进程并返回可选子进程 PID（UAC `ShellExecuteW` 路径返回 `None`）。
     fn launch(&self, plan: &ExternalUpdaterLaunchPlan) -> UpdaterResult<Option<u32>>;
 }
 
-/// 操作系统原生外部更新器启动器。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemProcessLauncher;
 
@@ -866,7 +770,6 @@ impl ProcessLauncher for SystemProcessLauncher {
         match Command::new(&plan.updater_binary).args(&plan.args).spawn() {
             Ok(child) => Ok(Some(child.id())),
             Err(err) if cfg!(windows) && err.raw_os_error() == Some(740) => {
-                // 目标外部更新器自身声明了 requireAdministrator 清单时，经 ShellExecuteExW("open") 触发 UAC。
                 unbound_updater_core::launch_executable(&plan.updater_binary, &plan.args, None)
                     .map_err(|e| UpdaterError::Handoff(e.to_string()))
             }
@@ -899,7 +802,6 @@ fn launch_elevated(plan: &ExternalUpdaterLaunchPlan) -> UpdaterResult<Option<u32
         .chain(std::iter::once(0))
         .collect();
 
-    // 安全说明：file_wide 与 params_wide 均为以 NUL 结尾的 UTF-16 缓冲区，在调用期间保持有效。
     let hinst = unsafe {
         ShellExecuteW(
             None,
@@ -926,17 +828,11 @@ fn launch_elevated(_plan: &ExternalUpdaterLaunchPlan) -> UpdaterResult<Option<u3
     )))
 }
 
-/// 将参数列表转义为 Windows `ShellExecuteW` 参数串（复用 `unbound-updater-core` 统一实现）。
 #[must_use]
 pub fn format_windows_command_line(args: &[String]) -> String {
     unbound_updater_core::format_windows_command_line(args)
 }
 
-/// 构造外部更新器原地启动计划（[`ExternalUpdaterLaunchPlan`]）。
-///
-/// 本函数直接复用安装目录中的原外部更新器路径与已探测的 [`InstallCapability`]（避免在交接期
-/// 向安装目录写删 `.tmp` 探针），静默清理历史 `updates/tmp/runner-*` 与旧延迟回滚备份目录，
-/// 并在启动参数中传入 `--backup-dir <updates_dir>/rollback/<ver>-<ts>`。
 pub fn prepare_external_updater_launch(
     handoff: &PendingUpdateHandoff,
     updates_dir: &Path,
@@ -977,7 +873,6 @@ pub fn prepare_external_updater_launch(
     })
 }
 
-/// 显式执行提交并拉起外部更新器进程（仅在用户点击立即重启或宿主退出临界区调用）。
 pub fn commit_and_launch_updater(
     handoff: &PendingUpdateHandoff,
     updates_dir: &Path,
@@ -996,9 +891,6 @@ pub fn commit_and_launch_updater(
     Ok(plan)
 }
 
-/// 宿主进程退出钩子（`on_exit`）：检测有效 `pending-update.json` 并在退出临界区拉起外部更新器。
-///
-/// 返回 `Ok(Some(plan))` 表示成功交接外部更新器；`Ok(None)` 表示当前无待应用更新。
 pub fn run_exit_handoff(
     updates_dir: &Path,
     launcher: &dyn ProcessLauncher,
@@ -1011,7 +903,6 @@ pub fn run_exit_handoff(
     Ok(Some(plan))
 }
 
-/// 获取当前系统 Unix 秒级时间戳。
 #[must_use]
 pub fn current_unix_secs() -> u64 {
     SystemTime::now()
@@ -1101,7 +992,6 @@ mod tests {
         let root = unique_dir("exit-hook");
         let (updates_dir, _target_dir, updater_bin, handoff) = make_valid_handoff(&root);
 
-        // 仅落盘，绝不拉起进程
         let saved = handoff.persist_atomic(&updates_dir).unwrap();
         assert!(saved.is_file());
 
@@ -1111,7 +1001,6 @@ mod tests {
         };
         assert!(launched.lock().unwrap().is_empty());
 
-        // 退出钩子触发后才拉起，直接使用安装目录原更新器且零 runner-* 副本创建
         let plan = run_exit_handoff(
             &updates_dir,
             &launcher,
@@ -1179,7 +1068,6 @@ mod tests {
         let root = unique_dir("reuse-cap");
         let (updates_dir, target_dir, updater_bin, handoff) = make_valid_handoff(&root);
 
-        // 传入已知的 RequiresElevationUac，交接期不会再向 target_dir 写入探测文件
         let plan = prepare_external_updater_launch(
             &handoff,
             &updates_dir,
@@ -1191,7 +1079,6 @@ mod tests {
         assert_eq!(plan.updater_binary, updater_bin);
         assert!(plan.requires_elevation);
 
-        // 目标目录内绝不能出现任何 .unbound-updater-write-probe-*.tmp 残留
         let probe_files: Vec<_> = fs::read_dir(&target_dir)
             .unwrap()
             .flatten()
@@ -1203,7 +1090,6 @@ mod tests {
             .collect();
         assert!(probe_files.is_empty());
 
-        // 传入 ManagedReadOnly 时应直接阻断原地交接
         let blocked = prepare_external_updater_launch(
             &handoff,
             &updates_dir,
@@ -1250,9 +1136,7 @@ mod tests {
         )
         .unwrap();
 
-        // 历史 runner-* 与空 updates/tmp 均已清理
         assert!(!legacy_tmp.exists());
-        // 旧版延迟备份与跨卷回落备份均已清理
         assert!(!old_rollback.exists());
         assert!(
             !target_dir
@@ -1260,7 +1144,6 @@ mod tests {
                 .exists()
         );
 
-        // 若 updates/tmp 内存在非 runner-* 文件，则仅清理 runner-* 且保留非空目录
         fs::create_dir_all(&legacy_tmp).unwrap();
         fs::write(legacy_tmp.join("runner-200-0-updater.exe"), b"stale").unwrap();
         let unrelated = legacy_tmp.join("keep.txt");
@@ -1318,7 +1201,6 @@ mod tests {
         let root = unique_dir("field-bounds");
         let (updates_dir, _target_dir, _updater_bin, base) = make_valid_handoff(&root);
 
-        // 1. 路径穿越 `..` 必须被拒绝
         let mut traversal = base.clone();
         traversal.target_dir = root.join("app").join("..").join("escape");
         assert!(matches!(
@@ -1326,7 +1208,6 @@ mod tests {
             Err(UpdaterError::Handoff(_))
         ));
 
-        // 2. NUL 字节路径必须被拒绝
         let mut nul_path = base.clone();
         nul_path.log_file = PathBuf::from(format!("{}/bad\0.log", updates_dir.display()));
         assert!(matches!(
@@ -1334,7 +1215,6 @@ mod tests {
             Err(UpdaterError::Handoff(_))
         ));
 
-        // 3. staged_manifest_path 越出 staging_dir 必须被拒绝
         let mut escaped_manifest = base.clone();
         escaped_manifest.staged_manifest_path = root.join("other-manifest.json");
         assert!(matches!(
@@ -1342,7 +1222,6 @@ mod tests {
             Err(UpdaterError::Handoff(_))
         ));
 
-        // 4. 倒置或超长 TTL 时间戳必须被拒绝
         let mut inverted = base.clone();
         inverted.expires_at_unix_secs = inverted.created_at_unix_secs.saturating_sub(1);
         assert!(matches!(
@@ -1357,7 +1236,6 @@ mod tests {
             Err(UpdaterError::Handoff(_))
         ));
 
-        // 5. 非法启动参数（wait_pid=0 或超限 wait_timeout_ms）必须被拒绝
         assert!(matches!(
             prepare_external_updater_launch(
                 &base,
@@ -1410,7 +1288,6 @@ mod tests {
         let root = unique_dir("symlink-guard");
         let (updates_dir, _target_dir, _updater_bin, handoff) = make_valid_handoff(&root);
 
-        // 1. 目标 pending-update.json 为符号链接时拒绝原子覆写且不修改外部目标
         let victim_file = root.join("victim.txt");
         fs::write(&victim_file, b"untouched").unwrap();
         let handoff_path = PendingUpdateHandoff::file_path(&updates_dir);
@@ -1422,14 +1299,12 @@ mod tests {
         ));
         assert_eq!(fs::read(&victim_file).unwrap(), b"untouched");
 
-        // 2. load_if_present 同样拒绝符号链接文件
         assert!(matches!(
             PendingUpdateHandoff::load_if_present(&updates_dir),
             Err(UpdaterError::Handoff(_))
         ));
         let _ = fs::remove_file(&handoff_path);
 
-        // 3. 旧版 runner-* 清理绝不跟随目录符号链接删除外部目录内容
         let outside_dir = root.join("outside-secret");
         fs::create_dir_all(&outside_dir).unwrap();
         let outside_file = outside_dir.join("keep.txt");

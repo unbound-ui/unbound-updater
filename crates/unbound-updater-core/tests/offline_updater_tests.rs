@@ -1,9 +1,3 @@
-//! 100% 离线确定性集成测试套件。
-//!
-//! 严格围绕公开 API 契约验证：版本比较与通道过滤、SHA-256 正确与篡改拒绝、
-//! `SHA256SUMS.txt` 边界解析、路径穿越拦截、四种 `InstallLayout` 原子替换、
-//! 替换中途失败自动回滚以及历史 `.old` 备份文件清理。
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,7 +15,6 @@ use unbound_updater_core::{
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// 零第三方依赖的 RAII 临时测试目录。
 struct TestTempDir {
     path: PathBuf,
 }
@@ -57,7 +50,6 @@ fn semver_parsing_ordering_and_channel_policy() {
     let v020 = SemVer::parse("0.2.0").expect("parse stable");
     let v030 = SemVer::parse("v0.3.0").expect("parse next minor");
 
-    // 预发布数字标识按数值比较：alpha.2 < alpha.10 < rc.1 < 正式版 < 下一版本
     assert!(v020_alpha < v020_alpha10);
     assert!(v020_alpha10 < v020_rc1);
     assert!(v020_rc1 < v020);
@@ -66,7 +58,6 @@ fn semver_parsing_ordering_and_channel_policy() {
     assert!(!v020.is_prerelease());
     assert_eq!(v020_rc1.to_tag(), "v0.2.0-rc.1");
 
-    // 非法版本号必须报错
     assert!(matches!(
         SemVer::parse("not-a-version"),
         Err(UpdateError::InvalidVersion(_))
@@ -95,7 +86,6 @@ fn semver_parsing_ordering_and_channel_policy() {
         None
     );
 
-    // 通道过滤测试：Stable 过滤预发布，Prerelease 允许选中更高预发布
     let releases = vec![
         ReleaseMetadata::github("pengjiaxusz/demo", "v0.2.0", false).expect("0.2.0"),
         ReleaseMetadata::github("pengjiaxusz/demo", "v0.3.0-rc.1", true).expect("0.3.0-rc.1"),
@@ -237,7 +227,6 @@ fn single_binary_raw_and_archived_layouts_and_old_backup_cleanup() {
     let tmp = TestTempDir::new("single-bin");
     let install_dir = tmp.path();
     fs::write(install_dir.join("bque"), b"old-bque-v0.1.0").expect("write old binary");
-    // 预埋两类历史残留备份与一个无关文件，验证清理边界
     fs::write(install_dir.join("bque.old"), b"stale-1").expect("write .old backup");
     fs::write(install_dir.join("bque.old-99999-0"), b"stale-2").expect("write .old-pid backup");
     fs::write(install_dir.join("keep-me.txt"), b"keep").expect("write unrelated file");
@@ -294,7 +283,6 @@ fn dual_binary_atomic_swap_and_tampered_checksum_rejection() {
     let release =
         ReleaseMetadata::github("pengjiaxusz/pengj-env", "v0.3.0", false).expect("release");
 
-    // 1. 先验证被篡改的归档被拒绝且旧双二进制毫发无损
     let tampered_source = MemoryReleaseSource::new()
         .with_release(release.clone())
         .with_asset(
@@ -332,7 +320,6 @@ fn dual_binary_atomic_swap_and_tampered_checksum_rejection() {
         b"old-gui"
     );
 
-    // 2. 验证校验通过后双二进制同步原子替换成功
     let good_source = MemoryReleaseSource::new()
         .with_release(release.clone())
         .with_asset(
@@ -397,7 +384,6 @@ fn binary_with_assets_atomic_switch_and_missing_assets_abort() {
         layout,
     );
 
-    // 缺失 templates 目录时必须拒绝半升级
     let incomplete_extractor = MemoryArchiveExtractor::new()
         .with_file("pengj-templates/pengj-templates-cli", b"new-cli".to_vec());
     let err = UpdaterEngine::new(source.clone(), incomplete_extractor)
@@ -409,7 +395,6 @@ fn binary_with_assets_atomic_switch_and_missing_assets_abort() {
         b"old-cli-v0.96"
     );
 
-    // 完整包应原子切换可执行文件与 templates/ 目录（且移除过时模板文件）
     let full_extractor = MemoryArchiveExtractor::new()
         .with_file(
             "pengj-templates/pengj-templates-cli",
@@ -510,7 +495,6 @@ fn mid_flight_swap_failure_automatically_rolls_back_previous_entries() {
     )
     .expect("write old assets");
 
-    // 锁定父目录为只读，使第二步替换资源目录时必定失败，从而验证第一步已替换的二进制自动回滚
     fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o555)).expect("lock dir");
 
     let archive = b"bundle-v2".to_vec();
@@ -544,7 +528,6 @@ fn mid_flight_swap_failure_automatically_rolls_back_previous_entries() {
         .update(&config)
         .expect_err("second swap failure must return InstallFailed");
 
-    // 恢复权限以便断言读取与析构清理
     let _ = fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o755));
 
     match err {
@@ -554,7 +537,6 @@ fn mid_flight_swap_failure_automatically_rolls_back_previous_entries() {
         other => panic!("expected InstallFailed, got: {other:?}"),
     }
 
-    // 核心断言：第一步被替换过的二进制已自动恢复为旧版本内容
     assert_eq!(
         fs::read(bin_dir.join("tool")).expect("read rolled-back binary"),
         b"original-v1-binary"
@@ -579,7 +561,6 @@ fn check_dry_run_and_up_to_date_short_circuit() {
     assert_eq!(check.latest, "1.5.0");
     assert_eq!(check.latest_tag, "v1.5.0");
 
-    // 已是最新时直接跳过，不触发任何下载
     let up_to_date_cfg = UpdateConfig::new(
         "pengjiaxusz/demo",
         "1.5.0",
@@ -595,7 +576,6 @@ fn check_dry_run_and_up_to_date_short_circuit() {
     assert!(skipped.skipped_up_to_date);
     assert!(skipped.replaced_paths.is_empty());
 
-    // 演习模式返回计划路径且不触发下载
     let mut dry_cfg = up_to_date_cfg;
     dry_cfg.current_version = String::from("1.0.0");
     dry_cfg.dry_run = true;
@@ -604,7 +584,6 @@ fn check_dry_run_and_up_to_date_short_circuit() {
     assert!(!dry.skipped_up_to_date);
     assert_eq!(dry.replaced_paths, vec![tmp.path().join("demo")]);
 
-    // 平台坐标工具基本验证
     let target = PlatformTarget::current().expect("detect current target");
     assert!(
         target
@@ -651,7 +630,6 @@ fn asset_verified_dual_channel_skips_draft_and_unready_platform_releases() {
         .with_release(stable_both);
     let engine = UpdaterEngine::new(source, MemoryArchiveExtractor::new());
 
-    // Windows 在 Preview 通道可正常发现 v1.3.0-rc.1
     let win_report = engine
         .check_with_required_assets(
             "unbound-ui/demo",
@@ -664,7 +642,6 @@ fn asset_verified_dual_channel_skips_draft_and_unready_platform_releases() {
     assert_eq!(win_report.latest_tag, "v1.3.0-rc.1");
     assert!(win_report.prerelease);
 
-    // Linux 在 Preview 通道因 v1.3.0-rc.1 缺资产，跳过后最高就绪版本为 v1.2.0，静默返回无更新且绝不报错
     let linux_ready = engine
         .find_ready_release(
             "unbound-ui/demo",
@@ -685,7 +662,6 @@ fn asset_verified_dual_channel_skips_draft_and_unready_platform_releases() {
         .expect("linux check");
     assert!(!linux_report.update_available);
 
-    // Stable 通道忽略 Preview（v1.3.0-rc.1）与草稿（v2.0.0），对 1.1.0 仅选中 v1.2.0
     let stable_report = engine
         .check_with_required_assets(
             "unbound-ui/demo",
@@ -699,7 +675,6 @@ fn asset_verified_dual_channel_skips_draft_and_unready_platform_releases() {
     assert!(!stable_report.prerelease);
 }
 
-/// 确定性离线验签测试桩：以载荷 SHA-256 重复两次构成 128 位十六进制测试签名。
 struct Sha256TestVerifier;
 
 impl Sha256TestVerifier {
@@ -831,21 +806,18 @@ fn channel_index_rejects_tampered_missing_and_invalid_fields() {
     let sig = Sha256TestVerifier::sign_hex(&index.canonical_signing_bytes());
     index.signature_ed25519_hex = Some(sig);
 
-    // 1. 篡改 sequence 字段后验签必须失败
     let tampered_json = index.to_json_pretty().replace("42", "41");
     assert!(matches!(
         parse_and_verify_channel_index(&tampered_json, &Sha256TestVerifier),
         Err(UpdateError::Signature(_))
     ));
 
-    // 2. 缺失签名必须 Fail-Closed 拒绝
     let unsigned_json = sample_channel_index().to_json_pretty();
     assert!(matches!(
         parse_and_verify_channel_index(&unsigned_json, &Sha256TestVerifier),
         Err(UpdateError::Signature(_))
     ));
 
-    // 3. 签名格式非法必须拒绝
     let bad_sig_json = index
         .to_json_pretty()
         .replace(index.signature_ed25519_hex.as_deref().unwrap(), "not-hex");
@@ -854,7 +826,6 @@ fn channel_index_rejects_tampered_missing_and_invalid_fields() {
         Err(UpdateError::Signature(_))
     ));
 
-    // 4. HTML 与非 JSON 必须拒绝
     assert!(matches!(
         ChannelIndex::from_json("<!DOCTYPE html><html><body>blocked</body></html>"),
         Err(UpdateError::InvalidManifest(_))
@@ -864,7 +835,6 @@ fn channel_index_rejects_tampered_missing_and_invalid_fields() {
         Err(UpdateError::InvalidManifest(_))
     ));
 
-    // 5. 缺少必填字段（sequence / repo / generated_at / channels / manifest_url）必须拒绝
     let missing_sequence = r#"{
         "schema_version": 1,
         "repo": "unbound-ui/demo",
@@ -897,7 +867,6 @@ fn channel_index_rejects_tampered_missing_and_invalid_fields() {
         Err(UpdateError::InvalidManifest(_))
     ));
 
-    // 6. stable 通道不允许预发布版本
     let prerelease_in_stable = r#"{
         "schema_version": 1,
         "repo": "unbound-ui/demo",
@@ -917,7 +886,6 @@ fn channel_index_rejects_tampered_missing_and_invalid_fields() {
         Err(UpdateError::InvalidManifest(_))
     ));
 
-    // 7. 未知 schema_version 与非法 SHA-256 摘要必须拒绝
     let bad_schema = r#"{
         "schema_version": 99,
         "repo": "unbound-ui/demo",
@@ -989,4 +957,25 @@ fn releases_json_parser_surfaces_explicit_errors_for_invalid_payloads() {
         ),
         Err(UpdateError::InvalidManifest(_))
     ));
+}
+
+#[test]
+fn doc_example_offline_quick_check() {
+    use unbound_updater_core::{
+        MemoryArchiveExtractor, MemoryReleaseSource, ReleaseMetadata, UpdaterEngine, VersionPolicy,
+    };
+
+    let release = ReleaseMetadata::github("unbound-ui/unbound-updater", "v0.2.0", false).unwrap();
+    let source = MemoryReleaseSource::new().with_release(release);
+    let engine = UpdaterEngine::new(source, MemoryArchiveExtractor::new());
+
+    let report = engine
+        .check(
+            "unbound-ui/unbound-updater",
+            "0.1.0",
+            &VersionPolicy::stable(),
+        )
+        .unwrap();
+    assert!(report.update_available);
+    assert_eq!(report.latest_tag, "v0.2.0");
 }

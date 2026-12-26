@@ -1,5 +1,3 @@
-//! 增量更新清单协议、二进制差分引擎、事务性原子替换与 CLI 端到端离线集成测试。
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -14,7 +12,6 @@ use unbound_updater_core::{
 
 static DELTA_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// 零第三方依赖的 RAII 临时测试目录。
 struct TempDir {
     path: PathBuf,
 }
@@ -70,14 +67,12 @@ fn pack_manifest_reuses_immutable_urls_generates_deltas_and_detects_removals() {
 
     let runtime_blob = deterministic_bytes(0xAA01, 32_768);
     let app_v1 = deterministic_bytes(0xBB01, 40_960);
-    // 构造 v2：对 app_v1 做小幅插入与偏移改动（模拟常规小版本更新）
     let mut app_v2 = Vec::with_capacity(app_v1.len() + 128);
     app_v2.extend_from_slice(&app_v1[..12_000]);
     app_v2.extend_from_slice(&[0x55; 128]);
     app_v2.extend_from_slice(&app_v1[12_000..]);
     app_v2[2_000] = app_v2[2_000].wrapping_add(7);
 
-    // 构造完全随机替换的文件，用于验证超阈值（>70%）时自动省略补丁
     let random_v1 = deterministic_bytes(0xCC01, 8_192);
     let random_v2 = deterministic_bytes(0xDD02, 8_192);
 
@@ -123,7 +118,6 @@ fn pack_manifest_reuses_immutable_urls_generates_deltas_and_detects_removals() {
     };
     let v2_report = pack_manifest(&v2_opts).expect("pack v2 manifest");
 
-    // 不可变组件 runtime/libcore.so 必须复用 v1 的 URL，且不在 v2_out 中重复输出
     assert_eq!(v2_report.reused_files, 1);
     assert_eq!(v2_report.emitted_files, 3);
     assert_eq!(v2_report.emitted_deltas, 1);
@@ -142,7 +136,6 @@ fn pack_manifest_reuses_immutable_urls_generates_deltas_and_detects_removals() {
             .starts_with("https://example.invalid/releases/v1.0.0/")
     );
 
-    // bin/app 产出差分补丁，bin/volatile.bin 因超阈值被自动省略
     assert_eq!(v2_report.manifest.deltas.len(), 1);
     let app_delta = &v2_report.manifest.deltas[0];
     assert_eq!(app_delta.target_path, "bin/app");
@@ -150,17 +143,14 @@ fn pack_manifest_reuses_immutable_urls_generates_deltas_and_detects_removals() {
     assert_eq!(app_delta.algorithm, DELTA_ALGORITHM_V1);
     assert!(app_delta.patch_size < (app_v2.len() as u64) / 10);
 
-    // removed_files 准确捕获废弃文件
     assert_eq!(
         v2_report.manifest.removed_files,
         vec![String::from("legacy/deprecated.dat")]
     );
 
-    // verify_manifest_assets 校验 v2_out 中的全部新产出资产（3 个单文件 + 1 个补丁）
     let checked = verify_manifest_assets(&v2_report.manifest, &v2_out).expect("verify v2 assets");
     assert_eq!(checked, 4);
 
-    // JSON 序列化往返一致
     let reparsed =
         UpdateManifest::from_json(&v2_report.manifest.to_json_pretty()).expect("roundtrip json");
     assert_eq!(reparsed, v2_report.manifest);
@@ -215,7 +205,6 @@ fn apply_manifest_update_supports_delta_skip_remove_and_automatic_fallback() {
     })
     .expect("pack v2");
 
-    // 将 v2_out 中所有产出注入离线 MemoryReleaseSource
     let mut source = MemoryReleaseSource::new();
     for entry in fs::read_dir(&v2_out).expect("read v2_out") {
         let entry = entry.expect("dir entry");
@@ -227,7 +216,6 @@ fn apply_manifest_update_supports_delta_skip_remove_and_automatic_fallback() {
         source = source.with_asset(format!("https://cdn.invalid/v2/{name}"), bytes);
     }
 
-    // 场景 1：正常增量更新（Skip + ApplyDelta + DownloadFull + Remove）
     let client_a = tmp.path().join("client-normal");
     write_file(&client_a, "runtime/engine.bin", &runtime_blob);
     write_file(&client_a, "bin/app", &app_v1);
@@ -257,7 +245,6 @@ fn apply_manifest_update_supports_delta_skip_remove_and_automatic_fallback() {
         b"hello-v2"
     );
 
-    // 场景 2：本地基线文件被篡改 -> 规划器自动降级该文件为 DownloadFull，仍跳过未变动 runtime
     let client_b = tmp.path().join("client-tampered-base");
     write_file(&client_b, "runtime/engine.bin", &runtime_blob);
     write_file(&client_b, "bin/app", b"corrupted-local-baseline");
@@ -279,7 +266,6 @@ fn apply_manifest_update_supports_delta_skip_remove_and_automatic_fallback() {
         app_v2
     );
 
-    // 场景 3：远端差分补丁下载损坏 -> 自动单文件无缝回退至 fallback_full 并落盘成功
     let client_c = tmp.path().join("client-corrupted-patch");
     write_file(&client_c, "runtime/engine.bin", &runtime_blob);
     write_file(&client_c, "bin/app", &app_v1);
@@ -313,7 +299,6 @@ fn atomic_file_transaction_preverifies_sha256_and_rolls_back_replacements_and_re
     write_file(&app_dir, "gone/b.bin", b"v1-b");
     write_file(&stage_dir, "a.bin", b"v2-a");
 
-    // 1. 预校验 SHA-256 不匹配时在动盘前直接中止
     let bad_rep = vec![FileReplacement {
         staged: stage_dir.join("a.bin"),
         dest: app_dir.join("keep/a.bin"),
@@ -326,7 +311,6 @@ fn atomic_file_transaction_preverifies_sha256_and_rolls_back_replacements_and_re
     assert_eq!(fs::read(app_dir.join("keep/a.bin")).unwrap(), b"v1-a");
     assert_eq!(fs::read(app_dir.join("gone/b.bin")).unwrap(), b"v1-b");
 
-    // 2. 注入删除阶段失败（Unix 只读父目录），验证此前已替换与已删除文件全部逆序回滚
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -362,7 +346,6 @@ fn atomic_file_transaction_preverifies_sha256_and_rolls_back_replacements_and_re
             other => panic!("expected InstallFailed, got {other:?}"),
         }
 
-        // 旧文件完整恢复、新增文件被撤销、先删除的 gone/b.bin 也从 .bak 完整恢复
         assert_eq!(fs::read(app_dir.join("keep/a.bin")).unwrap(), b"v1-a");
         assert!(!app_dir.join("added/new.bin").exists());
         assert_eq!(fs::read(app_dir.join("gone/b.bin")).unwrap(), b"v1-b");
@@ -457,7 +440,6 @@ fn manifest_rejects_path_traversal_duplicates_and_supports_signature_hook() {
         Err(UpdateError::InvalidManifest(_))
     ));
 
-    // Ed25519 验签抽象接缝验证
     let sig = "a".repeat(128);
     let signed_json = format!(
         r#"{{
@@ -520,7 +502,6 @@ fn cli_end_to_end_pack_verify_and_delta_roundtrip() {
     write_file(&v2_root, "runtime/shared.dat", &runtime_data);
     write_file(&v2_root, "bin/main", &app_v2);
 
-    // 1. CLI pack-manifest v1
     let st1 = Command::new(bin)
         .args([
             "pack-manifest",
@@ -547,7 +528,6 @@ fn cli_end_to_end_pack_verify_and_delta_roundtrip() {
         String::from_utf8_lossy(&st1.stderr)
     );
 
-    // 2. CLI pack-manifest v2（带历史清单、基线目录、差分目标与压缩）
     let v1_manifest = v1_out.join("update-manifest.json");
     let v2_manifest = v2_out.join("custom-manifest.json");
     let st2 = Command::new(bin)
@@ -589,7 +569,6 @@ fn cli_end_to_end_pack_verify_and_delta_roundtrip() {
     assert!(stdout2.contains("reused=1"));
     assert!(stdout2.contains("deltas=1"));
 
-    // 3. CLI verify-manifest（含资产校验与增量计划演练）
     let st3 = Command::new(bin)
         .args([
             "verify-manifest",
@@ -613,7 +592,6 @@ fn cli_end_to_end_pack_verify_and_delta_roundtrip() {
     assert!(stdout3.contains("skip=1"));
     assert!(stdout3.contains("delta=1"));
 
-    // 4. CLI generate-delta & apply-delta 独立闭环
     let patch_file = tmp.path().join("main.pjdelta");
     let restored_file = tmp.path().join("main-restored");
     let st4 = Command::new(bin)
@@ -656,7 +634,6 @@ fn cli_end_to_end_pack_verify_and_delta_roundtrip() {
     );
     assert_eq!(fs::read(&restored_file).expect("read restored"), app_v2);
 
-    // 额外确认库级 generate_delta/apply_delta 与 CLI 结果逐字节一致
     let lib_patch = generate_delta(&app_v1, &app_v2).expect("lib delta");
     assert_eq!(fs::read(&patch_file).expect("read cli patch"), lib_patch);
     assert_eq!(apply_delta(&app_v1, &lib_patch).expect("lib apply"), app_v2);
@@ -667,7 +644,6 @@ fn cli_decompress_roundtrips_pjlz_and_rejects_corrupted_inputs() {
     let tmp = TempDir::new("cli-decompress");
     let bin = env!("CARGO_BIN_EXE_unbound-updater");
 
-    // 1. --help 入口可用且展示 decompress 用法
     let help_top = Command::new(bin)
         .arg("--help")
         .output()
@@ -684,7 +660,6 @@ fn cli_decompress_roundtrips_pjlz_and_rejects_corrupted_inputs() {
         String::from_utf8_lossy(&help_sub.stdout).contains("USAGE: unbound-updater decompress")
     );
 
-    // 2. 构造确定性压缩载荷并用位置参数解压（验证自动创建嵌套父目录）
     let mut payload = Vec::new();
     for i in 0u8..128 {
         payload.extend_from_slice(b"pengj-updater-cli-decompress-payload-");
@@ -710,7 +685,6 @@ fn cli_decompress_roundtrips_pjlz_and_rejects_corrupted_inputs() {
     );
     assert_eq!(fs::read(&out_pos).expect("read restored pos"), payload);
 
-    // 3. 具名参数（--in / --out）与 --expected-sha256 核验
     let out_named = tmp.path().join("named/restored.bin");
     let expected_sha = sha256_hex(&payload);
     let st_named = Command::new(bin)
@@ -732,7 +706,6 @@ fn cli_decompress_roundtrips_pjlz_and_rejects_corrupted_inputs() {
     );
     assert_eq!(fs::read(&out_named).expect("read restored named"), payload);
 
-    // 4. 损坏魔数头必须返回非零错误码且不落盘输出文件
     let mut bad_magic = compressed.clone();
     bad_magic[0] ^= 0xFF;
     let bad_magic_file = tmp.path().join("bad-magic.pjlz");
@@ -750,7 +723,6 @@ fn cli_decompress_roundtrips_pjlz_and_rejects_corrupted_inputs() {
     assert!(String::from_utf8_lossy(&st_bad_magic.stderr).contains("error:"));
     assert!(!bad_magic_out.exists());
 
-    // 5. 截断流必须返回非零错误码且不落盘输出文件
     let trunc_file = tmp.path().join("truncated.pjlz");
     fs::write(&trunc_file, &compressed[..compressed.len() - 3]).expect("write truncated");
     let trunc_out = tmp.path().join("should-not-exist-trunc.bin");
@@ -766,7 +738,6 @@ fn cli_decompress_roundtrips_pjlz_and_rejects_corrupted_inputs() {
     assert!(String::from_utf8_lossy(&st_trunc.stderr).contains("error:"));
     assert!(!trunc_out.exists());
 
-    // 6. 超出 --max-bytes 安全上限必须拒绝且不落盘
     let limit_out = tmp.path().join("should-not-exist-limit.bin");
     let st_limit = Command::new(bin)
         .args([

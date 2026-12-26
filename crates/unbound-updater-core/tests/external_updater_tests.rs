@@ -1,9 +1,3 @@
-//! 通用外部更新器执行体（`external_updater`）端到端集成测试。
-//!
-//! 通过 [`ExternalUpdaterRuntime`] 高层策略接缝驱动真实临时目录上的完整 CLI 协议、
-//! PID 等待、单文件 `rename` 占锁重试与回滚、跨卷 `EXDEV` 自动回落、独立备份目录保原名、
-//! 延迟清理、自更新场景、单包模式对齐以及日志落盘行为。
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -123,21 +117,13 @@ fn lock_io_error() -> io::Error {
 
 #[derive(Default)]
 struct FakeRuntime {
-    /// 每个 PID 仍需保持存活的轮询次数（`u32::MAX` 表示永不退出）。
     pid_alive_polls: Mutex<BTreeMap<u32, u32>>,
-    /// 每个 `rename` 源路径返回占锁错误的剩余次数（`u32::MAX` 表示持续占锁）。
     locked_renames: Mutex<BTreeMap<PathBuf, u32>>,
-    /// 目标路径命中这些前缀时返回跨卷错误（`EXDEV` / `ERROR_NOT_SAME_DEVICE`）。
     cross_device_dest_prefixes: Mutex<Vec<PathBuf>>,
-    /// 源路径命中这些前缀时返回跨卷错误（`EXDEV` / `ERROR_NOT_SAME_DEVICE`）。
     cross_device_src_prefixes: Mutex<Vec<PathBuf>>,
-    /// 记录所有休眠调用时长。
     sleeps: Mutex<Vec<Duration>>,
-    /// 记录所有重拉调用 `(exe, working_dir)`。
     relaunches: Mutex<Vec<(PathBuf, PathBuf)>>,
-    /// 记录所有 ARP 版本同步调用 `(app_id, per_machine, version)`。
     arp_updates: Mutex<Vec<(String, bool, String)>>,
-    /// 可选注入的 ARP 同步错误消息。
     arp_error: Mutex<Option<String>>,
 }
 
@@ -371,7 +357,6 @@ fn manifest_mode_applies_with_external_backup_dir_deferred_cleanup_and_zero_suff
     );
     assert!(!target_dir.join("legacy/obsolete.dat").exists());
 
-    // 独立备份目录保留原始相对路径与文件名，且事务提交后不被同秒批量删除
     assert_eq!(fs::read(backup_dir.join("bin/app")).unwrap(), b"app-v1");
     assert_eq!(
         fs::read(backup_dir.join("bin/updater")).unwrap(),
@@ -384,7 +369,6 @@ fn manifest_mode_applies_with_external_backup_dir_deferred_cleanup_and_zero_suff
     assert_no_ransom_like_suffixes(&target_dir);
     assert_no_ransom_like_suffixes(&backup_dir);
 
-    // 模拟下次启动延迟清理历史备份目录
     assert_eq!(cleanup_stale_backup_dirs(&rollback_root, None), 1);
     assert!(!backup_dir.exists());
 
@@ -623,7 +607,6 @@ fn manifest_mode_rolls_back_in_reverse_order_on_mid_transaction_write_failure() 
     let backup_dir = tmp.path().join("rollback/2.0.0");
 
     write_file(&target_dir, "bin/app", b"app-v1-intact");
-    // 在目标目录放置与第二条写入路径父目录同名的普通文件，确定性触发中途落盘失败
     write_file(&target_dir, "blocker", b"regular-file-blocking-dir");
 
     let staged_app = write_file(&staging_dir, "app", b"app-v2");
@@ -870,7 +853,6 @@ fn cross_device_backup_and_staged_fallback_works_and_cleans_up_on_next_run() {
     assert!(!target_dir.join(CROSS_DEVICE_STAGING_DIR_NAME).exists());
     assert_no_ransom_like_suffixes(&target_dir);
 
-    // 触发下一次更新：前置清理应自动移除上一次回落备份批次
     let staged_v3 = write_file(&staging_dir, "updater-v3.exe", b"updater-v3");
     let manifest_v3 = StagedTransactionManifest {
         schema_version: STAGED_MANIFEST_SCHEMA_VERSION,
@@ -998,7 +980,6 @@ fn single_package_fallback_uses_backup_dir_deferred_cleanup_and_no_bak_suffix() 
     assert!(runtime.relaunches().is_empty());
     assert_eq!(fs::read(&target_bin).unwrap(), new_bytes);
 
-    // 原文件以原名保留在独立备份目录中，目标目录零 .bak-* / .old-* / .incoming-* 痕迹
     assert_eq!(fs::read(backup_dir.join("my-app")).unwrap(), b"old-binary");
     assert_no_ransom_like_suffixes(&target_dir);
     assert_no_ransom_like_suffixes(&backup_dir);
@@ -1056,10 +1037,8 @@ fn cli_arg_validation_rejects_invalid_flag_combinations() {
     let opts = ExternalUpdaterOptions::default();
     let valid_sha = sha256_hex(b"ok");
 
-    // 缺少 --target-dir
     assert!(parse_args(&[s("--manifest"), s("m.json")], &opts).is_err());
 
-    // 同时传入 --manifest 与 --package
     assert!(
         parse_args(
             &[
@@ -1077,10 +1056,8 @@ fn cli_arg_validation_rejects_invalid_flag_combinations() {
         .is_err()
     );
 
-    // 既未传 --manifest 也未传 --package
     assert!(parse_args(&[s("--target-dir"), s("/tmp/app")], &opts).is_err());
 
-    // --package 缺少 --expected-sha256
     assert!(
         parse_args(
             &[s("--package"), s("p.bin"), s("--target-dir"), s("/tmp/app")],
@@ -1089,7 +1066,6 @@ fn cli_arg_validation_rejects_invalid_flag_combinations() {
         .is_err()
     );
 
-    // --expected-sha256 长度非法
     assert!(
         parse_args(
             &[
@@ -1105,7 +1081,6 @@ fn cli_arg_validation_rejects_invalid_flag_combinations() {
         .is_err()
     );
 
-    // --expected-sha256 不能与 --manifest 混用
     assert!(
         parse_args(
             &[
@@ -1121,7 +1096,6 @@ fn cli_arg_validation_rejects_invalid_flag_combinations() {
         .is_err()
     );
 
-    // --backup-dir 为空或与 --target-dir 相同
     assert!(
         parse_args(
             &[
@@ -1151,7 +1125,6 @@ fn cli_arg_validation_rejects_invalid_flag_combinations() {
         .is_err()
     );
 
-    // 未知参数与非法数值
     assert!(
         parse_args(
             &[

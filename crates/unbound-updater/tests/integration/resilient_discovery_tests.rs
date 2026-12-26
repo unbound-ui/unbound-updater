@@ -1,5 +1,3 @@
-//! 多途径弹性发现、防冻结高水位线、精确 404 语义与安全禁回退集成测试（零外网依赖）。
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -230,7 +228,6 @@ fn multi_source_discovery_picks_highest_sequence_and_blocks_replay() {
         Some(6)
     );
 
-    // 同一仓库回放陈旧合法签名索引（sequence=5 < 高水位 6）必须被拒绝
     let replay_url = spawn_single_response_server(
         "200 OK",
         "application/json",
@@ -254,7 +251,6 @@ fn multi_source_discovery_picks_highest_sequence_and_blocks_replay() {
         UpdaterError::CoreUpdate(UpdateError::Signature(_))
     ));
 
-    // 不同仓库高水位严格隔离，不受 demo-app 高水位 6 影响
     let other_body = make_signed_channel_index(
         &signing_key,
         "unbound-ui/other-app",
@@ -291,7 +287,6 @@ fn multi_source_discovery_picks_highest_sequence_and_blocks_replay() {
         .expect("other update found");
     assert_eq!(other_res.index_sequence, Some(1));
 
-    // 显式维护重置单仓库高水位后，允许重新接收较低序号
     assert!(store.reset_repo("unbound-ui/demo-app").expect("reset repo"));
     let after_reset_url = spawn_single_response_server(
         "200 OK",
@@ -370,7 +365,6 @@ fn channel_index_missing_platform_returns_up_to_date_while_endpoint_404_errors()
         Ed25519ManifestVerifier::from_public_key_hex(Some(&pub_hex)).expect("valid verifier"),
     );
 
-    // 发版窗口期：索引已确认 v3.0.0 存在，但 linux-x64 清单尚未上传 -> 静默返回 Ok(None)
     let window_body = make_signed_channel_index(
         &signing_key,
         "unbound-ui/demo-app",
@@ -401,7 +395,6 @@ fn channel_index_missing_platform_returns_up_to_date_while_endpoint_404_errors()
         .expect("release build window must not error");
     assert!(window_res.is_none());
 
-    // 发现端点自身 404 -> 显式返回结构化 404 错误（非 Ok(None)）
     let api_404_url = spawn_single_response_server(
         "404 Not Found",
         "application/json",
@@ -547,7 +540,6 @@ fn security_and_integrity_errors_never_fall_back_to_unsigned_full_package() {
         discovery_high_water_path: None,
     };
 
-    // 1. 验签失败 -> 严禁回退整包
     let bad_sig_hits = Arc::new(AtomicUsize::new(0));
     let other_key = SigningKey::from_bytes(&[0x99u8; 32]);
     let bad_sig_manifest = make_signed_manifest_json(&other_key, "2.1.0", "stable", "linux-x64");
@@ -570,7 +562,6 @@ fn security_and_integrity_errors_never_fall_back_to_unsigned_full_package() {
     ));
     assert_eq!(bad_sig_hits.load(Ordering::SeqCst), 0);
 
-    // 2. 版本降级 -> 严禁回退整包
     let downgrade_hits = Arc::new(AtomicUsize::new(0));
     let downgrade_manifest =
         make_signed_manifest_json(&signing_key, "1.9.0", "stable", "linux-x64");
@@ -593,7 +584,6 @@ fn security_and_integrity_errors_never_fall_back_to_unsigned_full_package() {
     ));
     assert_eq!(downgrade_hits.load(Ordering::SeqCst), 0);
 
-    // 3. 疑似劫持 -> 严禁回退整包
     let hijack_hits = Arc::new(AtomicUsize::new(0));
     let fetcher = StubManifestFetcher {
         manifest_result: Mutex::new(Some(Err(UpdaterError::suspected_hijack(
@@ -609,7 +599,6 @@ fn security_and_integrity_errors_never_fall_back_to_unsigned_full_package() {
     assert!(err.is_suspected_hijack());
     assert_eq!(hijack_hits.load(Ordering::SeqCst), 0);
 
-    // 4. 发布公钥在 release 模式下缺钥 Fail-Closed
     assert!(matches!(
         resolve_configured_release_key(None, true),
         Err(UpdateError::Signature(_))
@@ -824,7 +813,6 @@ fn github_api_discovery_uses_mirror_when_origin_fails_and_respects_direct_only()
         .map(|(prefix, _)| prefix.to_string())
         .unwrap();
 
-    // 模拟不可达 origin（立即返回 503），启用镜像时应通过镜像成功发现新版本
     let origin_503 = spawn_single_response_server(
         "503 Service Unavailable",
         "text/plain",
@@ -866,7 +854,6 @@ fn github_api_discovery_uses_mirror_when_origin_fails_and_respects_direct_only()
     assert_eq!(discovered.tag, "v2.5.0");
     assert_eq!(discovered.source, DiscoverySource::GitHubApi);
 
-    // DirectOnly 模式下不得走镜像，必须直连并暴露 origin 503 错误
     let origin_503_direct = spawn_single_response_server(
         "503 Service Unavailable",
         "text/plain",
@@ -981,7 +968,6 @@ fn stable_discovery_races_latest_manifest_and_api_concurrently() {
         signature_ed25519_hex: None,
     };
 
-    // 场景 A：API 慢响应 2s，latest manifest 立即返回 -> 竞速应在 <800ms 内由 latest manifest 胜出
     let fast_latest = spawn_single_response_server(
         "200 OK",
         "application/json",
@@ -1018,7 +1004,6 @@ fn stable_discovery_races_latest_manifest_and_api_concurrently() {
         "latest manifest should win race without waiting for 2s slow API, took {elapsed:?}"
     );
 
-    // 场景 B：latest manifest 慢响应 2s，API 立即返回 -> 竞速应在 <800ms 内由 API 胜出
     let slow_latest = spawn_single_response_server(
         "200 OK",
         "application/json",

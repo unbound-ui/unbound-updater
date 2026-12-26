@@ -1,22 +1,3 @@
-//! 多途径弹性版本发现、仲裁防回放与目标平台资产就绪校验模块。
-//!
-//! 协同执行三条发现路径：
-//! 1. **静态通道索引并发竞速择优**（`channel_index_urls` + 仓库默认固定资产
-//!    `https://github.com/{repo}/releases/download/channel-index/update-channels.json`，
-//!    自动走镜像池 + 直连，强制 Ed25519 验签）：首条合法结果到达后在短聚合窗口内按最高
-//!    `sequence` / `SemVer` 择优，并通过本地持久化高水位线（按 `repo` 隔离）拒绝回放降级；
-//! 2. **`Stable` 通道最新平台清单与 GitHub Releases API 并发竞速**：
-//!    - 途径 2：经镜像池 + 原站并发竞速拉取
-//!      `https://github.com/{repo}/releases/latest/download/update-manifest-{platform}.json`
-//!      （配置验签器时强制 Ed25519 验签）；
-//!    - 途径 3：经镜像池 + 原站并发竞速查询
-//!      `https://api.github.com/repos/{repo}/releases?per_page=20`（带 `ETag` 缓存且异常/HTML/非法响应绝不写入缓存）；
-//!    - 两条路径并发执行，首个返回合法结果的途径立即胜出并取消慢路径，避免直连单点故障阻塞检查更新。
-//!
-//! 404 精确语义：仅在已确认目标版本存在但当前平台清单尚未就绪（发版窗口期）时静默返回
-//! `Ok(None)`；发现端点本身 404 或全部发现源均失败时返回结构化错误（区分 404 / 403·429 限流 /
-//! 疑似劫持 / 离线）。
-
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -39,55 +20,38 @@ use crate::error::{UpdaterError, UpdaterResult};
 use crate::network::profile::write_file_atomic_private;
 use crate::network::transport::{ExpectedContentKind, MirrorHttpClient, MirrorRequestOptions};
 
-/// GitHub Releases API 单页拉取数量上限。
 pub const GITHUB_RELEASES_API_PER_PAGE: usize = 20;
 
-/// 默认静态通道索引固定 Release Tag。
 pub const DEFAULT_CHANNEL_INDEX_TAG: &str = "channel-index";
 
-/// 首条合法静态通道索引到达后的默认短聚合等待窗口（毫秒）。
 pub const DEFAULT_DISCOVERY_AGGREGATION_WINDOW_MS: u64 = 300;
 
-/// 本地持久化发现高水位线默认文件名（落盘于 `updates_dir`）。
 pub const DISCOVERY_HIGH_WATER_MARK_FILE_NAME: &str = "discovery-high-water.json";
 
-/// 本地持久化 ETag 发现缓存默认文件名（落盘于 `updates_dir`）。
 pub const DISCOVERY_ETAG_CACHE_FILE_NAME: &str = "discovery-etag-cache.json";
 
-/// 内存与持久化 ETag 缓存最大 URL 条目数。
 pub const MAX_ETAG_CACHE_ENTRIES: usize = 64;
 
-/// 单个 ETag 请求头值最大字节长度。
 pub const MAX_ETAG_VALUE_BYTES: usize = 512;
 
-/// 单个 ETag 缓存条目允许保存的最大发布版本数。
 pub const MAX_ETAG_CACHE_RELEASES_PER_ENTRY: usize = 100;
 
-/// 持久化 ETag 缓存文件读写体积硬上限（512 KiB）。
 pub const MAX_ETAG_CACHE_FILE_BYTES: usize = 512 * 1024;
 
-/// 持久化发现高水位线文件读写体积硬上限（256 KiB）。
 pub const MAX_HIGH_WATER_STORE_BYTES: usize = 256 * 1024;
 
-/// 持久化发现高水位线最大仓库条目数。
 pub const MAX_HIGH_WATER_STORE_REPOS: usize = 1024;
 
-/// 发现端点单次 HTTP 响应体最大允许字节数（4 MiB）。
 pub const MAX_DISCOVERY_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
-/// 缓存键 URL 最大字节长度。
 const MAX_CACHE_URL_BYTES: usize = 2048;
 
-/// 仓库标识最大字节长度。
 const MAX_REPO_KEY_BYTES: usize = 256;
 
-/// 高水位线存储 Schema 版本号。
 const HIGH_WATER_STORE_SCHEMA_VERSION: u32 = 1;
 
-/// 持久化 ETag 缓存 Schema 版本号。
 const ETAG_CACHE_STORE_SCHEMA_VERSION: u32 = 1;
 
-/// 构造 GitHub Releases 列表 API URL（`per_page=20`）。
 #[must_use]
 pub fn github_releases_api_url(repo: &str) -> String {
     let normalized = repo.trim().trim_matches('/');
@@ -96,20 +60,17 @@ pub fn github_releases_api_url(repo: &str) -> String {
     )
 }
 
-/// 构造目标平台增量更新清单资产文件名（`update-manifest-{target_platform}.json`）。
 #[must_use]
 pub fn platform_manifest_asset_name(target_platform: &str) -> String {
     format!("update-manifest-{target_platform}.json")
 }
 
-/// 构造指定 Tag 的 GitHub Release 资产下载基址（不含末尾斜杠）。
 #[must_use]
 pub fn github_release_download_base_url(repo: &str, tag: &str) -> String {
     let normalized = repo.trim().trim_matches('/');
     format!("https://github.com/{normalized}/releases/download/{tag}")
 }
 
-/// 构造仓库默认固定静态通道索引资产 URL（天然复用内置下载镜像池）。
 #[must_use]
 pub fn github_default_channel_index_url(repo: &str) -> String {
     let normalized = repo.trim().trim_matches('/');
@@ -118,7 +79,6 @@ pub fn github_default_channel_index_url(repo: &str) -> String {
     )
 }
 
-/// 构造 `Stable` 通道无 API 兜底的最新平台清单资产 URL（走镜像池 + 强制验签）。
 #[must_use]
 pub fn github_latest_platform_manifest_url(repo: &str, target_platform: &str) -> String {
     let normalized = repo.trim().trim_matches('/');
@@ -126,7 +86,6 @@ pub fn github_latest_platform_manifest_url(repo: &str, target_platform: &str) ->
     format!("https://github.com/{normalized}/releases/latest/download/{asset}")
 }
 
-/// 校验缓存文件目标路径不含空字节、控制字符或 `..` 穿越段。
 fn validate_cache_path_syntax(path: &Path) -> UpdaterResult<()> {
     if path.as_os_str().is_empty() {
         return Err(UpdaterError::InvalidConfig(String::from(
@@ -150,7 +109,6 @@ fn validate_cache_path_syntax(path: &Path) -> UpdaterResult<()> {
     Ok(())
 }
 
-/// 校验并执行不跟随符号链接的有界普通文件 UTF-8 读取（不存在返回 `Ok(None)`）。
 fn read_bounded_regular_file_utf8(path: &Path, max_bytes: usize) -> UpdaterResult<Option<String>> {
     validate_cache_path_syntax(path)?;
     let meta = match fs::symlink_metadata(path) {
@@ -211,7 +169,6 @@ fn read_bounded_regular_file_utf8(path: &Path, max_bytes: usize) -> UpdaterResul
     })
 }
 
-/// 拒绝符号链接父目录或目标文件并校验写入体积上限后原子落盘。
 fn write_file_atomic_no_follow(path: &Path, content: &[u8], max_bytes: usize) -> UpdaterResult<()> {
     validate_cache_path_syntax(path)?;
     if content.len() > max_bytes {
@@ -268,7 +225,6 @@ fn write_file_atomic_no_follow(path: &Path, content: &[u8], max_bytes: usize) ->
     write_file_atomic_private(path, content)
 }
 
-/// 校验 HTTP 发现响应体字节数未超过硬上限，避免畸形超大响应导致内存膨胀。
 fn ensure_bounded_discovery_body(bytes: &[u8], label: &str) -> UpdaterResult<()> {
     if bytes.len() > MAX_DISCOVERY_RESPONSE_BYTES {
         return Err(UpdaterError::CoreUpdate(UpdateError::InvalidManifest(
@@ -281,7 +237,6 @@ fn ensure_bounded_discovery_body(bytes: &[u8], label: &str) -> UpdaterResult<()>
     Ok(())
 }
 
-/// 校验待缓存的 API URL 键是否合法且长度受限。
 fn is_valid_cache_url(api_url: &str) -> bool {
     let trimmed = api_url.trim();
     !trimmed.is_empty()
@@ -289,7 +244,6 @@ fn is_valid_cache_url(api_url: &str) -> bool {
         && !trimmed.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
 }
 
-/// 规范化并校验 HTTP `ETag` 值，拒绝空串、超长值或含控制字符的畸形头。
 fn sanitize_etag_value(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_ETAG_VALUE_BYTES {
@@ -302,44 +256,27 @@ fn sanitize_etag_value(raw: &str) -> Option<&str> {
     Some(trimmed)
 }
 
-/// 版本发现命中的来源类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DiscoverySource {
-    /// 签名的统一静态通道索引（`update-channels.json`）。
     ChannelIndex,
-    /// `Stable` 通道无 API 路径：经镜像池与直连并发拉取的最新平台清单（有验签器时严格 Fail-Closed 验签）。
     LatestPlatformManifest,
-    /// GitHub Releases REST API（镜像池 + 直连并发竞速 + ETag 缓存）。
     #[default]
     GitHubApi,
 }
 
-/// 经通道筛选且通过目标平台清单资产真实存在校验的发现结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredRelease {
-    /// 规范化后的 Git Tag（如 `v1.2.0`、`v1.3.0-rc.1`）。
     pub tag: String,
-    /// 解析后的语义化版本号。
     pub version: SemVer,
-    /// 是否为预发布版本。
     pub prerelease: bool,
-    /// 该 Tag 对应的 GitHub Release 资产下载基址（`https://github.com/{repo}/releases/download/{tag}`）。
     pub asset_base_url: String,
-    /// 该 Tag 对应的发布详情页 URL。
     pub release_url: String,
-    /// 目标平台清单资产文件名（`update-manifest-{target_platform}.json`）。
     pub manifest_asset_name: String,
-    /// 目标平台清单完整下载 URL。
     pub manifest_url: String,
-    /// 本次结果是否命中 `ETag` / `HTTP 304` 缓存。
     pub from_etag_cache: bool,
-    /// 本次结果命中的发现来源类型。
     pub source: DiscoverySource,
-    /// 若来自静态通道索引，记录其通过验签的 `sequence` 单调序号。
     pub index_sequence: Option<u64>,
-    /// 若来自静态通道索引且声明了清单摘要，记录预期 SHA-256。
     pub manifest_sha256: Option<String>,
-    /// 可选版本发布说明（来自 GitHub Release `body` 或清单 `release_notes`）。
     pub release_notes: Option<String>,
 }
 
@@ -432,9 +369,6 @@ impl PersistedReleaseMetadata {
     }
 }
 
-/// 进程内（及可选原子持久化）GitHub Releases API `ETag` 缓存，配合 `If-None-Match` 降低未认证限流风险。
-///
-/// 具备条目数与体积上限、畸形/超大缓存文件静默回退为空缓存、以及变更感知原子落盘能力。
 #[derive(Debug, Default)]
 pub struct ReleaseDiscoveryCache {
     inner: Mutex<ReleaseDiscoveryCacheInner>,
@@ -442,14 +376,11 @@ pub struct ReleaseDiscoveryCache {
 }
 
 impl ReleaseDiscoveryCache {
-    /// 创建空的纯内存发现缓存。
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 从指定路径加载有界持久化 ETag 缓存并绑定后续变更的自动原子落盘；
-    /// 若缓存缺失、超限、为符号链接或内容畸形，则安全回退为空缓存而不阻断更新发现。
     #[must_use]
     pub fn with_backing_path(path: PathBuf) -> Self {
         let loaded = Self::load_entries_best_effort(&path);
@@ -459,13 +390,11 @@ impl ReleaseDiscoveryCache {
         }
     }
 
-    /// 在指定更新工作目录（`updates_dir`）下构造带持久化落盘的默认 ETag 发现缓存。
     #[must_use]
     pub fn in_updates_dir(updates_dir: &Path) -> Self {
         Self::with_backing_path(updates_dir.join(DISCOVERY_ETAG_CACHE_FILE_NAME))
     }
 
-    /// 从指定路径一次性加载有界 ETag 缓存到纯内存实例（缺失或畸形时安全回退为空缓存）。
     #[must_use]
     pub fn load_from_path(path: &Path) -> Self {
         Self {
@@ -474,7 +403,6 @@ impl ReleaseDiscoveryCache {
         }
     }
 
-    /// 将当前缓存快照以有界体积与原子不跟随符号链接方式落盘到指定路径。
     pub fn persist_to_path(&self, path: &Path) -> UpdaterResult<()> {
         let payload = self.build_persisted_payload();
         let json = serde_json::to_vec(&payload).map_err(|err| {
@@ -558,7 +486,6 @@ impl ReleaseDiscoveryCache {
         }
     }
 
-    /// 读取指定 API URL 已缓存的 `ETag` 与共享发布列表快照（零深拷贝，仅递增引用计数）。
     fn get(&self, api_url: &str) -> Option<CachedReleasesEntry> {
         let mut guard = self
             .inner
@@ -571,7 +498,6 @@ impl ReleaseDiscoveryCache {
         Some(entry.clone())
     }
 
-    /// 写入或刷新指定 API URL 的 `ETag` 与发布列表缓存；自动校验边界并在内容未变时跳过磁盘写盘。
     fn insert(&self, api_url: &str, etag: &str, releases: Arc<[ReleaseMetadata]>) {
         if !is_valid_cache_url(api_url) || releases.len() > MAX_ETAG_CACHE_RELEASES_PER_ENTRY {
             return;
@@ -593,7 +519,6 @@ impl ReleaseDiscoveryCache {
                 if existing.etag.as_ref() == clean_etag
                     && existing.releases.as_ref() == releases.as_ref()
                 {
-                    // 缓存内容完全一致，避免无效磁盘 I/O 与重复分配。
                     return;
                 }
                 existing.etag = Arc::from(clean_etag);
@@ -620,12 +545,10 @@ impl ReleaseDiscoveryCache {
         }
 
         if let Some(ref path) = self.backing_path {
-            // 持久化缓存为性能优化层，落盘失败绝不阻断主发现流程。
             let _ = self.persist_to_path(path);
         }
     }
 
-    /// 清空全部缓存条目（若绑定持久化路径且原缓存非空，则同步原子写空快照）。
     pub fn clear(&self) {
         let was_non_empty = {
             let mut guard = self
@@ -641,7 +564,6 @@ impl ReleaseDiscoveryCache {
         }
     }
 
-    /// 返回当前已缓存的 API URL 数量。
     #[must_use]
     pub fn len(&self) -> usize {
         let guard = self
@@ -651,29 +573,18 @@ impl ReleaseDiscoveryCache {
         guard.entries.len()
     }
 
-    /// 判断缓存是否为空。
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 }
 
-/// 获取进程级共享 GitHub Releases `ETag` 发现缓存。
 #[must_use]
 pub fn shared_release_discovery_cache() -> &'static ReleaseDiscoveryCache {
     static CACHE: OnceLock<ReleaseDiscoveryCache> = OnceLock::new();
     CACHE.get_or_init(ReleaseDiscoveryCache::default)
 }
 
-/// 从已解析的 GitHub Releases 列表中按通道策略与目标平台清单资产存在性筛选最高版本。
-///
-/// 规则：
-/// - 始终跳过 `draft == true` 的发布；
-/// - [`ReleaseChannel::Stable`] 仅接受正式版（`!prerelease && !version.is_prerelease()`）；
-/// - [`ReleaseChannel::Preview`] 同时接受正式版与预发布版，按 SemVer 取最高者；
-/// - 仅接受 `assets` 中真实包含 `update-manifest-{target_platform}.json` 的发布；
-/// - 若提供 `current_version`，仅当最高资产就绪版本严格高于 `current_version` 时返回 `Some`，
-///   否则返回 `Ok(None)`（由调用方静默视为 `UpToDate`，绝不报错）。
 pub fn select_ready_release_for_platform(
     repo: &str,
     releases: &[ReleaseMetadata],
@@ -758,11 +669,6 @@ struct HighWaterStoreCache {
     payload: Option<HighWaterStorePayload>,
 }
 
-/// 持久化在本地的发现高水位线存储（按规范化仓库标识严格隔离）。
-///
-/// 用于在多源静态通道索引竞速中拒绝陈旧但签名合法的回放响应（freeze attack）；
-/// 文件损坏、超限或被替换为符号链接时严格 Fail-Closed，如需主动重置须显式调用
-/// [`Self::reset_repo`] 或 [`Self::reset_all`]。内置文件指纹写通缓存，避免热路径重复磁盘读取与解析。
 #[derive(Debug)]
 pub struct DiscoveryHighWaterStore {
     path: PathBuf,
@@ -777,7 +683,6 @@ struct HighWaterStorePayload {
 }
 
 impl DiscoveryHighWaterStore {
-    /// 使用指定文件路径构造高水位线存储。
     #[must_use]
     pub fn new(path: PathBuf) -> Self {
         Self {
@@ -786,19 +691,16 @@ impl DiscoveryHighWaterStore {
         }
     }
 
-    /// 在指定更新工作目录（`updates_dir`）下构造默认高水位线存储。
     #[must_use]
     pub fn in_updates_dir(updates_dir: &Path) -> Self {
         Self::new(updates_dir.join(DISCOVERY_HIGH_WATER_MARK_FILE_NAME))
     }
 
-    /// 返回底层持久化文件路径。
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// 查询指定仓库已记录的最高 `sequence`（不存在时返回 `Ok(None)`）。
     pub fn get(&self, repo: &str) -> UpdaterResult<Option<u64>> {
         let mut guard = self
             .state
@@ -809,7 +711,6 @@ impl DiscoveryHighWaterStore {
         Ok(payload.repos.get(key.as_ref()).copied())
     }
 
-    /// 校验并推进指定仓库的 `sequence` 高水位线；若 `sequence` 低于已见高水位线则拒绝回放。
     pub fn record_or_reject_replay(&self, repo: &str, sequence: u64) -> UpdaterResult<u64> {
         let mut guard = self
             .state
@@ -847,7 +748,6 @@ impl DiscoveryHighWaterStore {
         Ok(sequence)
     }
 
-    /// 显式重置单个仓库的高水位线（维护接口，绝不静默调用）。
     pub fn reset_repo(&self, repo: &str) -> UpdaterResult<bool> {
         let mut guard = self
             .state
@@ -865,7 +765,6 @@ impl DiscoveryHighWaterStore {
         Ok(true)
     }
 
-    /// 显式清空全部仓库的高水位线（维护接口，绝不静默调用）。
     pub fn reset_all(&self) -> UpdaterResult<()> {
         let mut guard = self
             .state
@@ -965,7 +864,6 @@ impl DiscoveryHighWaterStore {
             cache.payload = Some(payload);
         }
 
-        // 仅凭 stat 指纹确认磁盘未变动时直接命中内存缓存，跳过热路径文件读取与 JSON 解析。
         cache.payload.as_ref().ok_or_else(|| {
             UpdaterError::InvalidConfig(String::from("discovery high-water cache state missing"))
         })
@@ -991,32 +889,19 @@ impl DiscoveryHighWaterStore {
     }
 }
 
-/// 多途径并发/回退发现参数。
 #[derive(Clone)]
 pub struct MultiSourceDiscoveryOptions {
-    /// 目标仓库标识（`owner/repo`）。
     pub repo: String,
-    /// 目标发布通道（`Stable` 或 `Preview`）。
     pub channel: ReleaseChannel,
-    /// 目标平台标识（如 `linux-x64`、`windows-x64`）。
     pub target_platform: String,
-    /// 当前已安装版本号（用于过滤不高于当前版本的候选）。
     pub current_version: Option<String>,
-    /// 宿主配置的自定义静态通道索引 URL 列表（走镜像池 + 直连）。
     pub channel_index_urls: Vec<String>,
-    /// 可选仓库默认静态通道索引 URL 覆写（便于本地回环集成测试）。
     pub default_channel_index_url_override: Option<String>,
-    /// 可选 `Stable` 通道最新平台清单兜底 URL 覆写（便于本地回环集成测试）。
     pub latest_manifest_url_override: Option<String>,
-    /// 可选 GitHub Releases REST API URL 覆写（便于本地回环集成测试）。
     pub api_url_override: Option<String>,
-    /// 可选 Ed25519 验签器；配置后静态索引与 `latest` 平台清单兜底强制验签。
     pub signature_verifier: Option<Arc<dyn ManifestSignatureVerifier + Send + Sync>>,
-    /// 可选本地持久化高水位线存储（按仓库标识隔离）。
     pub high_water_store: Option<Arc<DiscoveryHighWaterStore>>,
-    /// 首条合法静态通道索引到达后的短聚合等待窗口。
     pub aggregation_window: Duration,
-    /// 可选取消令牌。
     pub cancel_flag: Option<Arc<AtomicBool>>,
 }
 
@@ -1036,7 +921,6 @@ impl std::fmt::Debug for MultiSourceDiscoveryOptions {
 }
 
 impl MultiSourceDiscoveryOptions {
-    /// 使用推荐默认聚合窗口构造多途径发现配置。
     #[must_use]
     pub fn new(
         repo: impl Into<String>,
@@ -1061,7 +945,6 @@ impl MultiSourceDiscoveryOptions {
     }
 }
 
-/// 按多途径仲裁策略执行版本发现（使用进程级共享 `ETag` 缓存）。
 pub fn discover_release_multi_source(
     client: &MirrorHttpClient,
     options: &MultiSourceDiscoveryOptions,
@@ -1069,16 +952,6 @@ pub fn discover_release_multi_source(
     discover_release_multi_source_with_cache(client, options, shared_release_discovery_cache())
 }
 
-/// 按多途径仲裁策略执行版本发现（支持注入自定义 `ETag` 缓存，便于离线测试）。
-///
-/// 发现顺序与仲裁规则：
-/// 1. 若配置了 `signature_verifier`，并发查询 `channel_index_urls` 与仓库默认固定静态索引资产；
-///    首条合法索引返回后开启 `aggregation_window` 短聚合窗口，按最高 `sequence` / `SemVer` 胜出，
-///    再经高水位线拒绝回放降级；
-/// 2. 若静态索引未命中且通道为 `Stable` 且配置了 `signature_verifier`，经镜像池拉取
-///    `releases/latest/download/update-manifest-{platform}.json` 并强制验签作为无 API 兜底；
-/// 3. 最终回退到直连 GitHub Releases REST API（带 `ETag` 缓存，异常响应绝不入缓存）；
-/// 4. 若全部途径均失败，按 `回放/签名 > SuspectedHijack > RateLimited > 404 > 网络/离线` 优先级返回结构化错误。
 pub fn discover_release_multi_source_with_cache(
     client: &MirrorHttpClient,
     options: &MultiSourceDiscoveryOptions,
@@ -1093,7 +966,6 @@ pub fn discover_release_multi_source_with_cache(
     let normalized_repo = normalize_repo_key_cow(repo);
     let mut errors: Vec<UpdaterError> = Vec::new();
 
-    // 途径 1：并发查询签名的静态通道索引（自定义 URL + 仓库默认固定资产）
     if let Some(ref verifier) = options.signature_verifier {
         let index_urls = build_dedup_channel_index_urls(repo, options);
         if !index_urls.is_empty() {
@@ -1108,7 +980,6 @@ pub fn discover_release_multi_source_with_cache(
             errors.extend(idx_errors);
 
             if let Some(best) = select_winning_channel_index(winners, options.channel) {
-                // 高水位线防冻结回放校验：一旦低于本地已见最高 sequence 立即 Fail-Closed 终止
                 if let Some(ref store) = options.high_water_store {
                     store.record_or_reject_replay(repo, best.sequence)?;
                 }
@@ -1123,8 +994,6 @@ pub fn discover_release_multi_source_with_cache(
         }
     }
 
-    // 途径 2 & 3：Stable 通道并发竞速「最新平台清单（镜像+原站）」与「GitHub Releases API（镜像+原站）」，
-    // 任一途径返回合法结果即刻胜出并取消慢路径；Preview 通道直接走支持镜像池的 Releases API。
     let api_url: Cow<'_, str> = match options.api_url_override.as_deref() {
         Some(url) => Cow::Borrowed(url),
         None => Cow::Owned(github_releases_api_url(repo)),
@@ -1175,12 +1044,6 @@ pub fn discover_release_multi_source_with_cache(
     }
 }
 
-/// 通过 [`MirrorHttpClient`] 查询 GitHub Releases API（支持镜像池与原站并发竞速 + 进程级 `ETag` 缓存）
-/// 并筛选资产就绪的最高版本。
-///
-/// 遵循全局镜像路由策略（`DirectOnly` 仅直连原站；`Auto` / `MirrorFirst` 允许镜像池与原站并发竞速，
-/// 镜像跳自动剥离认证头并开启 JSON 劫持哨兵）；拿到目标 Tag 后返回的 `asset_base_url`
-/// 可无缝复用下游镜像加速与断点续传链路。
 pub fn discover_github_release(
     client: &MirrorHttpClient,
     repo: &str,
@@ -1202,10 +1065,6 @@ pub fn discover_github_release(
     )
 }
 
-/// 从指定 Releases API URL 执行发现（便于注入自定义缓存与本地回环测试服务）。
-///
-/// 404 精确语义：当 API 发现端点本身返回 HTTP 404 时显式返回 `Err`，不再静默吞并；
-/// 仅当 API 响应解析成功且确认目标版本尚无当前平台清单资产（发版窗口期）或已最新时返回 `Ok(None)`。
 #[expect(
     clippy::too_many_arguments,
     reason = "explicit API URL and cache injection seam for deterministic loopback testing"
@@ -1237,7 +1096,6 @@ pub fn discover_github_release_from_api_url(
     result
 }
 
-/// 规范化仓库标识（去除首尾空白与 `/` 并转 ASCII 小写），已在规范形态时零分配借用返回。
 fn normalize_repo_key_cow(repo: &str) -> Cow<'_, str> {
     let trimmed = repo.trim().trim_matches('/');
     if trimmed.bytes().all(|b| !b.is_ascii_uppercase()) {
@@ -1300,7 +1158,6 @@ fn fetch_and_verify_channel_indices_concurrently(
         let window_cancel_clone = Arc::clone(&window_cancel);
         let external_cancel_clone = cancel_flag.cloned();
 
-        // 使用 detached 线程并发探测，避免 std::thread::scope 退出时隐式 join 阻塞等待慢源或挂起源。
         std::thread::spawn(move || {
             let res = (|| -> UpdaterResult<ChannelIndex> {
                 if window_cancel_clone.load(Ordering::Relaxed)
@@ -1385,7 +1242,6 @@ fn fetch_and_verify_channel_indices_concurrently(
         }
     }
 
-    // 窗口到期、全部返回或外部取消后立即通知仍在途的慢源终止，绝不阻塞主流程。
     window_cancel.store(true, Ordering::Release);
     (valid, errors)
 }
@@ -1430,7 +1286,6 @@ fn resolve_discovered_from_channel_index(
         }
     }
 
-    // 404 精确语义：已通过签名索引确认目标版本存在，但当前平台清单尚未就绪（发版窗口期）-> 静默返回 UpToDate
     let Some(asset) = entry.find_platform_asset(target_platform) else {
         return Ok(None);
     };
@@ -1490,7 +1345,6 @@ fn race_stable_manifest_and_api(
     let plat_shared: Arc<str> = Arc::from(target_platform);
     let ver_shared: Option<Arc<str>> = current_version.map(Arc::from);
 
-    // 途径 2：Stable 最新平台清单（经镜像池 + 原站并发竞速）
     {
         let tx_m = tx.clone();
         let client_m = client.clone();
@@ -1515,7 +1369,6 @@ fn race_stable_manifest_and_api(
         });
     }
 
-    // 途径 3：GitHub Releases REST API（经镜像池 + 原站并发竞速 + ETag 缓存）
     {
         let tx_a = tx.clone();
         let client_a = client.clone();
@@ -1652,7 +1505,6 @@ fn fetch_github_releases_api_with_snapshot(
                 );
             }
         };
-        // 仅在 JSON 严格解析成功后才允许写入 ETag 缓存，严禁缓存异常/HTML/空响应
         let parsed = match parse_github_releases_json(repo, &text) {
             Ok(parsed) => parsed,
             Err(err) => return (Err(UpdaterError::CoreUpdate(err)), None),
@@ -1861,7 +1713,6 @@ mod tests {
         let releases = parse_github_releases_json("unbound-ui/demo", sample_releases_json())
             .expect("parse sample releases");
 
-        // Windows 资产已在 Preview v2.0.0-rc.1 就绪 -> 正常发现更新
         let win = select_ready_release_for_platform(
             "unbound-ui/demo",
             &releases,
@@ -1878,7 +1729,6 @@ mod tests {
             "https://github.com/unbound-ui/demo/releases/download/v2.0.0-rc.1"
         );
 
-        // Linux 尚未上传 v2.0.0-rc.1 资产且当前已是 1.5.0 -> 静默返回 None（UpToDate），绝不报错
         let linux_up_to_date = select_ready_release_for_platform(
             "unbound-ui/demo",
             &releases,
@@ -1889,7 +1739,6 @@ mod tests {
         .expect("select linux");
         assert!(linux_up_to_date.is_none());
 
-        // 若 Linux 当前在 1.4.0，跳过未就绪的 v2.0.0-rc.1 并自动回退到已就绪的 v1.5.0
         let linux_fallback = select_ready_release_for_platform(
             "unbound-ui/demo",
             &releases,
@@ -1946,7 +1795,6 @@ mod tests {
         let releases =
             parse_github_releases_json("unbound-ui/demo", json).expect("parse channel releases");
 
-        // Stable 忽略 v2.1.0-beta.1，选中 v2.0.0
         let stable = select_ready_release_for_platform(
             "unbound-ui/demo",
             &releases,
@@ -1959,7 +1807,6 @@ mod tests {
         assert_eq!(stable.tag, "v2.0.0");
         assert!(!stable.prerelease);
 
-        // Preview 同时比较 Stable（v2.0.0）与 Preview（v2.1.0-beta.1），取最高 SemVer
         let preview = select_ready_release_for_platform(
             "unbound-ui/demo",
             &releases,
@@ -1972,7 +1819,6 @@ mod tests {
         assert_eq!(preview.tag, "v2.1.0-beta.1");
         assert!(preview.prerelease);
 
-        // 若 v2.1.0-beta.1 尚无该平台资产，Preview 也能从 v2.0.0-rc.2 升到更高的正式版 v2.0.0
         let releases_without_beta_asset = vec![
             releases[0].clone(),
             releases[1].clone(),
@@ -2073,7 +1919,6 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().expect("local addr");
         let server = thread::spawn(move || {
-            // 镜像与原站两次请求均返回 404
             for _ in 0..2 {
                 let (mut stream, _) = listener.accept().expect("accept");
                 let mut req_buf = [0u8; 4096];
@@ -2110,7 +1955,6 @@ mod tests {
         assert!(!err.is_network_related());
         assert_eq!(err.http_status_code(), Some(404));
 
-        // 关键断言：HTTP 404 绝不污染镜像健康度（连续失败计数仍为 0）
         let health_arc = client.health_tracker();
         let health = health_arc
             .lock()
@@ -2137,14 +1981,12 @@ mod tests {
                 .expect("parse releases"),
         );
 
-        // 1. 写入与原子持久化 + 重复相同内容跳过写盘
         let cache = ReleaseDiscoveryCache::with_backing_path(cache_path.clone());
         let api_url = "https://api.github.com/repos/unbound-ui/demo/releases?per_page=20";
         cache.insert(api_url, "\"etag-1\"", Arc::clone(&releases));
         assert_eq!(cache.len(), 1);
         assert!(cache_path.is_file());
 
-        // 非法 ETag（含 CRLF 或超长）绝不写入缓存
         cache.insert(
             "https://api.github.com/repos/unbound-ui/bad/releases",
             "\"bad\r\nheader\"",
@@ -2158,24 +2000,20 @@ mod tests {
         );
         assert_eq!(cache.len(), 1);
 
-        // 重新从磁盘加载应恢复有效缓存条目
         let reloaded = ReleaseDiscoveryCache::load_from_path(&cache_path);
         assert_eq!(reloaded.len(), 1);
         let entry = reloaded.get(api_url).expect("reloaded entry");
         assert_eq!(entry.etag.as_ref(), "\"etag-1\"");
         assert_eq!(entry.releases.len(), releases.len());
 
-        // 2. 畸形 JSON 缓存安全回退为空缓存，绝不崩溃或阻断发现
         fs::write(&cache_path, b"{not-valid-json").unwrap();
         let fallback_corrupt = ReleaseDiscoveryCache::load_from_path(&cache_path);
         assert!(fallback_corrupt.is_empty());
 
-        // 3. 超大缓存文件安全回退为空缓存
         fs::write(&cache_path, vec![b' '; MAX_ETAG_CACHE_FILE_BYTES + 1]).unwrap();
         let fallback_oversized = ReleaseDiscoveryCache::load_from_path(&cache_path);
         assert!(fallback_oversized.is_empty());
 
-        // 4. 条目数硬上限驱逐最旧条目
         let bounded = ReleaseDiscoveryCache::new();
         for idx in 0..(MAX_ETAG_CACHE_ENTRIES + 5) {
             let url = format!("https://api.github.com/repos/unbound-ui/r{idx}/releases");
@@ -2201,7 +2039,6 @@ mod tests {
         );
         assert_eq!(store.get("UNBOUND-UI/DEMO").unwrap(), Some(10));
 
-        // 相同 sequence 重复写入走零写盘幂等路径
         let meta_before = fs::symlink_metadata(store.path()).unwrap();
         assert_eq!(
             store
@@ -2213,20 +2050,17 @@ mod tests {
         assert_eq!(meta_before.len(), meta_after.len());
         assert_eq!(meta_before.modified().ok(), meta_after.modified().ok());
 
-        // 低 sequence 严格拒绝回放
         assert!(matches!(
             store.record_or_reject_replay("unbound-ui/demo", 9),
             Err(UpdaterError::CoreUpdate(UpdateError::Signature(_)))
         ));
 
-        // 磁盘文件超过体积硬上限时严格 Fail-Closed
         fs::write(store.path(), vec![b' '; MAX_HIGH_WATER_STORE_BYTES + 1]).unwrap();
         assert!(matches!(
             store.get("unbound-ui/demo"),
             Err(UpdaterError::InvalidConfig(_))
         ));
 
-        // 显式 reset_all 可原子覆盖恢复干净状态
         store.reset_all().unwrap();
         assert_eq!(store.get("unbound-ui/demo").unwrap(), None);
 
