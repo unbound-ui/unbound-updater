@@ -1,0 +1,141 @@
+# PENGJ_TEMPLATE_START
+# .pengj-templates/release.toml —— 开源声明式发版清单
+#
+# 【本块由模板托管】update 只替换 START/END 之间的说明，块以下的配置值归项目所有，永不被覆盖。
+#
+# 工作方式：
+#   - 配合 `.github/workflows/release.yml` 全权委托上游可复用流水线
+#     `pengjiaxusz/pengj-templates/.github/workflows/release-manual-reusable.yml@main`。
+#   - 支持三种发版模式：`"cli"`（跨平台命令行工具与便携归档）、`"desktop"`（桌面应用：
+#     `dist` 发包档、调试符号独立归档、构建后冒烟校验、便携包与安装包并行打包及可选增量更新）、
+#     `"library"`（纯库轻量 SemVer 标签发布、更新日志与可选包注册表发布钩子）。
+#
+# 顶层字段：
+#   version —— 配置格式版本（当前为 1）
+#   mode    —— 发版模式："cli" | "desktop" | "library"
+#
+# `[release]` 字段：
+#   tag_prefix             —— SemVer 标签前缀（默认 `"v"`）
+#   package_name           —— 主目标所属 Cargo 包名（传给 `cargo build -p`）
+#   binary_name            —— 主二进制名称（不含 `.exe`；`"library"` 模式留空）
+#   archive_prefix         —— 归档文件名前缀（缺省取 `binary_name`）
+#   stage_dir_name         —— 归档内部顶层目录名（缺省取 `archive_prefix`）
+#   profile                —— Cargo 构建档（命令行默认 `"release"`，桌面默认 `"dist"`）
+#   submodules             —— 是否递归检出 Git 子模块（默认 false）
+#   stamp_cargo_version    —— 构建前是否同步覆写根 `Cargo.toml` 版本号（默认 true）
+#   cache_workspace_crates — 是否在 `Swatinem/rust-cache` 中缓存工作区 crate（默认 false）
+#   upload_installers      —— 是否上传 `tools/install.ps1` 与 `tools/install.sh`（存在时）
+#   linux_apt_packages     —— Linux 构建前置安装的 apt 包（空格分隔）
+#   extra_build_cmd        —— 可选额外构建命令
+#   extra_binaries         —— 可选额外打入归档的二进制名列表
+#   extra_copy_dirs        —— 可选随产物一并打入归档的目录列表
+#   smoke_cmd              —— 可选构建后冒烟校验命令（打包前执行）
+#   package_cmd            —— 可选自定义打包钩子命令（便携包与安装包）
+#   skip_default_archive   —— `package_cmd` 已自行产出完整分发包时设为 true
+#   extra_asset_globs      —— 可选额外收集上传至 Release 的资产通配符列表
+#
+# `[release.symbols]`（调试符号独立归档）：
+#   separate_archive        —— 是否独立打包归档调试符号文件（桌面模式默认 true）
+#   patterns                —— 调试符号文件通配符（如 `["*.pdb", "*.dwp", "*.dSYM"]`）
+#   forbid_in_user_packages —— 硬不变量：调试符号严禁混入面向用户的便携包或安装包
+#
+# `[release.notes]`（策展更新日志与脱敏门禁）：
+#   curated_dir        —— 策展更新日志相对目录（默认 `"docs/release-notes"`）
+#   filename_template  —— 策展文件名模板，支持 `{tag}` 与 `{version}` 占位符
+#   sanitize           —— 是否启用基础敏感词脱敏校验（默认 true）
+#   forbidden_patterns —— 可选自定义禁用正则列表，命中即阻断发版
+#
+# `[release.delta]`（基于 `unbound-updater` 的增量更新开关）：
+#   enabled              —— 是否启用滑动窗口增量更新清单与差分补丁生成
+#   window               —— 历史基线滑动窗口大小 K（默认 `3`，范围 `1..=10`）
+#   patch_threshold      —— 差分补丁占目标压缩包最大比例阈值（默认 `0.70`，范围 `(0, 1]`）
+#   compression          —— 归档与补丁压缩算法：`"lz"` | `"none"`
+#   manifest_prefix      —— 生成清单的文件名前缀（默认 `"update-manifest"`）
+#   immutable_components —— 内容未变时跨版本复用不可变 URL 的组件或路径前缀
+#   delta_targets        —— 参与二进制差分补丁生成的相对文件路径列表
+#   delta_root           —— 可选增量扫描根目录覆写（默认取暂存目录）
+#
+# `[release.library]`（纯库模式发布钩子）：
+#   publish_crates_io —— 是否开启可选 crates.io 发布步骤（默认 false）
+#   publish_cmd       —— 可选自定义包注册表发布命令
+#
+# `[[release.targets]]`（`"cli"` / `"desktop"` 平台矩阵；`"library"` 模式留空）：
+#   id、runner、os、arch、rust_target，以及可选单目标覆写 `smoke_cmd`、`package_cmd`、
+#   `extra_asset_globs` 与 `delta_root`。
+# PENGJ_TEMPLATE_END
+
+version = 1
+mode = "cli"
+
+[release]
+tag_prefix = "v"
+package_name = "unbound-updater-cli"
+binary_name = "unbound-updater"
+archive_prefix = "unbound-updater"
+stage_dir_name = "unbound-updater"
+profile = "release"
+submodules = false
+stamp_cargo_version = true
+cache_workspace_crates = false
+upload_installers = true
+linux_apt_packages = "lld musl-tools"
+extra_build_cmd = ""
+extra_binaries = []
+extra_copy_dirs = []
+smoke_cmd = ""
+package_cmd = ""
+skip_default_archive = false
+extra_asset_globs = []
+
+[release.symbols]
+separate_archive = false
+patterns = ["*.pdb", "*.dwp", "*.dSYM"]
+forbid_in_user_packages = true
+
+[release.notes]
+curated_dir = "docs/release-notes"
+filename_template = "{tag}.md"
+sanitize = true
+forbidden_patterns = []
+
+[release.delta]
+enabled = false
+window = 3
+patch_threshold = 0.70
+compression = "lz"
+manifest_prefix = "update-manifest"
+immutable_components = []
+delta_targets = []
+delta_root = ""
+
+[release.library]
+publish_crates_io = false
+publish_cmd = ""
+
+[[release.targets]]
+id = "windows-x64"
+runner = "windows-latest"
+os = "windows"
+arch = "x86_64"
+rust_target = "x86_64-pc-windows-msvc"
+
+[[release.targets]]
+id = "windows-arm64"
+runner = "windows-11-arm"
+os = "windows"
+arch = "arm64"
+rust_target = "aarch64-pc-windows-msvc"
+
+[[release.targets]]
+id = "linux-x64"
+runner = "ubuntu-latest"
+os = "linux"
+arch = "x86_64"
+rust_target = "x86_64-unknown-linux-musl"
+
+[[release.targets]]
+id = "linux-arm64"
+runner = "ubuntu-24.04-arm"
+os = "linux"
+arch = "arm64"
+rust_target = "aarch64-unknown-linux-musl"

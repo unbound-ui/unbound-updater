@@ -1,0 +1,52 @@
+name: 手动发版流水线
+
+# 极简发版薄壳：全权委托上游可复用发版流水线，依据 `.pengj-templates/release.toml` 执行构建、冒烟校验、打包、调试符号独立归档与发布。
+on:
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "目标发布版本标签（默认 auto 自动计算下一个补丁版本 vX.Y.(Z+1)，也可手动指定如 v0.2.0）"
+        required: false
+        type: string
+        default: "auto"
+      target_ref:
+        description: "发版指向的目标分支或提交 SHA（留空则使用当前分支/提交）"
+        required: false
+        type: string
+        default: ""
+      prerelease:
+        description: "是否强制标记为预发布（tag 含 `-` 时也会自动标记）"
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: "是否创建为草稿 Release 供人工复核（dry_run=true 时忽略）"
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: "试运行模式：完整构建、打包与校验，不创建远端 Tag 或 Release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    uses: pengjiaxusz/pengj-templates/.github/workflows/release-manual-reusable.yml@main
+    secrets: inherit
+    with:
+      tag_name: ${{ inputs.tag_name }}
+      target_ref: ${{ inputs.target_ref }}
+      prerelease: ${{ inputs.prerelease }}
+      draft: ${{ inputs.draft }}
+      dry_run: ${{ inputs.dry_run }}
+      package_name: unbound-updater-cli
+      binary_name: unbound-updater
+      delta_enabled: false

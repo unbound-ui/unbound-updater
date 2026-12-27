@@ -1,0 +1,61 @@
+name: 定时自动发版
+
+# 调用统一 30 分钟定时自动发版可复用工作流（兼容公开仓直接使用 `github.token` 直跑与私有仓 `ci-worker` 代理）。
+on:
+  push:
+    branches: [main, master]
+  schedule:
+    - cron: "*/30 * * * *"
+  repository_dispatch:
+    types: [auto-release-check]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "强制触发自动发版检查（跳过静默/冷却/提交阈值/failed-sha 守卫）"
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: "以 dry_run 模式派发发版工作流（仅构建校验，不创建 Tag/Release）"
+        required: false
+        type: boolean
+        default: false
+      delay_seconds:
+        description: "检查前固定周期等待秒数（供自链式调度传入，0 表示立即检查）"
+        required: false
+        type: string
+        default: "0"
+      chain:
+        description: "本次运行结束后是否自链式调度下一次固定周期检查"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: scheduled-auto-release-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  auto-release:
+    uses: pengjiaxusz/pengj-templates/.github/workflows/scheduled-auto-release-reusable.yml@main
+    secrets:
+      TARGET_REPO: ${{ secrets.TARGET_REPO }}
+      TARGET_APP_ID: ${{ secrets.TARGET_APP_ID }}
+      TARGET_APP_PRIVATE_KEY: ${{ secrets.TARGET_APP_PRIVATE_KEY }}
+      TARGET_TOKEN: ${{ secrets.TARGET_TOKEN }}
+    with:
+      workflow_file: scheduled-auto-release.yml
+      dispatch_mode: templates
+      release_workflow: release.yml
+      force: ${{ inputs.force || false }}
+      dry_run: ${{ inputs.dry_run || false }}
+      delay_seconds: ${{ inputs.delay_seconds || '0' }}
+      chain: ${{ inputs.chain == true }}
+      interval_seconds: ${{ vars.AUTO_RELEASE_INTERVAL_SECONDS || '1800' }}
+      paused: ${{ vars.AUTO_RELEASE_PAUSED == 'true' }}
+      ci_full_green_sha: ${{ vars.CI_FULL_GREEN_SHA || '' }}
+      failed_sha: ${{ vars.AUTO_RELEASE_FAILED_SHA || '' }}

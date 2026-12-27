@@ -1,0 +1,36 @@
+# PENGJ_TEMPLATE_START
+# .pengj-templates/auto-release.toml —— 定时自动发版策略配置
+#
+# 【本块由模板托管】update 只替换 START/END 之间的说明，块以下的配置值归项目所有，永不被覆盖。
+#
+# 工作方式：
+#   - 配合 `.github/workflows/scheduled-auto-release.yml` 调用统一可复用工作流
+#     `pengjiaxusz/pengj-templates/.github/workflows/scheduled-auto-release-reusable.yml@main`。
+#   - 公开仓直跑无需额外 secret（使用 `github.token`，默认 `templates` 模式派发 `release.yml`）；
+#     私有仓通过同组织零差异 `ci-worker` 代理仓运行（默认 `ci-worker` 模式派发 `release-run.yml`）。
+#
+# 字段说明：
+#   [release].tag_prefix            —— SemVer 标签前缀（默认 `"v"`）
+#   [release.auto].enabled          —— 是否启用定时自动发版
+#   [release.auto].gate             —— 门禁策略：`"head"`（默认）| `"full_sweep"`（依赖 `CI_FULL_GREEN_SHA`）
+#   [release.auto].min_commits      —— 触发发版的最小未发布提交数
+#   [release.auto].max_wait_minutes —— 自首个未发布提交起最长等待分钟数（0 表示禁用）
+#   [release.auto].quiet_minutes    —— 最新提交后的静默窗口分钟数（0 表示禁用）
+#   [release.auto].cooldown_minutes —— 两次发版之间的最小冷却分钟数（0 表示禁用）
+#   [release.auto].prerelease       —— 是否将自动发版标记为预发布
+#   [release.auto].ignore_paths     —— 判定有效变更时忽略的路径 glob 列表
+#   [release.auto].targets          —— 可选，仅发版指定 target ID 列表（ci-worker 模式）
+# PENGJ_TEMPLATE_END
+
+[release]
+tag_prefix = "v"
+
+[release.auto]
+enabled = true
+gate = "head"
+min_commits = 3
+max_wait_minutes = 90
+quiet_minutes = 15
+cooldown_minutes = 60
+prerelease = false
+ignore_paths = ["docs/**", "*.md", ".agents/**", ".github/**"]

@@ -37,8 +37,8 @@ ARCHETYPE_LAYERS: dict[str, dict[str, tuple[str, ...]]] = {
         "private": BASE_LAYERS + RUST_DEFAULT_LAYERS + ("rust", "ci-worker", "auto-release"),
     },
     "rust-lib-workspace": {
-        "public": BASE_LAYERS + RUST_DEFAULT_LAYERS + ("rust-workspace", "rust-ci", "release"),
-        "private": BASE_LAYERS + RUST_DEFAULT_LAYERS + ("rust-workspace", "ci-worker"),
+        "public": BASE_LAYERS + RUST_DEFAULT_LAYERS + ("rust-workspace", "rust-ci", "release", "auto-release"),
+        "private": BASE_LAYERS + RUST_DEFAULT_LAYERS + ("rust-workspace", "ci-worker", "auto-release"),
     },
     "rust-desktop-app": {
         "public": BASE_LAYERS
