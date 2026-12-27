@@ -1,6 +1,6 @@
 {
   "tool": "pengj-templates",
-  "version": "0.101.1",
+  "version": "0.1.0",
   "project_name": "unbound-updater",
   "layers": [
     "common",
@@ -12,7 +12,9 @@
     "agent",
     "vscode",
     "worktree",
-    "bque"
+    "bque",
+    "release",
+    "auto-release"
   ],
   "options": {
     "channel": "nightly",
@@ -150,8 +152,8 @@
     ".agents/skills/prototype/SKILL.md": "8c5ffb582c77fa966862f9a680dc8bac91716780ba0cb6969f3f6cf6984be7b4",
     ".agents/skills/prototype/UI.md": "e772c7fb79f9b36dc968af2bdba378892b4bde3556701209e9544065ce95a33a",
     ".agents/skills/reframe/SKILL.md": "151fb79b57ec15eb87d2fde59dde746f1bee70e719eca415ffa71361ea127c60",
-    ".agents/skills/repo-create/SKILL.md": "18b2a6c0af57925c3c3d883f9ad7fc2e053db2bbf9547159f01b34b27c717470",
-    ".agents/skills/repo-create/scripts/create-repo.py": "aa37660ef06993144665028c0d55d48e64a6b83142dfcc0c9e53f493687a7bf5",
+    ".agents/skills/repo-create/SKILL.md": "8c4697ffbf4da723203c6011f069f32cbc4dc11308142ae2ecfc0451dee3b193",
+    ".agents/skills/repo-create/scripts/create-repo.py": "28b1b8d8ddce969c7d247cf5da9c9d2b6926ff371c6006a6e789bd22dca1032d",
     ".agents/skills/repo-hygiene/SKILL.md": "bfbad59f3d75a234b3628f7a3d2d5c76696b35ca039cf28ff2dbfa8399fb7cdb",
     ".agents/skills/repo-hygiene/scripts/repo-hygiene-scan.mjs": "b12fdb85c5b65fb09650631e7978409416b8e266e37e2afdef0aca56c569bef3",
     ".agents/skills/research/SKILL.md": "0635e3fd425c0cec318a10cc1ace8a97e2b5fb427c39f91b5e0f91909f577a84",
@@ -168,7 +170,7 @@
     ".agents/skills/teach/MISSION-FORMAT.md": "b2f4d20ead397b373f2a35b9c3ee1d4e71824dab6b543fb5dfc1bebc18046a40",
     ".agents/skills/teach/RESOURCES-FORMAT.md": "f9a8b64274a253fd12cbc434bf9ff7e1cd58a3b8f99ac19e489537214b91330e",
     ".agents/skills/teach/SKILL.md": "ca88d9758a3e352ac8181d5b12f674408b82f26bf51df5ff862212cb8c8694fe",
-    ".agents/skills/template-sync/SKILL.md": "1f18823685048168129256d553b6047600dd62002c696d578daa6150faefe6fa",
+    ".agents/skills/template-sync/SKILL.md": "ba2f4954b1587eafe78573fce9ec7a31e11c15db456b226d9d67d2798478d588",
     ".agents/skills/template-sync/scripts/sync-template.ps1": "edd04cf611d140a9e4440ac7c406d26625f24ed4fa2ce82784b19f07bc39be6c",
     ".agents/skills/to-questionnaire/SKILL.md": "41a3fbb0141719d6c775e21709b8a4ebbedc00e45b09ec6511854a191e5c8494",
     ".agents/skills/to-spec/SKILL.md": "aad2f5e265d7537913f70d3dbd22a97dbae472e570d3b4d95edbf22c3ba2538d",
@@ -228,8 +230,11 @@
     ".github/workflows/ci.yml": "87da0ba00eb3108e02d9a294e4fc5b35c16a5690f00308cb29bbd770174704e8",
     ".github/workflows/gate.yml": "98830381ec73fbc67d342112640679917d9598f1c91fb3003b18e2b771444b4f",
     ".github/workflows/live-desktop.yml": "9130778c819bb1c5b6f2b6ce8b2e5781e64880815eeed316b0850a83179f9d5d",
+    ".github/workflows/release.yml": "0b3a0aa6155b1ea93644a115b5d059997361462ba33b9dcedbddb57cb466e1c8",
+    ".github/workflows/scheduled-auto-release.yml": "f45c407d3c255149af38d126b44b08c6c6f37095f67c5008c8d1bbc1f6f5df0f",
     ".github/workflows/scheduled-full-sweep.yml": "a2a934cc879056657c2d6c2106183f2d9bd16ab5c5aaec900e3576713aad2eed",
     ".gitignore": "a33e9034c6eb67c1ace01efe77ab45d9b593de0e51bd3b3391f2c5de186f908f",
+    ".pengj-templates/auto-release.toml": "d4e2cdf04f0d7b6782fc0ecc666b06a1874d55eabf526577c86ce540d7fc6f00",
     ".pengj-templates/gate.toml": "e2070f56bc3840d9fa25f22fca0bab26c797eb06f28b5aa87dc4b9409085bce3",
     ".pengj-templates/just/gate.just": "1c3cbe0feb3201c014539111ae6cbe5d8d59a70bbfa7b6c792361d16ca8487d2",
     ".pengj-templates/just/release.just": "0f4ffb56a7ea9790196926f97eaccfc5093cd504d63c25242313889de2f5dc4e",
@@ -237,6 +242,7 @@
     ".pengj-templates/just/rust.just": "dfe5cb81fda0a00b320d49780838d1b0c80481cb24c0586006846c05b40065b5",
     ".pengj-templates/just/worktree.just": "fa028c5d36493407cb8713541259262da550e7ceb7631aa171b4cda48b11ce82",
     ".pengj-templates/migrations.toml": "27dd47a59f94d912af8c5b7dc9bccbc1ee3607caf4ba9d4679781071e2f51270",
+    ".pengj-templates/release.toml": "16160b0a699f5a5bf75a3deee16a2b2e65415a1929d2000f79602074991c729c",
     ".pengj-templates/scripts/doctor.cmd": "3498d22336badc2843d5b57792d58c18771d805e9fc081e20108fae53b04ee00",
     ".pengj-templates/scripts/doctor.d/README.md": "fb7a29477e7f6216cf076a4344e6f97cda4b7aa48efc1f0e00209339acceb64f",
     ".pengj-templates/scripts/doctor.sh": "130f84f2957adc7fcc0c4a86a1bd639768dc0523d7a4e9bc4c73dbe9964e6637",

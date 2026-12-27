@@ -75,6 +75,11 @@ cargo run -p pengj-templates-cli -- adopt --dir <目标项目目录> --layers <�
    - **含受管块文本（`PENGJ_TEMPLATE_START/END`）**：受管块内原位替换，块外项目专属内容完整保留；
    - **TOML / JSON（`.cargo/config.toml`、`package.json`）**：结构化并集合并；
    - **无受管块且用户已修改的文件**：标记为 `conflicted` 并跳过（绝不静默覆盖用户改动）。
+3. **Rust 标配层缺失检查（Rust 仓库必检）**：
+   - 凡受管的 Rust 仓库（存在 `Cargo.toml`），定时全量 CI 巡检与定时自动发版均为默认标配：
+     - **公开 Rust 仓**：核查 `.pengj-templates/manifest.json` 是否包含 `rust-ci`、`release`、`auto-release`（确保具备每 30 分钟轮询的 `scheduled-full-sweep.yml`、`cache-warmer.yml`、`release.yml` 与 `scheduled-auto-release.yml`）。若缺失，立即执行 `pengj-templates-cli add-layer --dir <目标项目目录> --layers <缺失层>` 补齐（暂不自动发版的库仓保留骨架并在 `.pengj-templates/auto-release.toml` 将 `enabled = false` 即可）。
+     - **私有 Rust 仓**：核查是否包含 `ci-worker` 与 `auto-release` 配置且已在 `<owner>/ci-worker` 的 `TARGET_REPOS` 中登记，由同组织公开代理仓承接定时全量巡检与自动发版。
+     - **子模块核查**：若仓库存在 `.gitmodules`，确保 `cache-warmer.yml` 使用 `submodules: "recursive"`、`scheduled-full-sweep.yml` 使用 `submodules: true`，并按需对齐 `extra_apt_packages`。
 
 ### 2B. Adopt 模式（存量/新项目纳管与推荐）
 

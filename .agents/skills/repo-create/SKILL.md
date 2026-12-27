@@ -22,7 +22,7 @@ description: >-
 | **归属账号 / 组织** | 结合上下文推断或询问（个人账号或所属组织） | 个人账号或目标组织（如 `my-org`） |
 | **仓库命名** | 全小写 `kebab-case`（如 `my-app`） | 任意合法 GitHub 仓库名 |
 | **项目原型预设** | 三类 Rust 原型预设（未显式指定时默认 `rust-cli`）：<br>- `rust-cli`：单仓 Rust 命令行工具<br>- `rust-lib-workspace`：多 Crate Rust 库工作区<br>- `rust-desktop-app`：重型 Rust 桌面应用 | 非 Rust 或高度定制仓可省略 `--archetype` 并直接传 `--layers <层1,层2,...>` 显式覆写 |
-| **可见性轨道** | 开源工具/库/应用默认 `public`；闭源业务默认 `private` | `public`（自动装配 `rust-ci` + `release` + 按需 `auto-release`）/ `private`（自动装配 `ci-worker` + 按需 `auto-release`，登记到 `<owner>/ci-worker` 的 `TARGET_REPOS`，清理本仓所有 `.github/workflows/*.yml` 以免消耗私有仓分钟数并保留 `test-partitions.toml` 与 `ci-worker.toml`） |
+| **可见性轨道** | 开源工具/库/应用默认 `public`；闭源业务默认 `private` | `public`（自动装配 `rust-ci` + `release` + `auto-release`）/ `private`（自动装配 `ci-worker` + `auto-release`，登记到 `<owner>/ci-worker` 的 `TARGET_REPOS`，清理本仓所有 `.github/workflows/*.yml` 以免消耗私有仓分钟数并保留 `test-partitions.toml` 与 `ci-worker.toml`） |
 | **额外叠加原子层** | 默认无（特定 UI 框架层如 `unbound-ui` 保持显式按需叠加） | 通过 `--extra-layers unbound-ui,subrepo`（或与 `--archetype` 同传 `--layers`）在原型标配之上追加任意原子层 |
 | **Rust 工具链与测试** | **`nightly` + `edition = "2024"` + `cargo-nextest`（强制默认）** | 仅在强兼容要求时指定 `stable` 或固定版本号 |
 | **仓库主语言（`repo_lang`）** | **`--repo-lang zh`**（统一驱动中文文档、中文提交与 CI 工作流语言门禁） | 纯英文项目用 `--repo-lang en`（零汉字）；中文编程另加 `--chinese` |
@@ -37,7 +37,7 @@ description: >-
 | 原型预设 | `public` 开源轨道展开层 | `private` 私有轨道展开层 | 默认选项 |
 | :--- | :--- | :--- | :--- |
 | `rust-cli` | 基础 6 层 + `worktree, bque, rust, rust-ci, release, auto-release` | 基础 6 层 + `worktree, bque, rust, ci-worker, auto-release` | `desktop_app=false`，开源轨 `release_mode="cli"` |
-| `rust-lib-workspace` | 基础 6 层 + `worktree, bque, rust-workspace, rust-ci, release` | 基础 6 层 + `worktree, bque, rust-workspace, ci-worker` | `desktop_app=false`，开源轨 `release_mode="library"` |
+| `rust-lib-workspace` | 基础 6 层 + `worktree, bque, rust-workspace, rust-ci, release, auto-release` | 基础 6 层 + `worktree, bque, rust-workspace, ci-worker, auto-release` | `desktop_app=false`，开源轨 `release_mode="library"` |
 | `rust-desktop-app` | 基础 6 层 + `worktree, bque, rust-workspace, visual-delivery, delta-release, rust-ci, release, auto-release` | 基础 6 层 + `worktree, bque, rust-workspace, visual-delivery, delta-release, ci-worker, auto-release` | `desktop_app=true`，开源轨 `release_mode="desktop"` |
 
 ## 2. 一键建仓脚本
