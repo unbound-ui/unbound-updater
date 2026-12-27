@@ -13,6 +13,8 @@ linker = "rust-lld"
 rustflags = [
     "-C",
     "link-arg=/pdbpagesize:16384",
+    "-C",
+    "link-arg=/STACK:8388608",
     "-Z",
     "threads=4",
 ]

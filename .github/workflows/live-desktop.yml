@@ -61,10 +61,10 @@ on:
           - cloudflared
           - github-relay
       idle_timeout_minutes:
-        description: "智能空闲自动关机时间（15..120 分钟，默认 20）"
+        description: "智能空闲自动关机时间（15..180 分钟，默认 45）"
         required: false
         type: string
-        default: "20"
+        default: "45"
       max_duration_minutes:
         description: "单次会话软上限时间（5..345 分钟，默认 330，到点优雅退场）"
         required: false
@@ -93,5 +93,7 @@ jobs:
       enable_lavapipe: ${{ inputs.enable_lavapipe }}
       enable_vdd: ${{ inputs.enable_vdd }}
       transport: ${{ inputs.transport || 'auto' }}
-      idle_timeout_minutes: ${{ inputs.idle_timeout_minutes || '20' }}
+      idle_timeout_minutes: ${{ inputs.idle_timeout_minutes || '45' }}
       max_duration_minutes: ${{ inputs.max_duration_minutes || '330' }}
+      cache_base_repo: ${{ github.repository }}
+      cache_base_tag: cache-base

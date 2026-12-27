@@ -1,0 +1,12 @@
+{
+  "explorer.fileNesting.enabled": true,
+  "explorer.fileNesting.expand": false,
+  "explorer.fileNesting.patterns": {
+    "README.md": "CHANGELOG*, HISTORY*, LICENSE*, LICENCE*, CONTRIBUTING*, CODE_OF_CONDUCT*, CODEOWNERS, AUTHORS, SECURITY*",
+    "package.json": "pnpm-*, package-lock.json, yarn.lock, bun.lock*, .npmrc, .nvmrc, .node-version",
+    "Cargo.toml": "Cargo.lock, rust-toolchain*, .rustfmt.toml, rustfmt.toml, clippy.toml, .clippy.toml, deny.toml, audit.toml, .cargo, cross.toml",
+    ".gitignore": ".gitattributes, .gitmodules, .gitmessage, .mailmap, .githooks",
+    "tsconfig.json": "tsconfig.*.json, jsconfig.*.json",
+    ".env.example": ".env, .env.*"
+  }
+}

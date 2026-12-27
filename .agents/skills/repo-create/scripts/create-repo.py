@@ -2,10 +2,13 @@
 """Cross-platform repository creation and bootstrap script for pengj-templates.
 
 Creates a GitHub repository (personal or organization), scaffolds it with
-pengj-templates-cli, configures GitHub settings (Issues + delete_branch_on_merge),
-applies Matt Pocock engineering skills setup (docs/agents/*, GLOSSARY.md,
-docs/adr/, AGENTS.md section, and 5 triage labels), optionally writes a clean
-minimal `hello pengj-templates` Rust entrypoint, commits, and pushes.
+pengj-templates-cli using Project Archetype Presets (rust-cli,
+rust-lib-workspace, rust-desktop-app) x visibility (public / private) with
+optional extra overlay layers or explicit layer overrides, configures GitHub
+settings (Issues + delete_branch_on_merge), applies Matt Pocock engineering
+skills setup (docs/agents/*, GLOSSARY.md, docs/adr/, AGENTS.md section, and
+managed labels), optionally writes a clean comment-free minimal
+`hello pengj-templates` Rust entrypoint, commits, and pushes.
 
 Zero third-party dependencies (Python 3 standard library only).
 """
@@ -23,8 +26,29 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-DEFAULT_LAYERS_SINGLE = "common,just,gate,ci,agent,rust,rust-ci,vscode"
-DEFAULT_LAYERS_WORKSPACE = "common,just,gate,ci,agent,rust-workspace,rust-ci,vscode"
+BASE_LAYERS = ("common", "just", "gate", "ci", "agent", "vscode")
+RUST_DEFAULT_LAYERS = ("worktree", "bque")
+
+ARCHETYPE_CHOICES = ("rust-cli", "rust-lib-workspace", "rust-desktop-app")
+
+ARCHETYPE_LAYERS: dict[str, dict[str, tuple[str, ...]]] = {
+    "rust-cli": {
+        "public": BASE_LAYERS + RUST_DEFAULT_LAYERS + ("rust", "rust-ci", "release", "auto-release"),
+        "private": BASE_LAYERS + RUST_DEFAULT_LAYERS + ("rust", "ci-worker", "auto-release"),
+    },
+    "rust-lib-workspace": {
+        "public": BASE_LAYERS + RUST_DEFAULT_LAYERS + ("rust-workspace", "rust-ci", "release"),
+        "private": BASE_LAYERS + RUST_DEFAULT_LAYERS + ("rust-workspace", "ci-worker"),
+    },
+    "rust-desktop-app": {
+        "public": BASE_LAYERS
+        + RUST_DEFAULT_LAYERS
+        + ("rust-workspace", "visual-delivery", "delta-release", "rust-ci", "release", "auto-release"),
+        "private": BASE_LAYERS
+        + RUST_DEFAULT_LAYERS
+        + ("rust-workspace", "visual-delivery", "delta-release", "ci-worker", "auto-release"),
+    },
+}
 
 MANAGED_LABELS = [
     ("spec", "5319e7", "Parent specification issue", "\u7236\u7ea7\u89c4\u683c\u8bf4\u660e\uff08Spec\uff09issue"),
@@ -58,6 +82,62 @@ DEPRECATED_LABELS = {
     "wontfix",
     "ready-for-agent",
 }
+
+
+def parse_csv_layers(raw: str) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for part in raw.split(","):
+        item = part.strip()
+        if item and item not in seen:
+            seen.add(item)
+            result.append(item)
+    return result
+
+
+def resolve_layer_plan(args: argparse.Namespace) -> dict:
+    explicit_layers = parse_csv_layers(args.layers)
+    extra_layers = parse_csv_layers(args.extra_layers)
+    use_ci_worker = (args.visibility == "private") if args.ci_worker is None else bool(args.ci_worker)
+
+    if args.archetype:
+        archetype: str | None = args.archetype
+        overlay_layers = list(dict.fromkeys(explicit_layers + extra_layers))
+    elif explicit_layers:
+        archetype = None
+        overlay_layers = list(dict.fromkeys(explicit_layers + extra_layers))
+    else:
+        archetype = "rust-lib-workspace" if args.workspace else "rust-cli"
+        overlay_layers = extra_layers
+
+    if archetype is not None:
+        base = list(ARCHETYPE_LAYERS[archetype][args.visibility])
+        resolved = list(base)
+        for layer in overlay_layers:
+            if layer not in resolved:
+                resolved.append(layer)
+        if use_ci_worker and "ci-worker" not in resolved:
+            resolved.append("ci-worker")
+            if "ci-worker" not in overlay_layers:
+                overlay_layers.append("ci-worker")
+        return {
+            "mode": "archetype",
+            "archetype": archetype,
+            "extra_layers": overlay_layers,
+            "resolved_layers": resolved,
+            "use_ci_worker": use_ci_worker,
+        }
+
+    resolved = list(overlay_layers)
+    if use_ci_worker and "ci-worker" not in resolved:
+        resolved.append("ci-worker")
+    return {
+        "mode": "explicit-layers",
+        "archetype": None,
+        "extra_layers": [],
+        "resolved_layers": resolved,
+        "use_ci_worker": use_ci_worker,
+    }
 
 
 def load_token() -> str:
@@ -142,7 +222,6 @@ def ensure_github_repo(
         assert isinstance(existing, dict)
         print(f"[repo-create] Created GitHub repository: {existing.get('html_url')}")
 
-    # Ensure repo settings match requested configuration
     patch_payload = {
         "has_issues": has_issues,
         "delete_branch_on_merge": delete_branch_on_merge,
@@ -154,9 +233,9 @@ def ensure_github_repo(
     return updated
 
 
-def ensure_triage_labels(owner: str, name: str, token: str, skill_lang: str = "zh") -> None:
+def ensure_triage_labels(owner: str, name: str, token: str, repo_lang: str = "zh") -> None:
     for label_name, color, desc_en, desc_zh in MANAGED_LABELS:
-        desc = desc_zh if skill_lang == "zh" else desc_en
+        desc = desc_zh if repo_lang == "zh" else desc_en
         code, _ = github_api(
             "POST",
             f"/repos/{owner}/{name}/labels",
@@ -186,7 +265,7 @@ def ensure_triage_labels(owner: str, name: str, token: str, skill_lang: str = "z
                     token,
                     allow_status=(404,),
                 )
-    print(f"[repo-create] Ensured {len(MANAGED_LABELS)} managed labels ({skill_lang}) on {owner}/{name}.")
+    print(f"[repo-create] Ensured {len(MANAGED_LABELS)} managed labels ({repo_lang}) on {owner}/{name}.")
 
 
 def resolve_ci_worker_repo(owner: str, override: str = "") -> str:
@@ -298,14 +377,14 @@ def remove_local_workflows(repo_dir: Path, worker_repo: str) -> list[str]:
     return removed
 
 
-def apply_matt_setup(repo_dir: Path, owner: str, name: str, skill_lang: str) -> None:
+def apply_matt_setup(repo_dir: Path, owner: str, name: str, repo_lang: str) -> None:
     docs_agents = repo_dir / "docs" / "agents"
     docs_adr = repo_dir / "docs" / "adr"
     docs_agents.mkdir(parents=True, exist_ok=True)
     docs_adr.mkdir(parents=True, exist_ok=True)
 
     full_name = f"{owner}/{name}"
-    if skill_lang == "en":
+    if repo_lang == "en":
         issue_tracker_md = (
             f"# Issue Tracker\n\n"
             f"- **Backend**: GitHub Issues (`{full_name}`)\n"
@@ -391,46 +470,26 @@ def apply_matt_setup(repo_dir: Path, owner: str, name: str, skill_lang: str) -> 
             agents_md.write_text(content.rstrip() + "\n" + agent_skills_block, encoding="utf-8")
 
 
-def write_blank_hello_main(repo_dir: Path, skill_lang: str) -> None:
+def write_blank_hello_main(repo_dir: Path) -> None:
     main_rs = repo_dir / "src" / "main.rs"
     if not main_rs.parent.exists():
         return
-    if skill_lang == "en":
-        source = (
-            "/// Returns the default greeting banner for the blank template repository.\n"
-            "fn greeting() -> &'static str {\n"
-            "    \"hello pengj-templates\"\n"
-            "}\n\n"
-            "fn main() {\n"
-            "    println!(\"{}\", greeting());\n"
-            "}\n\n"
-            "#[cfg(test)]\n"
-            "mod tests {\n"
-            "    use super::greeting;\n\n"
-            "    #[test]\n"
-            "    fn greeting_returns_expected_message() {\n"
-            "        assert_eq!(greeting(), \"hello pengj-templates\");\n"
-            "    }\n"
-            "}\n"
-        )
-    else:
-        source = (
-            "/// \u8fd4\u56de\u7a7a\u767d\u6a21\u677f\u4ed3\u5e93\u7684\u9ed8\u8ba4\u95ee\u5019\u8f93\u51fa\u3002\n"
-            "fn greeting() -> &'static str {\n"
-            "    \"hello pengj-templates\"\n"
-            "}\n\n"
-            "fn main() {\n"
-            "    println!(\"{}\", greeting());\n"
-            "}\n\n"
-            "#[cfg(test)]\n"
-            "mod tests {\n"
-            "    use super::greeting;\n\n"
-            "    #[test]\n"
-            "    fn greeting_returns_expected_message() {\n"
-            "        assert_eq!(greeting(), \"hello pengj-templates\");\n"
-            "    }\n"
-            "}\n"
-        )
+    source = (
+        "fn greeting() -> &'static str {\n"
+        "    \"hello pengj-templates\"\n"
+        "}\n\n"
+        "fn main() {\n"
+        "    println!(\"{}\", greeting());\n"
+        "}\n\n"
+        "#[cfg(test)]\n"
+        "mod tests {\n"
+        "    use super::greeting;\n\n"
+        "    #[test]\n"
+        "    fn greeting_returns_expected_message() {\n"
+        "        assert_eq!(greeting(), \"hello pengj-templates\");\n"
+        "    }\n"
+        "}\n"
+    )
     main_rs.write_text(source, encoding="utf-8")
 
 
@@ -439,42 +498,62 @@ def run_cmd(cmd: list[str], cwd: Path | None = None) -> None:
     subprocess.run(cmd, cwd=cwd, check=True)
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Create and bootstrap a new GitHub repository with pengj-templates."
     )
     parser.add_argument("--owner", required=True, help="GitHub user or organization login")
     parser.add_argument("--name", required=True, help="Repository name (kebab-case recommended)")
     parser.add_argument(
+        "--archetype",
+        choices=ARCHETYPE_CHOICES,
+        default=None,
+        help=(
+            "Rust project archetype preset (rust-cli / rust-lib-workspace / rust-desktop-app), "
+            "orthogonally combined with --visibility; defaults to rust-cli when neither "
+            "--archetype nor --layers is given"
+        ),
+    )
+    parser.add_argument(
         "--visibility",
         choices=["public", "private"],
         default="public",
-        help="Repository visibility (default: public)",
+        help="Repository visibility track (default: public)",
     )
     parser.add_argument("--description", default="", help="Short GitHub repository description")
     parser.add_argument(
+        "--extra-layers",
+        default="",
+        help="Comma-separated extra atomic layers overlaid onto --archetype (e.g. unbound-ui,subrepo)",
+    )
+    parser.add_argument(
         "--layers",
         default="",
-        help="Comma-separated pengj-templates layers (defaults to Rust single-crate full stack)",
+        help=(
+            "Explicit comma-separated atomic layer override (when --archetype is omitted, e.g. for "
+            "non-Rust repos), or extra overlay layers when combined with --archetype"
+        ),
     )
     parser.add_argument(
         "--workspace",
         action="store_true",
-        help="Use rust-workspace default layers when --layers is omitted",
+        help="Legacy shorthand: select --archetype rust-lib-workspace when --archetype and --layers are omitted",
     )
     parser.add_argument("--edition", default="2024", help="Rust edition (default: 2024)")
     parser.add_argument("--channel", default="nightly-2026-12-15", help="Rust toolchain channel (default: nightly-2026-12-15)")
     parser.add_argument("--chinese", action="store_true", help="Enable Chinese programming mode")
     parser.add_argument(
+        "--repo-lang",
         "--skill-lang",
+        dest="repo_lang",
         choices=["zh", "en"],
-        default="zh",
-        help="Documentation and skill language (default: zh)",
+        default=None,
+        help="Primary repository language for docs, commit subjects, and CI workflow gate (default: zh)",
     )
     parser.add_argument(
         "--no-commit-zh",
         action="store_true",
-        help="Require English commit subjects instead of Chinese",
+        help="Legacy flag: switch primary repository language to en when --repo-lang is omitted",
     )
     parser.add_argument(
         "--commit-and-push",
@@ -509,7 +588,7 @@ def parse_args() -> argparse.Namespace:
         "--blank-hello",
         action="store_true",
         default=True,
-        help="Write a minimal `hello pengj-templates` src/main.rs with a unit test (default: enabled)",
+        help="Write a minimal comment-free `hello pengj-templates` src/main.rs with a unit test (default: enabled)",
     )
     parser.add_argument(
         "--no-blank-hello",
@@ -552,11 +631,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--push", action="store_true", help="Initialize git, commit, and push to origin/main")
     parser.add_argument("--skip-github", action="store_true", help="Skip GitHub remote creation/API calls")
     parser.add_argument("--dry-run", action="store_true", help="Print planned actions without making changes")
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main() -> int:
-    args = parse_args()
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
 
     if args.register_ci_worker_only:
         worker_repo = resolve_ci_worker_repo(args.owner, args.ci_worker_repo)
@@ -581,12 +660,9 @@ def main() -> int:
         )
         return 0
 
-    layers = args.layers or (DEFAULT_LAYERS_WORKSPACE if args.workspace else DEFAULT_LAYERS_SINGLE)
-    use_ci_worker = (args.visibility == "private") if args.ci_worker is None else bool(args.ci_worker)
-    layer_list = [item.strip() for item in layers.split(",") if item.strip()]
-    if use_ci_worker and "ci-worker" not in layer_list:
-        layer_list.append("ci-worker")
-    layers = ",".join(layer_list)
+    repo_lang = args.repo_lang or ("en" if args.no_commit_zh else "zh")
+    plan = resolve_layer_plan(args)
+    use_ci_worker = plan["use_ci_worker"]
     worker_repo = resolve_ci_worker_repo(args.owner, args.ci_worker_repo) if use_ci_worker else ""
     output_dir = Path(args.output).resolve()
     repo_dir = output_dir / args.name
@@ -594,39 +670,43 @@ def main() -> int:
     cli_cmd = [args.cli]
     if args.templates_dir:
         cli_cmd.extend(["--templates", args.templates_dir])
+    cli_cmd.extend(["create", args.name])
+    if plan["mode"] == "archetype":
+        cli_cmd.extend(["--archetype", plan["archetype"], "--visibility", args.visibility])
+        if plan["extra_layers"]:
+            cli_cmd.extend(["--layers", ",".join(plan["extra_layers"])])
+    else:
+        cli_cmd.extend(["--layers", ",".join(plan["resolved_layers"])])
+
     cli_cmd.extend(
         [
-            "create",
-            args.name,
-            "--layers",
-            layers,
             "--edition",
             args.edition,
             "--channel",
             args.channel,
-            "--skill-lang",
-            args.skill_lang,
+            "--repo-lang",
+            repo_lang,
             "--output",
             str(output_dir),
         ]
     )
     if args.chinese:
         cli_cmd.append("--chinese")
-    if args.no_commit_zh:
-        cli_cmd.append("--no-commit-zh")
     if args.commit_and_push:
         cli_cmd.append("--commit-and-push")
 
     if args.dry_run:
         print(json.dumps(
             {
+                "mode": plan["mode"],
                 "repo": f"{args.owner}/{args.name}",
+                "archetype": plan["archetype"],
                 "visibility": args.visibility,
-                "layers": layers.split(","),
+                "extra_layers": plan["extra_layers"],
+                "layers": plan["resolved_layers"],
                 "edition": args.edition,
                 "channel": args.channel,
-                "skill_lang": args.skill_lang,
-                "commit_zh": not args.no_commit_zh,
+                "repo_lang": repo_lang,
                 "matt_setup": args.matt_setup,
                 "delete_branch_on_merge": args.delete_branch_on_merge,
                 "blank_hello": args.blank_hello,
@@ -658,12 +738,12 @@ def main() -> int:
     run_cmd(cli_cmd)
 
     if args.matt_setup:
-        apply_matt_setup(repo_dir, args.owner, args.name, args.skill_lang)
+        apply_matt_setup(repo_dir, args.owner, args.name, repo_lang)
         if not args.skip_github:
-            ensure_triage_labels(args.owner, args.name, token, args.skill_lang)
+            ensure_triage_labels(args.owner, args.name, token, repo_lang)
 
     if args.blank_hello:
-        write_blank_hello_main(repo_dir, args.skill_lang)
+        write_blank_hello_main(repo_dir)
 
     if use_ci_worker and args.visibility == "private" and not args.keep_local_workflows:
         remove_local_workflows(repo_dir, worker_repo)
@@ -688,7 +768,7 @@ def main() -> int:
         run_cmd(["git", "add", "-A"], cwd=repo_dir)
         commit_msg = (
             "chore(repo): initialize repository from pengj-templates"
-            if args.no_commit_zh
+            if repo_lang == "en"
             else "chore(repo): \u57fa\u4e8e pengj-templates \u521d\u59cb\u5316\u4ed3\u5e93"
         )
         run_cmd(["git", "commit", "-m", commit_msg], cwd=repo_dir)

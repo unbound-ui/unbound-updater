@@ -4,14 +4,21 @@
 # 【本块由模板托管】update 只替换 START/END 之间的说明，块以下的配置归项目所有，永不被覆盖。
 #
 # 预置配置档（profile）：
-#   default —— 本地开发：开启 fail-fast，单测超过 30s 告警（4 个周期后强制终止）。
-#   fast    —— Agent 内循环极速迭代：开启 fail-fast，15s 慢测告警，仅输出失败与慢测。
-#   pr      —— PR 快测门禁（`just test-pr`）：继承 `fast` 并按命名契约跳过 `slow_` / `gui_` / `e2e_`
-#             重型用例（本次 PR 新增或修改的测试文件仍会由 CLI 以 `default` 档显式放行）。
-#   ci      —— 全量 CI / 定时全量巡检（`--profile ci`）：关闭 fail-fast 跑全量，60s 慢测周期，精简输出。
+#   default        —— 本地开发：开启 fail-fast，单测超过 30s 告警（4 个周期后强制终止）。
+#   fast           —— Agent 内循环极速迭代：开启 fail-fast，15s 慢测告警，仅输出失败与慢测。
+#   pr             —— PR 快测门禁（`just test-pr`）：继承 `fast` 并按命名契约跳过 `slow_` / `gui_` / `e2e_`
+#                     重型用例（本次 PR 新增或修改的测试文件仍会由 CLI 以 `default` 档显式放行）。
+#   ci             —— 全量 CI / 定时全量巡检（`--profile ci`）：关闭 fail-fast 跑全量，60s 慢测周期，精简输出。
+#   headless-linux —— 无头 Linux 跨平台过滤档（`--profile headless-linux`）：继承 `default` 并过滤
+#                     `gpu_` / `gui_` / `window_` / `e2e_` 用例，适配无显示器/无 GPU 环境。
 #
-# 项目自定义提示：可在下方按需追加自定义 `test-groups`（例如 GPU/Vulkan 互斥组：`max-threads = 1`），
-# 或在 `[profile.pr]` 的 `default-filter` 中叠加项目存量慢测过滤规则。
+# 桌面 / GPU 标准范式：
+#   - GPU 计时互斥测试组：定义 `[test-groups.gpu-timing]`（`max-threads = 1`），并通过
+#     `[[profile.default.overrides]]` 绑定 `filter = "test(/(^|::)gpu_timing_/)"`、
+#     `test-group = "gpu-timing"` 与 `threads-required = "num-cpus"`。
+#   - 无头 Linux 过滤档：定义 `[profile.headless-linux]`（`inherits = "default"`、
+#     `default-filter = "not test(/(^|::)(gpu_|gui_|window_|e2e_)/)"`）。
+#   桌面场景（启用 `visual-delivery` 或 `desktop_app`）已在下方开箱写入启用骨架，可按项目继续扩展。
 # PENGJ_TEMPLATE_END
 
 [profile.default]
