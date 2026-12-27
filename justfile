@@ -16,6 +16,8 @@ set allow-duplicate-recipes := true
 import '.pengj-templates/just/gate.just'
 
 
+import '.pengj-templates/just/worktree.just'
+
 import '.pengj-templates/just/rust-ci.just'
 
 import '.pengj-templates/just/release.just'
