@@ -24,7 +24,7 @@
 - 将无冲突切片分支合拢至集成分支（遇合并冲突时回传 `Go Commander` 派发 `Merger` 或回派原 `Implementer` 变基）。
 - 首次合并后开 Draft PR（关联关闭父 Spec 与全部子工单；改动命中 `.github/visual-manifest.toml` `ui_paths` 时在初始 PR 正文即附视觉证据或 `[skip-visual: <理由>]`）。
 - 统一执行 `devbox acquire --owner <run-owner> ...` 拿下 **1 台热机**，将 `run_id` 与 `owner` 回传 `Go Commander` 状态面板。
-- 整个 `Verify ↔ Fix` 循环期间持续持有租约；仅在终验全绿收尾、波次边界 `【自动续跑】` 交棒或用户主动 `handoff` 时执行 `devbox release` 归还。
+- 整个 `Verify ↔ Fix` 循环期间持续持有租约；仅在终验全绿收尾、波次边界检查点交棒或用户主动 `handoff` 时执行 `devbox release` 归还。
 
 ## 5. `Verifier` — 远程验证、锁文件与变基复验门禁
 

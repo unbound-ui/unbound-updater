@@ -128,6 +128,17 @@ Wayfinder 默认是**规划**：每张工单解决一个决策；当道路彻底
 
 用户可能会并行推进互不阻塞的工单，因此要预料到同一时间可能有其他会话也在并发修改 tracker。
 
+## 四态定型缓冲带与 Projects V2 控制面
+
+当仓库启用 GitHub Projects V2 看板（`gh-issue-ops.mjs project-init`）时，决策与实现工单统一遵循四态定型缓冲带（`Drafting → Frozen → In Progress → Done`）与确定性状态机守卫：
+
+- **初始化与挂载**：`project-init --title "<看板名>"` 幂等初始化 4 态 `Status`（`Drafting`、`Frozen`、`In Progress`、`Done`）与通用字段（`Domain`、`Work Type`、`Scope Lock`、`Phase`）；`project-link --issue <N> --status Drafting --domain <d> --work-type <Feature|Debt-Refactor|Meta-CI|Spike> --scope-lock <scope> --phase <p>` 将工单以 `Drafting` 初始态挂载入板。
+- **定型冻结（`Drafting → Frozen`）**：`gh-issue-ops.mjs freeze <issue>` 校验工单处于 `Drafting`、具备清晰验收标准（`## Acceptance criteria` / `## 验收标准` 清单项）与 `Scope Lock` 声明后推进至 `Frozen`。
+- **解冻回退（`Frozen → Drafting`）**：`gh-issue-ops.mjs unfreeze <issue> --reason "<原因>"` 仅允许在进入 `In Progress` 之前回退，且必须记录原因。
+- **认领开工（`Frozen → In Progress`）**：`gh-issue-ops.mjs claim <issue>` 严禁直接领用未定型的 `Drafting` 草稿或存在未关闭阻塞者的工单，校验通过后自动指派并推进至 `In Progress`。
+- **终态收口（`In Progress → Done`）**：`gh-issue-ops.mjs complete <issue> [--close]` 推进至不可逆终态 `Done`。
+- **无冲突并发 Frontier 与里程碑统计**：使用 `gh-issue-ops.mjs frontier --status Frozen --disjoint-scopes --max <N> --json` 拉取按 `Scope Lock` 互斥贪心选出的最大可并行集合，配合 `gh-issue-ops.mjs milestone-progress --json` 观测各粗粒度里程碑的四态分布与 `Work Type` 占比。
+
 ## /go 全自动接力覆写契约
 
 手动调用 `/wayfinder` 时，上文全部 HITL、制图后停下与单会话限解一单规则保持原样生效。当由 **`go`（C 档）**调用时，以下 **4 处停步点自动解除**：
