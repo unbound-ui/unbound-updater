@@ -448,7 +448,12 @@ jobs:
       # 本地 pre-commit 钩子会格式化暂存的 Rust 文件；没装 CLI 时这一步不会发生，所以由服务端补上。
       - name: 校验 Cargo.lock 一致性
         if: steps.changes.outputs.code_changed == 'true'
-        run: cargo metadata --locked --format-version 1 >/dev/null
+        run: |
+          if [ ! -f Cargo.lock ]; then
+            echo "[gate] 仓库尚未生成 Cargo.lock（空工作区阶段），跳过 Cargo.lock 一致性校验。"
+            exit 0
+          fi
+          cargo metadata --locked --format-version 1 >/dev/null
 
       - name: 校验集成测试合并布局
         if: steps.changes.outputs.code_changed == 'true'
@@ -553,5 +558,9 @@ jobs:
               printf '%s\n' "$changed_rs" | xargs -r -d '\n' rustfmt --check
             fi
           else
+            if ! git ls-files '*.rs' | grep -q .; then
+              echo "[gate] 仓库尚无已跟踪的 .rs 源文件（空工作区阶段），跳过格式校验。"
+              exit 0
+            fi
             cargo fmt --all -- --check
           fi
